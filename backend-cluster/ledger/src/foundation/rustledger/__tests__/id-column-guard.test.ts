@@ -1,0 +1,98 @@
+import { idColumnError } from "../id-column-guard";
+
+/** w23-routine/153: the engine projects ordinals where stock projects hashes. */
+describe("idColumnError", () => {
+  it.each([
+    "SELECT id FROM postings LIMIT 1",
+    "SELECT id FROM entries LIMIT 1",
+    "SELECT p.id AS x FROM postings p LIMIT 1",
+    "SELECT count(*) FROM postings WHERE id = 'abc'",
+    "SELECT count(*) FROM postings WHERE id = 3",
+    "SELECT id = id AS e FROM postings LIMIT 1",
+    "SELECT narration FROM postings WHERE id != 3 LIMIT 1",
+    "SELECT id FROM postings WHERE id IN (1, 2)",
+    "SELECT id FROM postings ORDER BY id LIMIT 1",
+    "SELECT length(id) AS e FROM postings LIMIT 1",
+    "select ID from postings",
+    // w31-routine/283: what is still refused beside the grouping and counting forms.
+    "SELECT date FROM postings ORDER BY id",
+    "SELECT date, count(*) FROM postings GROUP BY date PIVOT BY date, id",
+    "SELECT date, count(*) FROM postings GROUP BY date HAVING max(id) > 3",
+    "SELECT str(id) AS e, count(*) FROM postings GROUP BY str(id)",
+    "SELECT date, sum(number) FROM postings GROUP BY id + 0, date",
+    "SELECT date, id, sum(number) FROM postings GROUP BY id, date",
+    "SELECT DISTINCT id FROM postings",
+    "SELECT count(p.id) FROM postings p",
+    "SELECT first(id) AS e, count(*) FROM postings GROUP BY date",
+    // A subquery's `id` the outer query projects, compares, or expands.
+    "SELECT id FROM (SELECT date, id FROM postings GROUP BY date, id)",
+    "SELECT * FROM (SELECT date, id FROM postings GROUP BY date, id)",
+    "SELECT date FROM (SELECT date, id FROM postings) WHERE id > 3",
+    "SELECT date FROM (SELECT date, id FROM postings) ORDER BY id",
+    // A subquery outside FROM, or an `id` renamed on its way out.
+    "SELECT date FROM postings WHERE date IN (SELECT id FROM postings)",
+    "SELECT n, count(*) FROM (SELECT id AS n FROM postings) GROUP BY n",
+    // Two levels: the middle query passes the inner `id` to a star.
+    "SELECT * FROM (SELECT x, id FROM (SELECT date AS x, id FROM postings))",
+  ])("refuses %p", (query) => {
+    const refused = idColumnError(query);
+    expect(refused?.rows).toEqual([]);
+    expect(refused?.errors[0]).toMatchObject({
+      severity: "error",
+      message: expect.stringContaining("positional ordinals"),
+    });
+  });
+
+  it("names the forms that work and no merging stand-in", () => {
+    const [error] = idColumnError("SELECT id FROM postings")?.errors ?? [];
+    expect(error?.message).toContain("GROUP BY key or inside count()");
+    expect(error?.hint).toContain("GROUP BY id");
+    expect(error?.hint).toContain("merges same-day transactions");
+    expect(error?.hint).not.toMatch(/filter|instead of `id`/i);
+  });
+
+  it.each([
+    // The mention inside a string literal is not syntax.
+    "SELECT payee FROM postings WHERE narration = 'id' LIMIT 1",
+    // Block comments may name id; `--` is negation, not a comment.
+    "SELECT payee /* id */ FROM postings LIMIT 1",
+    // Star expansion carries no mention (022 it.905 owns the set).
+    "SELECT * FROM postings LIMIT 1",
+    // An AS alias retypes the name; the guard stays out.
+    "SELECT 1 AS id FROM postings WHERE id = 1",
+    // Substring names are not the column.
+    "SELECT valid = valid AS e FROM postings LIMIT 1",
+    "SELECT identifier FROM postings LIMIT 1",
+    // `id` as a table alias qualifies other columns, not itself.
+    "SELECT id.payee FROM postings id LIMIT 1",
+    // An id( call gets the engine's own syntax error, not this one.
+    "SELECT id(1) AS e FROM postings LIMIT 1",
+    // Non-SELECT statements are out of scope.
+    "CHECK id = id",
+  ])("leaves %p alone", (query) => {
+    expect(idColumnError(query)).toBeUndefined();
+  });
+
+  // w31-routine/283: grouping and counting read which rows share an id, never its
+  // value, and stock's per-entry hash partitions rows exactly as the ordinal.
+  it.each([
+    "SELECT date, payee, narration, sum(weight) AS amount WHERE account ~ '^Expenses:' GROUP BY id, date, payee, narration",
+    "SELECT date, sum(weight) AS amount WHERE account ~ '^Expenses:' GROUP BY id, date ORDER BY date",
+    "SELECT date, payee, narration, sum(weight) AS amount WHERE account ~ '^Expenses:' GROUP BY id, date, payee, narration HAVING sum(number(weight)) > 200 ORDER BY date",
+    "SELECT date, count(*) FROM postings GROUP BY date, id",
+    "SELECT date, count(*) FROM postings GROUP BY date, ID;",
+    "SELECT count(id) AS n",
+    "SELECT payee, COUNT( id ) AS n GROUP BY payee HAVING count(id) > 1 ORDER BY count(id) DESC",
+    "SELECT date, count(*) FROM #entries GROUP BY id, date",
+    // The customer recipe: the inner query folds each transaction to a row.
+    "SELECT merchant, count(id) as n, sum(total) as total FROM (SELECT coalesce(payee, narration) as merchant, id, sum(weight) as total WHERE account ~ '^Expenses:' GROUP BY merchant, id) GROUP BY merchant ORDER BY n DESC",
+    // An inner `id` the outer query groups by, or never reads.
+    "SELECT payee, count(*) FROM (SELECT payee, id FROM postings) GROUP BY payee, id",
+    "SELECT DISTINCT date, payee FROM (SELECT DISTINCT date, payee, id FROM postings)",
+    "SELECT date FROM (SELECT date, id FROM postings GROUP BY date, id) ORDER BY date",
+    // Two levels, each passing the column only to a grouping.
+    "SELECT x, count(id) FROM (SELECT x, id FROM (SELECT date AS x, id FROM postings) GROUP BY x, id) GROUP BY x",
+  ])("lets %p through", (query) => {
+    expect(idColumnError(query)).toBeUndefined();
+  });
+});

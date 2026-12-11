@@ -1,0 +1,1319 @@
+export interface TranslationEntry {
+  message: string;
+  description: string;
+}
+
+const koCommon: Record<string, TranslationEntry> = {
+  "common.moreItemsLoaded_other": {
+    message: "항목 {count}개를 더 불러왔습니다",
+    description: "Polite feedback with the number of newly loaded list items",
+  },
+  "common.noMoreResults": {
+    message: "더 이상 결과가 없습니다",
+    description: "Visible end-of-list feedback after all results have loaded",
+  },
+  "common.showingResultsRange": {
+    message: "전체 {total}개 중 {first}–{last}개 표시",
+    description: "Current pagination range and total result count",
+  },
+
+  "common.writeAccess.signIn": {
+    message: "로그인",
+    description: "Link to sign in from a write-only page",
+  },
+  "common.accountColumn": {
+    message: "계정",
+    description: "Table column header for account names",
+  },
+  "common.actions": {
+    message: "작업",
+    description: "Plural form of actions",
+  },
+  "common.back": {
+    message: "뒤로",
+    description: "Button label to go back to previous page",
+  },
+  "common.beancountLogo": {
+    message: "Beancount 로고",
+    description: "Alt text for Beancount logo",
+  },
+  "common.cancel": {
+    message: "취소",
+    description: "Button label to cancel action",
+  },
+  "common.clearInput": {
+    message: "지우기",
+    description: "Aria label for clear input button",
+  },
+  "common.closeDialog": {
+    message: "닫기",
+    description: "Screen reader label for close dialog button",
+  },
+  "common.collaboratorsLimit": {
+    message: "협력자 제한",
+    description: "Title for collaborator limit information",
+  },
+  "common.collaboratorsLimitReached": {
+    message: "협력자 제한에 도달했습니다",
+    description: "Title when collaborator limit is reached",
+  },
+  "common.collaboratorsUsage_other": {
+    message: "협력자 {max}명 중 {used}명",
+    description: "Collaborator quota usage, pluralized by the limit",
+  },
+  "common.copied": {
+    message: "복사됨",
+    description: "Status message indicating content was copied",
+  },
+  "common.copy": {
+    message: "복사",
+    description: "Button label to copy content",
+  },
+  "common.delete": {
+    message: "삭제",
+    description: "Button label to delete item",
+  },
+  "common.directives": {
+    message: "지시어",
+    description:
+      "Unit label for beancount directive count (e.g. '842 / 1000 directives')",
+  },
+  "common.directivesLimitApproaching": {
+    message: "무료 플랜 한도에 가까워지고 있습니다",
+    description:
+      "Secondary text shown when a ledger's directive usage is between 90% and 100% of the free-tier limit",
+  },
+  "common.directivesLimitReached": {
+    message: "무료 플랜 한도에 도달했습니다",
+    description:
+      "Secondary text shown when a ledger's directive usage is at or over the free-tier limit",
+  },
+  "common.edit": {
+    message: "편집",
+    description: "Button label to edit item",
+  },
+  "common.editorFailedToLoad": {
+    message:
+      "편집기를 불러오지 못했습니다. 페이지를 새로고침하여 다시 시도하세요.",
+    description:
+      "Message shown when editor initialization fails, with page reload as recovery",
+  },
+  "common.errorDescription": {
+    message:
+      "예기치 못한 오류가 발생했습니다. 다시 시도하거나 이전 페이지로 돌아가세요.",
+    description: "Error page description",
+  },
+  "common.errorDetails": {
+    message: "오류 세부 정보",
+    description: "Label for expandable error details section",
+  },
+  "common.errorOccurred": {
+    message: "오류가 발생했습니다",
+    description: "Generic error message for error pages",
+  },
+  "common.errorTitle": {
+    message: "문제가 발생했습니다",
+    description: "Error page title",
+  },
+  "common.failedToLoadData": {
+    message: "데이터 불러오기 실패",
+    description: "Error title when data fails to load",
+  },
+  "common.failedToLoadLedger": {
+    message: "장부 불러오기 실패",
+    description: "Error title when ledger fails to load",
+  },
+  "common.goBack": {
+    message: "뒤로 가기",
+    description: "Button text to go back to previous page",
+  },
+  "common.goHome": {
+    message: "홈으로",
+    description: "Button text to return to home page",
+  },
+  "common.goToNextPage": {
+    message: "다음 페이지로",
+    description: "Aria label for next page button",
+  },
+  "common.goToPreviousPage": {
+    message: "이전 페이지로",
+    description: "Aria label for previous page button",
+  },
+  "common.import": {
+    message: "가져오기",
+    description: "Label for import dropdown button",
+  },
+  "common.manualImport": {
+    message: "항목 추가",
+    description: "Label for add entry menu item (opens new entry dialog)",
+  },
+  "common.manualImportDesc": {
+    message: "거래, 잔액 또는 메모",
+    description: "Description for add entry menu item",
+  },
+  "common.smartImport": {
+    message: "스마트 가져오기",
+    description: "Label for smart import menu item (navigates to import page)",
+  },
+  "common.smartImportDesc": {
+    message: "은행 명세서, CSV, PDF 또는 스캔",
+    description: "Description for smart import menu item",
+  },
+  "common.linkImport": {
+    message: "은행 연결",
+    description:
+      "Label for link account menu item (navigates to Plaid bank linking page)",
+  },
+  "common.linkImportDesc": {
+    message: "거래 자동 동기화",
+    description:
+      "Description for link account menu item, emphasizing automatic sync via Plaid vs. manual/file import",
+  },
+  "common.uploadReceipt": {
+    message: "영수증 업로드",
+    description:
+      "Label for upload receipt menu item (navigates to receipt page)",
+  },
+  "common.uploadReceiptDesc": {
+    message: "AI로 영수증 스캔",
+    description: "Description for upload receipt menu item",
+  },
+  "common.invalidParameters": {
+    message: "잘못된 URL 매개변수",
+    description: "Title for validation error page",
+  },
+  "common.invalidParametersDescription": {
+    message:
+      "제공된 URL 매개변수가 유효하지 않습니다. 링크를 확인하고 다시 시도해 주세요.",
+    description: "Description for validation error page",
+  },
+  "common.ledgerNavigation": {
+    message: "장부",
+    description: "Accessible name for the ledger sidebar navigation landmark",
+  },
+  "common.ledgerSettings": {
+    message: "장부 설정",
+    description:
+      "Navigation label for ledger-specific settings page in sidebar",
+  },
+  "common.ledgersLimit": {
+    message: "장부 제한",
+    description: "Title for ledger limit information",
+  },
+  "common.ledgersLimitReached": {
+    message: "장부 제한에 도달했습니다",
+    description: "Title when ledger limit is reached",
+  },
+  "common.ledgersUsage_other": {
+    message: "장부 {max}개 중 {used}개",
+    description: "Ledger quota usage, pluralized by the limit",
+  },
+  "common.loading": {
+    message: "불러오는 중...",
+    description: "Loading state message",
+  },
+  "common.loadingData": {
+    message: "데이터 불러오는 중...",
+    description: "Generic loading state message",
+  },
+  "common.morePages": {
+    message: "더 많은 페이지",
+    description: "Screen reader label for pagination ellipsis",
+  },
+  "common.nearLimit": {
+    message: "제한에 가까워짐",
+    description: "Indicator that user is close to their limit",
+  },
+  "common.networkConnectionFailed": {
+    message: "네트워크 연결에 실패했습니다",
+    description: "Error title when network connection fails",
+  },
+  "common.networkErrorDescription": {
+    message:
+      "서버에 연결할 수 없습니다. 인터넷 연결을 확인하고 다시 시도해 주세요.",
+    description: "Detailed description of network error",
+  },
+  "common.next": {
+    message: "다음",
+    description: "Button label to proceed to next step",
+  },
+  "common.nextPage": {
+    message: "다음",
+    description: "Text label for next page button",
+  },
+  "common.noDataFound": {
+    message: "데이터를 찾을 수 없습니다.",
+    description: "Message when no data is available",
+  },
+  "common.notifications": {
+    message: "알림",
+    description:
+      "Accessible name of the region every toast notification appears in; its keyboard shortcut (alt+T) is appended after it",
+  },
+  "common.noResultsFound": {
+    message: "결과를 찾을 수 없습니다.",
+    description: "Message when search returns no results",
+  },
+  "common.otherColumn": {
+    message: "기타",
+    description: "Table column header for other currencies/amounts",
+  },
+  "common.authorizationLinkInvalid": {
+    message: "로그인 링크가 불완전합니다",
+    description:
+      "Title of the 404 page for a malformed or expired OAuth authorization link",
+  },
+  "common.authorizationLinkInvalidDescription": {
+    message:
+      "이 인증 링크에 정보가 빠져 있거나 만료되었습니다. 이곳으로 안내한 앱이나 서비스에서 다시 시작하세요.",
+    description:
+      "Explanation on the 404 page for a malformed or expired OAuth authorization link",
+  },
+  "common.attachmentUnavailable": {
+    message: "첨부 파일을 사용할 수 없습니다",
+    description:
+      "Title of the 404 page for a ledger attachment link that is missing or not accessible",
+  },
+  "common.attachmentUnavailableDescription": {
+    message:
+      "이 파일은 원장에 없거나 접근 권한이 없습니다. 원장을 열어 현재 첨부 파일을 확인하세요.",
+    description:
+      "Explanation on the 404 page for a ledger attachment link that is missing or not accessible",
+  },
+  "common.pageNotFound": {
+    message: "페이지를 찾을 수 없습니다",
+    description: "Title for 404 page",
+  },
+  "common.pageNotFoundDescription": {
+    message: "찾으시는 페이지가 존재하지 않거나 다른 위치로 이동되었습니다.",
+    description: "Description for 404 page",
+  },
+  "common.paginationNav": {
+    message: "페이지 탐색",
+    description: "Aria label for pagination navigation",
+  },
+  "common.previous": {
+    message: "이전",
+    description: "Text label for previous page button",
+  },
+  "common.relatedPages": {
+    message: "관련 페이지",
+    description: "Aria label for related pages navigation",
+  },
+  "common.save": {
+    message: "저장",
+    description: "Button label to save changes",
+  },
+  "common.saving": {
+    message: "저장 중...",
+    description: "Saving state message",
+  },
+  "common.seeAlso": {
+    message: "관련 페이지",
+    description: "Heading for related pages navigation section",
+  },
+  "common.selectAView": {
+    message: "보기 선택",
+    description: "Placeholder for responsive tab trigger",
+  },
+  "common.dashboardNavigation": {
+    message: "대시보드",
+    description:
+      "Accessible name for the dashboard sidebar navigation landmark",
+  },
+  "common.dateInputFormat": {
+    message: "{pattern} 또는 {iso} 형식으로 날짜 입력",
+    description:
+      "Tooltip on date inputs naming the accepted formats. {pattern} is the active language's date order and {iso} is the ISO fallback.",
+  },
+  "common.selectDate": {
+    message: "날짜 선택",
+    description: "Screen reader label for date picker button",
+  },
+  "common.userMenu": {
+    message: "사용자 메뉴",
+    description: "Accessible name for the user account menu trigger",
+  },
+  "common.settings": {
+    message: "설정",
+    description: "Navigation label for settings page",
+  },
+  "common.sidebar": {
+    message: "사이드바",
+    description: "Title for sidebar",
+  },
+  "common.sidebarDescription": {
+    message: "모바일 사이드바를 표시합니다.",
+    description: "Description of mobile sidebar for screen readers",
+  },
+  "common.skipToContent": {
+    message: "본문으로 건너뛰기",
+    description:
+      "Skip link that moves keyboard focus past the primary sidebar into the main content region",
+  },
+  "common.stars": {
+    message: "별표",
+    description: "Navigation label for starred ledgers page",
+  },
+  "common.status": {
+    message: "상태",
+    description: "Table column header for status",
+  },
+  "common.toggleAccountChildren": {
+    message: "{account}의 하위 계정 펼치기/접기",
+    description:
+      "Accessible name for statement hierarchy expand/collapse buttons",
+  },
+  "common.toggleSidebar": {
+    message: "사이드바 전환",
+    description: "Tooltip for toggle sidebar button",
+  },
+  "common.tryAgain": {
+    message: "다시 시도",
+    description: "Button to retry failed action",
+  },
+  "common.unexpectedError": {
+    message: "장부를 불러오는 중 예기치 못한 오류가 발생했습니다.",
+    description: "Generic unexpected error message",
+  },
+  "common.unknown": {
+    message: "알 수 없음",
+    description: "Placeholder for unknown or missing values",
+  },
+  "common.updating": {
+    message: "업데이트 중...",
+    description: "Updating state message",
+  },
+  "common.upgradeToPro": {
+    message: "Pro로 업그레이드",
+    description:
+      "Short CTA button shown in the sidebar directive-usage indicator once a ledger is approaching or over its free-tier directive limit",
+  },
+  "common.billedTwiceAppStore": {
+    message:
+      "이중으로 결제하고 있습니다: Stripe와 App Store. 결제 설정이나 iPhone 또는 iPad에서 하나를 취소하세요.",
+    description:
+      "Banner: an account billed by Stripe and the App Store at once",
+  },
+  "common.billedTwiceGooglePlay": {
+    message:
+      "이중으로 결제하고 있습니다: Stripe와 Google Play. 결제 설정이나 Google Play에서 하나를 취소하세요.",
+    description: "Banner: an account billed by Stripe and Google Play at once",
+  },
+  "common.billedTwiceByStores": {
+    message:
+      "이중으로 결제하고 있습니다: 스토어 구독 두 개가 갱신됩니다. 구매한 곳에서 하나를 취소하세요.",
+    description: "Banner: an account with two store subscriptions renewing",
+  },
+  "common.googlePlayPaymentProblem": {
+    message:
+      "Google Play에서 이 플랜을 청구하지 못했습니다. 플랜을 유지하려면 결제 수단을 업데이트하세요.",
+    description: "Banner: Google Play could not collect a renewal",
+  },
+  "common.upgradeInIosApp": {
+    message: "iOS 앱에서 업그레이드",
+    description: "Where an App Store subscriber upgrades",
+  },
+  "common.upgradeInAndroidApp": {
+    message: "Android 앱에서 업그레이드",
+    description: "Where a Google Play subscriber upgrades",
+  },
+  "common.ownerDirectiveLimit": {
+    message:
+      "이 원장이 소유자의 한도인 {max}개 항목에 도달했습니다. 소유자만 한도를 늘릴 수 있습니다.",
+    description: "A collaborator at the ledger owner's entry limit",
+  },
+  "common.ownerCanRaiseLimit": {
+    message: "이 원장의 소유자만 이 한도를 늘릴 수 있습니다.",
+    description: "A collaborator at a limit only the ledger owner can raise",
+  },
+  "common.upgradeToUnlock": {
+    message: "업그레이드하여 잠금 해제",
+    description: "Button text to upgrade subscription",
+  },
+  "common.userEmailFallback": {
+    message: "user@example.com",
+    description: "Fallback email when user email is not available",
+  },
+  "common.userFallback": {
+    message: "사용자",
+    description: "Fallback username when user data is not available",
+  },
+  "common.download": {
+    message: "다운로드",
+    description: "Auto-generated from code usage",
+  },
+  "common.downloadFailed": {
+    message: "파일을 다운로드하지 못했습니다. 다시 시도해 주세요.",
+    description:
+      "Error shown when the browser could not generate a file download",
+  },
+  "common.moreActions": {
+    message: "추가 작업",
+    description: "Label for dropdown menu with additional actions",
+  },
+  "common.learnMore": {
+    message: "자세히 알아보기",
+    description: "Link text to learn more about a topic",
+  },
+  "common.pageDescription.account": {
+    message:
+      "{ledgerName}의 상세 계정 정보를 봅니다. 거래, 잔액, 계정 내역을 분석할 수 있습니다.",
+    description: "Description for account page",
+  },
+  "common.pageDescription.ask": {
+    message:
+      "잔액을 조회하고 거래를 점검하거나 영수증과 명세서(PDF, CSV, 이미지)를 첨부해 {ledgerName} 장부를 업데이트하세요.",
+    description: "Description for AI ask page",
+  },
+  "common.pageDescription.balanceSheet": {
+    message:
+      "{ledgerName}의 재무상태표를 봅니다. 어느 시점에서든 자산, 부채, 자본을 분석할 수 있습니다.",
+    description: "Description for balance sheet page",
+  },
+  "common.pageDescription.cashFlow": {
+    message:
+      "{ledgerName}의 현금흐름표를 확인하세요. 영업, 투자, 재무 활동의 현금 흐름을 시간에 따라 추적하세요.",
+    description: "Description for cash flow page",
+  },
+  "common.pageDescription.commodities": {
+    message: "{ledgerName}에 기록된 가격 쌍과 각각의 환율 이력을 봅니다.",
+    description: "Description for commodities page",
+  },
+  "common.pageDescription.documents": {
+    message:
+      "{ledgerName}의 거래에 첨부된 문서를 탐색합니다. 영수증, 청구서, 지원 문서를 볼 수 있습니다.",
+    description: "Description for documents page",
+  },
+  "common.pageDescription.errors": {
+    message:
+      "{ledgerName}의 파싱 및 유효성 검사 오류를 봅니다. 정확한 재무 보고서를 위해 문제를 수정하세요.",
+    description: "Description for errors page",
+  },
+  "common.pageDescription.events": {
+    message:
+      "{ledgerName}에 기록된 이벤트 지시문을 봅니다. 각 항목에는 날짜, 유형, 설명이 있습니다. 예를 들어 거주지나 근무처의 변경입니다.",
+    description: "Description for events page",
+  },
+  "common.pageDescription.holdings": {
+    message:
+      "{ledgerName}의 현재 보유 자산과 포트폴리오를 분석합니다. 자산 배분, 시장 가치, 미실현 손익을 볼 수 있습니다.",
+    description: "Description for holdings page",
+  },
+  "common.pageDescription.import": {
+    message:
+      "은행 명세서 또는 영수증에서 {ledgerName}에 거래를 추가합니다. CSV, PDF, OFX, 10MB 이하의 이미지 파일을 지원합니다.",
+    description: "Description for import page",
+  },
+  "common.pageDescription.incomeStatement": {
+    message:
+      "{ledgerName}의 수입과 지출을 봅니다. 수익, 비용, 수익성을 시간별로 추적할 수 있습니다.",
+    description: "Description for income statement page",
+  },
+  "common.pageDescription.overview": {
+    message:
+      "{ledgerName}의 재무 대시보드. 계좌 잔액, 순자산 트렌드, 수입/지출 요약을 볼 수 있습니다.",
+    description: "Description for overview page",
+  },
+  "common.pageDescription.query": {
+    message:
+      "{ledgerName}에서 BQL(Beancount Query Language) 쿼리를 실행합니다. SQL과 유사한 구문으로 재무 데이터를 필터링하고 분석할 수 있습니다.",
+    description: "Description for query page",
+  },
+  "common.pageDescription.settings": {
+    message:
+      "{ledgerName}의 설정을 구성합니다. 장부 이름, 설명, 공개 설정, 협력자를 관리할 수 있습니다.",
+    description: "Description for settings page",
+  },
+  "common.pageDescription.statistics": {
+    message:
+      "{ledgerName}의 장부 통계를 봅니다. 거래 수, 계정 사용량, 데이터 품질 지표를 분석할 수 있습니다.",
+    description: "Description for statistics page",
+  },
+  "common.pageDescription.trialBalance": {
+    message:
+      "{ledgerName}의 시산표를 봅니다. 모든 계정에서 차변과 대변이 일치하는지 확인할 수 있습니다.",
+    description: "Description for trial balance page",
+  },
+  "common.postings": {
+    message: "전기",
+    description: "Auto-generated from code usage",
+  },
+  "common.relatedLinks.balanceSheet": {
+    message: "재무상태표",
+    description: "Link label for balance sheet page",
+  },
+  "common.relatedLinks.cashFlow": {
+    message: "현금흐름표",
+    description: "Link label for cash flow page",
+  },
+  "common.relatedLinks.commodities": {
+    message: "상품",
+    description: "Link label for commodities page",
+  },
+  "common.relatedLinks.documents": {
+    message: "문서",
+    description: "Link label for documents page",
+  },
+  "common.relatedLinks.errors": {
+    message: "오류",
+    description: "Link label for errors page",
+  },
+  "common.relatedLinks.events": {
+    message: "이벤트",
+    description: "Link label for events page",
+  },
+  "common.relatedLinks.files": {
+    message: "파일",
+    description: "Link label for files page",
+  },
+  "common.relatedLinks.holdings": {
+    message: "보유 자산",
+    description: "Link label for holdings page",
+  },
+  "common.relatedLinks.import": {
+    message: "가져오기",
+    description: "Link label for import page",
+  },
+  "common.relatedLinks.incomeStatement": {
+    message: "손익계산서",
+    description: "Link label for income statement page",
+  },
+  "common.relatedLinks.journal": {
+    message: "분개장",
+    description: "Link label for journal page",
+  },
+  "common.relatedLinks.overview": {
+    message: "개요",
+    description: "Link label for overview page",
+  },
+  "common.relatedLinks.query": {
+    message: "쿼리",
+    description: "Link label for query page",
+  },
+  "common.relatedLinks.statistics": {
+    message: "통계",
+    description: "Link label for statistics page",
+  },
+  "common.relatedLinks.trialBalance": {
+    message: "시산표",
+    description: "Link label for trial balance page",
+  },
+  "common.relatedLinks.versionHistory": {
+    message: "버전 기록",
+    description: "Link label for version history page",
+  },
+  "common.results": {
+    message: "결과",
+    description: "Auto-generated from code usage",
+  },
+  "common.success": {
+    message: "성공",
+    description: "Auto-generated from code usage",
+  },
+  "common.assets": {
+    message: "자산",
+    description: "Assets category in accounting",
+  },
+  "component.conversionSelect.atCost": {
+    message: "원가 기준",
+    description: "Conversion option for cost-based display",
+  },
+  "component.conversionSelect.atMarketValue": {
+    message: "시장 가치 기준",
+    description: "Conversion option for market value display",
+  },
+  "common.reports": {
+    message: "보고서",
+    description: "Navigation group label for financial reports",
+  },
+  "common.advanced": {
+    message: "고급",
+    description: "Navigation group label for advanced ledger tools",
+  },
+  "common.helpAndSupport": {
+    message: "도움말 및 지원",
+    description: "Accessible label for the help and support menu",
+  },
+  "common.helpCenter": {
+    message: "도움말 센터",
+    description: "Menu item linking to product documentation",
+  },
+  "common.helpCenterDescription": {
+    message: "가이드 및 문서 보기",
+    description: "Description for the help center menu item",
+  },
+  "common.communitySupport": {
+    message: "커뮤니티 지원",
+    description: "Menu item linking to the community support channel",
+  },
+  "common.communitySupportDescription": {
+    message: "Telegram 커뮤니티에 질문하기",
+    description: "Description for the community support menu item",
+  },
+  "common.requestFeature": {
+    message: "기능 요청",
+    description: "Menu item linking to the feature request page on GitHub",
+  },
+  "common.requestFeatureDescription": {
+    message: "GitHub에서 아이디어 공유 또는 버그 신고",
+    description: "Description for the request a feature menu item",
+  },
+  "common.balanceSheet": {
+    message: "재무상태표",
+    description: "Navigation label for balance sheet financial report",
+  },
+  "component.searchControls.filters": {
+    message: "필터",
+    description: "Button that opens reporting filters on narrow layouts",
+  },
+  "component.searchControls.done": {
+    message: "완료",
+    description:
+      "Button at the foot of the phone filter sheet: filters apply as they are chosen, so this returns to the results",
+  },
+  "component.searchControls.filtersTitle": {
+    message: "필터",
+    description: "Title of the narrow reporting filters sheet",
+  },
+  "component.searchControls.filtersDescription": {
+    message: "이 페이지의 기간, 계정 또는 수취인/태그를 변경합니다.",
+    description: "Description under the narrow filters sheet title",
+  },
+  "component.searchControls.clearAll": {
+    message: "모두 지우기",
+    description: "Button text to clear all filters",
+  },
+  "component.conversionSelect.convertedTo": {
+    message: "로 변환",
+    description: "Prefix for currency conversion option",
+  },
+  "component.intervalSelect.daily": {
+    message: "매일",
+    description: "Daily interval option",
+  },
+  "common.equity": {
+    message: "자본",
+    description: "Equity category in accounting",
+  },
+  "component.errorState.title": {
+    message: "데이터 불러오기 오류",
+    description: "Error message when data fails to load",
+  },
+  "common.expenses": {
+    message: "지출",
+    description: "Expenses category in accounting",
+  },
+  "component.searchControls.failedToLoad": {
+    message: "필터 옵션 불러오기 실패",
+    description: "Error message when filter options fail to load",
+  },
+  "component.searchControls.filterByTagPayee": {
+    message: "태그, 수취인 등으로 필터...",
+    description: "Placeholder for filter input with tags and payees",
+  },
+  "component.markFilterLink.filterJournal": {
+    message: "{mark}(으)로 분개장 필터링",
+    description:
+      "Accessible name and tooltip of a #tag or ^link badge that opens the Journal filtered by it; {mark} is the tag or link, prefix included",
+  },
+  "component.markFilterLink.addToFilter": {
+    message: "{mark}(으)로 필터링",
+    description:
+      "Accessible name and tooltip of a #tag or ^link on a Journal row that adds it to the filter of the list it is in; {mark} is the tag or link, prefix included",
+  },
+  "common.income": {
+    message: "수입",
+    description: "Income category in accounting",
+  },
+  "common.cashFlow": {
+    message: "현금흐름표",
+    description: "Navigation label for cash flow financial report",
+  },
+  "common.incomeStatement": {
+    message: "손익계산서",
+    description: "Navigation label for income statement financial report",
+  },
+  "common.liabilities": {
+    message: "부채",
+    description: "Liabilities category in accounting",
+  },
+  "common.netProfit": {
+    message: "순이익",
+    description: "Label for net profit section",
+  },
+  "common.netWorth": {
+    message: "순자산",
+    description: "Label for net worth section",
+  },
+  "component.accountCombobox.noAccountsFound": {
+    message: "계정을 찾을 수 없습니다",
+    description: "Message when no accounts match search",
+  },
+  "component.suggestions.unavailable": {
+    message: "추천 항목을 불러오지 못했습니다. 값은 직접 입력할 수 있습니다.",
+    description:
+      "Notice under a form field when its suggestions failed to load; the field still accepts typed text",
+  },
+  "component.sourceFileCombobox.placeholder": {
+    message: "파일 검색...",
+    description: "Placeholder for ledger file search",
+  },
+  "component.sourceFileCombobox.noFilesFound": {
+    message: "파일을 찾을 수 없습니다",
+    description: "Message when no ledger files match search",
+  },
+  "component.emptyState.title": {
+    message: "데이터 없음",
+    description: "Title when no data is available",
+  },
+  "component.emptyState.noDataForFilters": {
+    message: "선택한 필터에 대한 데이터 없음",
+    description: "Auto-generated from code usage",
+  },
+  "component.combobox.noMatchesFound": {
+    message: "일치하는 항목 없음",
+    description: "Message when search returns no results in combobox",
+  },
+  "component.ledgerActivity.committed": {
+    message: "{ledger}에 커밋",
+    description:
+      "Activity line for a commit to a ledger, on the dashboard home's Activity feed and a profile's Recent Activity; {ledger} is the ledger's name",
+  },
+  "component.ledgerActivity.created": {
+    message: "장부 {ledger} 생성",
+    description:
+      "Activity line for a newly created ledger, on the dashboard home's Activity feed and a profile's Recent Activity; {ledger} is the ledger's name",
+  },
+  "common.overview": {
+    message: "개요",
+    description: "Navigation label for overview/dashboard page",
+  },
+  "component.errorState.retry": {
+    message: "나중에 다시 시도해 주세요",
+    description: "Generic retry message",
+  },
+  "component.intervalSelect.quarterly": {
+    message: "분기",
+    description: "Quarterly interval option",
+  },
+  "component.accountCombobox.placeholder": {
+    message: "계정 검색...",
+    description: "Placeholder for account search",
+  },
+  "component.accountCombobox.accountList": {
+    message: "계정",
+    description:
+      "Accessible name of the list of accounts under the account search field",
+  },
+  "component.conversionSelect.placeholder": {
+    message: "변환 선택",
+    description: "Placeholder for conversion select dropdown",
+  },
+  "component.intervalSelect.placeholder": {
+    message: "기간 선택",
+    description: "Placeholder for interval select dropdown",
+  },
+  "component.searchControls.time": {
+    message: "기간",
+    description: "Placeholder for time filter",
+  },
+  "common.trialBalance": {
+    message: "시산표",
+    description: "Navigation label for trial balance report",
+  },
+  "component.combobox.placeholder": {
+    message: "검색하려면 입력...",
+    description: "Placeholder for search input in filter combobox",
+  },
+  "component.conversionSelect.units": {
+    message: "단위",
+    description: "Conversion option for unit display",
+  },
+  "component.intervalSelect.yearly": {
+    message: "연간",
+    description: "Yearly interval option",
+  },
+  "component.intervalSelect.fiscalYear": {
+    message: "회계연도별",
+    description:
+      "Fiscal year interval option, shown when the ledger's fiscal year is not the calendar year",
+  },
+  "component.intervalSelect.fiscalQuarter": {
+    message: "회계분기별",
+    description:
+      "Fiscal quarter interval option, shown when the ledger's fiscal year starts on the first of a month",
+  },
+  "component.searchControls.account": {
+    message: "계정",
+    description: "Placeholder for account filter",
+  },
+  "common.error": {
+    message: "오류",
+    description: "Generic error label",
+  },
+  "common.draftSessionSignedOut": {
+    message:
+      "로그아웃되었습니다. 새 탭에서 다시 로그인한 후 여기로 돌아와 입력한 내용을 저장하세요.",
+    description:
+      "Notice next to an unsaved draft kept open when the user is signed out",
+  },
+  "common.errors.unauthenticated": {
+    message: "계속하려면 로그인하세요.",
+    description: "Error shown when the user must sign in (UNAUTHENTICATED)",
+  },
+  "common.errors.forbidden": {
+    message: "이 작업을 수행할 권한이 없습니다.",
+    description: "Error shown when the user lacks permission (FORBIDDEN)",
+  },
+  "common.errors.notFound": {
+    message: "요청한 리소스를 찾을 수 없습니다.",
+    description: "Error shown when a resource does not exist (NOT_FOUND)",
+  },
+  "common.errors.badUserInput": {
+    message: "입력한 정보 중 일부가 잘못되었습니다. 확인 후 다시 시도하세요.",
+    description: "Error shown for invalid client input (BAD_USER_INPUT)",
+  },
+  "common.discardDraftTitle": {
+    message: "입력한 내용을 버릴까요?",
+    description:
+      "Title of the confirmation before a dialog with unsaved input closes",
+  },
+  "common.discardDraftDescription": {
+    message: "입력한 내용은 저장되지 않았습니다.",
+    description:
+      "Body of the confirmation before a dialog with unsaved input closes",
+  },
+  "common.keepEditing": {
+    message: "계속 편집",
+    description: "Button that keeps the dialog and its unsaved input open",
+  },
+  "common.discardDraft": {
+    message: "버리기",
+    description: "Button that closes the dialog and discards its unsaved input",
+  },
+  "common.amountRecordedAs": {
+    message: "{value}(으)로 기록됩니다",
+    description:
+      "Shown under an amount field when the booked ledger decimal differs from what was typed, such as 4,50 recorded as 4.50; {value} is that decimal",
+  },
+  "common.amountAmbiguous": {
+    message: "“{text}”은(는) 어느 금액인가요?",
+    description:
+      "Question under an amount field when a lone separator before three digits could be a thousands group or a decimal, as in 4.500 in German; buttons with both readings follow it. {text} is what was typed",
+  },
+  "common.currencyFormat": {
+    message: "통화는 USD처럼 대문자로 입력하세요.",
+    description:
+      "Form validation for a currency that is not in Beancount's commodity syntax, such as a lowercase usd",
+  },
+  "common.amountTooLong": {
+    message: "금액은 최대 28자리까지 입력할 수 있습니다.",
+    description: "Form validation for an amount past the ledger's 28 digits",
+  },
+  "common.errors.invalidCurrency": {
+    message:
+      "“{value}”은(는) 유효한 통화가 아닙니다. 통화는 USD처럼 대문자로 입력하세요.",
+    description:
+      "The ledger refused a write because a currency is not valid; {value} is the currency as typed",
+  },
+  "common.errors.invalidAmount": {
+    message:
+      "“{value}”은(는) 읽을 수 있는 금액이 아닙니다. 28자리 이내의 숫자로 입력하세요.",
+    description:
+      "The ledger refused a write because an amount is not a number it can read; {value} is the amount as sent",
+  },
+  "common.errors.amountTooLong": {
+    message:
+      "“{value}”은(는) 28자리를 넘습니다. 금액은 최대 28자리까지 입력할 수 있습니다.",
+    description:
+      "The ledger refused a write because an amount has more than 28 digits; {value} is the amount as sent",
+  },
+  "common.errors.invalidAccount": {
+    message: "“{value}”은(는) 유효한 계정 이름이 아닙니다.",
+    description:
+      "The ledger refused a write because an account name is not valid; {value} is the name as typed",
+  },
+  "common.errors.invalidTag": {
+    message: "“{value}”은(는) 유효한 태그가 아닙니다.",
+    description:
+      "The ledger refused a write because a tag is not valid; {value} is the tag as typed",
+  },
+  "common.errors.invalidLink": {
+    message: "“{value}”은(는) 유효한 링크가 아닙니다.",
+    description:
+      "The ledger refused a write because a link is not valid; {value} is the link as typed",
+  },
+  "common.errors.invalidFlag": {
+    message: "“{value}”은(는) 유효한 플래그가 아닙니다.",
+    description:
+      "The ledger refused a write because a flag is not valid; {value} is the flag as typed",
+  },
+  "common.errors.invalidTimeFilter": {
+    message:
+      "기간 필터가 이 원장이 이해하는 날짜나 기간이 아닙니다. 2026, 2026-08, 2026-Q3, month 또는 2026-01 - 2026-06 같은 범위를 사용해 보세요.",
+    description:
+      "Error when the header Time filter cannot be parsed; examples are literal filter syntax",
+  },
+  "common.errors.reversedTimeFilter": {
+    message:
+      "시간 범위의 종료일이 시작일보다 앞섭니다. 2026-01 - 2026-06처럼 더 이른 날짜를 먼저 입력하세요.",
+    description:
+      "Error when the header Time range ends before it begins. The example is literal filter syntax",
+  },
+  "common.errors.invalidFilterExpression": {
+    message:
+      '필터 식을 읽을 수 없습니다. 따옴표와 구문을 확인하세요(예: payee:"Coffee", #trip).',
+    description:
+      "Error when the header payee/tag filter expression cannot be parsed; examples are literal filter syntax",
+  },
+  "common.errors.filterPatternTooLong": {
+    message: "필터 필드의 패턴이 너무 깁니다. 256자 이하로 입력하세요.",
+    description:
+      "Error when a regular expression in the header Filter field exceeds 256 characters",
+  },
+  "common.errors.filterPatternTooComplex": {
+    message:
+      "필터 필드의 패턴이 너무 복잡합니다. 반복 부분이 같은 텍스트와 여러 방식으로 일치할 수 있습니다. ‘.*’ 같은 불필요한 반복을 제거하세요.",
+    description:
+      "Error when a regular expression in the header Filter field contains ambiguous repeats. Keep .* as written.",
+  },
+  "common.errors.filterTooDeep": {
+    message:
+      "필터 표현식의 중첩이 100단계를 넘습니다. 불필요한 괄호나 연속된 빼기 기호를 제거하세요.",
+    description:
+      "Error when the expression in the header Filter field exceeds 100 nested levels",
+  },
+  "common.errors.tooManyIntervals": {
+    message:
+      "이 보고서는 보고서 하나가 표시할 수 있는 것보다 많은 구간으로 나뉩니다(최대 일 단위 10년). 더 긴 구간을 선택하거나 기간 필터를 좁혀 주세요.",
+    description:
+      "Error when the ledger refuses a report because its interval splits the period into more intervals than one report holds (3,660, ten years of days); the reader can pick a longer interval or narrow the header Time filter",
+  },
+  "common.errors.unsupportedConversion": {
+    message:
+      "이 보고서는 선택한 통화로 변환할 수 없습니다. 다른 변환을 선택하세요.",
+    description:
+      "Error when the server refuses a report's conversion (the Converted to <currency> choice in the report's conversion selector); the selector is shown below the message so the reader can pick another conversion, such as At Cost",
+  },
+  "common.errors.invalidAccountFilter": {
+    message:
+      "계정 필터가 계정 이름도, 이 원장이 읽을 수 있는 패턴도 아닙니다. Expenses:Food 또는 Assets:Bank:(Checking|Savings), .*Food.* 같은 패턴을 사용해 보세요.",
+    description:
+      "Error when the header Account filter is neither an account name nor a pattern the ledger can compile; examples are literal account syntax",
+  },
+  "common.errors.accountFilterTooLong": {
+    message: "계정 필터가 너무 깁니다. 256자 이하로 입력하세요.",
+    description: "Error when the header Account filter exceeds 256 characters",
+  },
+  "common.errors.accountFilterTooComplex": {
+    message:
+      "계정 필터의 패턴이 너무 복잡합니다. 반복 부분이 같은 텍스트와 여러 방식으로 일치할 수 있습니다. ‘.*’ 같은 불필요한 반복을 제거하세요.",
+    description:
+      "Error when the header Account filter contains ambiguous repeats. Keep .* as written.",
+  },
+  "common.errors.validationFailed": {
+    message:
+      "유효성 검사에 실패했습니다. 입력 내용을 확인하고 다시 시도하세요.",
+    description: "Error shown when input validation fails (VALIDATION_FAILED)",
+  },
+  "common.errors.billedByAppStore": {
+    message:
+      "이 플랜은 App Store로 청구됩니다. iPhone 또는 iPad에서 관리하세요: 설정 → 사용자 이름 → 구독.",
+    description:
+      "A Stripe action refused because the App Store bills this plan (BILLED_BY_STORE)",
+  },
+  "common.errors.billedByGooglePlay": {
+    message:
+      "이 플랜은 Google Play로 청구됩니다. Google Play의 구독 페이지에서 관리하세요.",
+    description:
+      "A Stripe action refused because Google Play bills this plan (BILLED_BY_STORE)",
+  },
+  "common.errors.ownerLimitReached": {
+    message:
+      "이 원장이 소유자 플랜의 한도에 도달했습니다. 소유자가 한도를 늘릴 수 있습니다.",
+    description:
+      "A limit set by the ledger owner's plan (RESOURCE_LIMIT_REACHED, LEDGER_OWNER)",
+  },
+  "common.errors.limitReached": {
+    message: "업그레이드해도 바뀌지 않는 한도에 도달했습니다.",
+    description: "A limit no plan sets (RESOURCE_LIMIT_REACHED with no owner)",
+  },
+  "common.errors.entryMaybeSaved": {
+    message:
+      "이 항목은 아직 저장 중이었으므로 이미 장부에 있을 수 있습니다. 다시 저장하기 전에 분개장을 확인하세요.",
+    description:
+      "Shown when an entry save was still in progress after every retry (w3-routine/m61)",
+  },
+  "common.errors.conflict": {
+    message:
+      "이 변경 사항이 현재 상태와 충돌합니다. 페이지를 새로 고친 후 다시 시도하세요.",
+    description:
+      "Error shown when a change conflicts with current state (CONFLICT)",
+  },
+  "common.errors.rateLimited": {
+    message: "요청이 너무 많습니다. 잠시 후 다시 시도하세요.",
+    description: "Error shown when the user is rate limited (RATE_LIMITED)",
+  },
+  "common.errors.internal": {
+    message: "서버에 문제가 발생했습니다. 나중에 다시 시도하세요.",
+    description:
+      "Error shown for unexpected server errors (INTERNAL_SERVER_ERROR)",
+  },
+  "common.errors.serviceUnavailable": {
+    message: "서비스를 일시적으로 사용할 수 없습니다. 잠시 후 다시 시도하세요.",
+    description:
+      "Error shown when a backing service is down (SERVICE_UNAVAILABLE)",
+  },
+  "common.errors.resourceLimitReached": {
+    message: "플랜 한도에 도달했습니다. 계속하려면 업그레이드하세요.",
+    description:
+      "Error shown when a plan resource limit is hit (RESOURCE_LIMIT_REACHED)",
+  },
+  "common.errors.operationNotAllowed": {
+    message: "이 작업은 허용되지 않습니다.",
+    description:
+      "Error shown when business rules forbid the action (OPERATION_NOT_ALLOWED)",
+  },
+  "common.errors.premiumRequired": {
+    message: "이 기능을 사용하려면 프리미엄 구독이 필요합니다.",
+    description:
+      "Error shown when a feature needs a premium plan (PREMIUM_REQUIRED)",
+  },
+  "common.errors.unbalanced": {
+    message: "분개가 균형이 맞지 않습니다. 금액을 조정한 후 다시 시도하세요.",
+    description:
+      "Error shown when the ledger refuses a transaction whose postings do not balance (UNBALANCED)",
+  },
+  "common.errors.notConfigured": {
+    message: "이 기능은 이 서버에 설정되어 있지 않습니다.",
+    description:
+      "Lead-in shown before the server's own message and operator hint when the deployment has not configured a feature, such as the AI model or file storage (CONFIGURATION_ERROR)",
+  },
+  "common.writeLeftErrors": {
+    message: "저장했지만 원장에서 이제 오류가 보고됩니다: {error}",
+    description:
+      "Warning after a write that succeeded but left the ledger with a new validation error; {error} is the first new error",
+  },
+  "common.viewErrors": {
+    message: "오류 보기",
+    description: "Action that opens the ledger's Errors page",
+  },
+  "common.errors.wouldBreakLedger": {
+    message: "장부에 오류가 추가됩니다: {detail}",
+    description:
+      "Error shown when the ledger refuses entries that would add bean-check errors; {detail} is the ledger’s own error text, e.g. Duplicate open directive for Assets:Cash (main.bean:74)",
+  },
+  "common.errors.network": {
+    message: "연결에 문제가 있습니다. 인터넷 연결을 확인하고 다시 시도하세요.",
+    description:
+      "Error shown when the network request itself fails (offline, DNS)",
+  },
+  "common.errors.generic": {
+    message: "문제가 발생했습니다. 다시 시도하세요.",
+    description: "Generic fallback error message for unrecognized errors",
+  },
+  "common.errorBoundary.title": {
+    message: "문제가 발생했습니다",
+    description: "Title of the error boundary fallback panel",
+  },
+  "common.errorBoundary.description": {
+    message:
+      "이 섹션을 표시할 수 없습니다. 페이지의 나머지 부분은 계속 사용할 수 있습니다.",
+    description: "Body of the error boundary fallback panel",
+  },
+  "common.errorBoundary.updateTitle": {
+    message: "새 버전을 사용할 수 있습니다",
+    description:
+      "Title of the error boundary fallback when the page predates a deploy",
+  },
+  "common.errorBoundary.updateDescription": {
+    message:
+      "이 페이지를 열어 둔 동안 업데이트되었습니다. 계속하려면 새로 고치세요.",
+    description:
+      "Body of the error boundary fallback when the page predates a deploy",
+  },
+  "common.reloadPage": {
+    message: "페이지 새로 고침",
+    description: "Button that reloads the whole page",
+  },
+  "common.copyCode": {
+    message: "코드 복사",
+    description: "Aria label for the copy button on code blocks",
+  },
+  "common.copiedToClipboard": {
+    message: "클립보드에 복사되었습니다",
+    description: "Toast after content was copied to the clipboard",
+  },
+  "common.copyFailed": {
+    message: "복사에 실패했습니다",
+    description: "Toast when copying to the clipboard failed",
+  },
+  "common.outOfDateRefresh": {
+    message: "오래됨 — 새로 고치려면 클릭하세요.",
+    description: "Tooltip for refreshing a stale ledger",
+  },
+  "common.ledgerRefreshing": {
+    message: "원장을 새로 고치는 중…",
+    description:
+      "Notification after the reader starts refreshing a stale ledger",
+  },
+  "common.view": {
+    message: "보기",
+    description: "Accessible label for a view selector",
+  },
+  "common.today": {
+    message: "오늘",
+    description: "Button that selects today's date",
+  },
+  "common.author": {
+    message: "작성자",
+    description: "Label for an author",
+  },
+  "common.from": {
+    message: "보낸 사람",
+    description: "Label for a source branch or account",
+  },
+  "common.to": {
+    message: "받는 사람",
+    description: "Label for a destination branch or account",
+  },
+  "common.option": {
+    message: "옵션",
+    description: "Table heading for an option name",
+  },
+  "common.value": {
+    message: "가치",
+    description: "Table heading for an option value",
+  },
+  "common.otherBalancesLabel": {
+    message: "{account}의 모든 금액",
+    description:
+      "Accessible name for the control that reveals every non-primary commodity amount in a statement row. {account} is the account or summary row name.",
+  },
+  "common.showLess": {
+    message: "간략히 보기",
+    description:
+      "Label that collapses a revealed list back to its compact form",
+  },
+  "common.moreCount": {
+    message: "+{count} 더 보기",
+    description: "Count of additional hidden items",
+  },
+  "common.hideCharts": {
+    message: "차트 숨기기",
+    description: "Accessible label for hiding report charts",
+  },
+  "common.showCharts": {
+    message: "차트 표시",
+    description: "Accessible label for showing report charts",
+  },
+  "component.combobox.useCustomValue": {
+    message: '"{value}"을(를) 사용하려면 Enter 키를 누르세요.',
+    description: "Hint for accepting a custom combobox value",
+  },
+  "common.whatsNew": {
+    message: "새로운 소식",
+    description:
+      "Section heading and header control label for product releases",
+  },
+  "common.whatsNewUnread_other": {
+    message: "마지막 방문 이후 {count}개의 업데이트",
+    description:
+      "Count of releases published since the user's last visit (plural, contains {count})",
+  },
+  "common.whatsNewMarkRead": {
+    message: "모두 읽음으로 표시",
+    description: "Button that clears every unread release flag",
+  },
+  "common.whatsNewChangelog": {
+    message: "변경 내역",
+    description: "Link from the What's new block to the full changelog page",
+  },
+  "common.whatsNewUnreadFlag": {
+    message: "읽지 않음",
+    description:
+      "Screen-reader label for the ! flag on a release the user has not seen",
+  },
+  "common.whatsNewReadFlag": {
+    message: "읽음",
+    description:
+      "Screen-reader label for the * flag on a release the user has seen",
+  },
+  "common.whatsNewExpand": {
+    message: "최근 릴리스 보기",
+    description:
+      "Aria label of the chevron that expands the collapsed What's new line",
+  },
+  "common.whatsNewCollapse": {
+    message: "최근 릴리스 숨기기",
+    description:
+      "Aria label of the chevron that collapses the expanded What's new block",
+  },
+  "common.whatsNewUnread": {
+    message: "마지막 방문 이후 {count}개의 업데이트",
+    description:
+      "Base key for plural selection; i18next picks the _one or _other variant",
+  },
+  "common.whatsNewUpToDate": {
+    message: "모두 확인했습니다",
+    description:
+      "Description under the What's new heading when every release has been read",
+  },
+  "common.failedRenewal": {
+    message:
+      "{card}(으)로 {plan} 요금을 결제하지 못했습니다. {plan}을(를) 유지하려면 {date}까지 업데이트하세요.",
+    description:
+      "Banner while a renewal payment is past due: the card, the plan and the next retry date",
+  },
+  "common.failedRenewalUpdate": {
+    message: "결제 수단 업데이트",
+    description: "Button that opens the billing portal to fix a failed renewal",
+  },
+  "common.failedRenewalYourCard": {
+    message: "카드",
+    description: "Stands in for the card name when it is unknown",
+  },
+  "common.failedRenewalDismiss": {
+    message: "지금은 닫기",
+    description:
+      "Accessible name of the button that hides the failed-renewal banner for this session",
+  },
+  "common.collapseSidebar": {
+    message: "사이드바 접기",
+    description:
+      "Control at the bottom of the ledger sidebar that collapses it to its icon rail",
+  },
+  "common.expandSidebar": {
+    message: "사이드바 펼치기",
+    description:
+      "Control at the bottom of the ledger sidebar's icon rail that expands it to show its labels",
+  },
+  "common.openAccount.currencies": {
+    message: "통화",
+    description:
+      "Label of the optional Open Account field naming the only commodities a new account may hold",
+  },
+  "common.openAccount.currenciesHint": {
+    message:
+      "선택 사항. 이 계정이 보유할 수 있는 통화만 USD, EUR처럼 쉼표로 구분해 입력합니다. 비워 두면 모든 통화를 허용합니다.",
+    description:
+      "Help under the Open Account currencies field; left empty, the account is opened without a currency constraint",
+  },
+  "common.openAccount.booking": {
+    message: "로트 처리 방식",
+    description:
+      "Label of the optional Open Account select choosing how sales reduce the account's lots (Beancount's booking method)",
+  },
+  "common.openAccount.bookingDefault": {
+    message: "원장 기본값",
+    description:
+      "Booking method choice that writes no method, so the ledger's own default applies",
+  },
+  "common.openAccount.bookingHint": {
+    message: "선택 사항. 매도 시 어떤 로트를 줄일지 정합니다.",
+    description: "Help under the Open Account booking method select",
+  },
+};
+
+export default koCommon;

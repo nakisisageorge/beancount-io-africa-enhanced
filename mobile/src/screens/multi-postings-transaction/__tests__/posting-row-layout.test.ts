@@ -1,0 +1,105 @@
+import fs from "fs";
+import path from "path";
+import { prefersStackedLayout } from "../../../common/theme/dynamic-type";
+import {
+  amountMaxFontSizeMultiplier,
+  fontSizes,
+} from "../../../common/theme/typography";
+
+/**
+ * At AX2 a New Transaction posting shared its row with the amount controls and
+ * its account read "Asse…cking" / "Ex…ries" (w21/029). From the shared stacking
+ * threshold the account takes its own lines, head-ellipsized so the leaf
+ * survives, with the amount controls under it at the trailing edge. Checked on
+ * the source: the row lives in a screen the unit runner cannot render.
+ */
+const source = fs.readFileSync(
+  path.join(__dirname, "..", "multi-postings-transaction-screen.tsx"),
+  "utf8",
+);
+const block = (name: string) => {
+  const start = source.indexOf(`    ${name}: {`);
+  return start < 0 ? "" : source.slice(start, source.indexOf("},", start));
+};
+
+describe("New Transaction posting row at large text sizes", () => {
+  it("stacks from the shared threshold, which AX2 crosses", () => {
+    expect(
+      source.includes("const stacked = prefersStackedLayout(fontScale);"),
+    ).toBe(true);
+    expect(prefersStackedLayout(2)).toBe(true);
+    expect(prefersStackedLayout(1)).toBe(false);
+    expect(block("postingRowStacked").includes('flexDirection: "column"')).toBe(
+      true,
+    );
+    expect(source.includes("stacked && styles.postingRowStacked")).toBe(true);
+  });
+
+  it("keeps the account's leaf on up to two lines", () => {
+    expect(source.includes("numberOfLines={stacked ? 2 : 1}")).toBe(true);
+    expect(source.includes('ellipsizeMode={stacked ? "head" : "middle"}')).toBe(
+      true,
+    );
+    // The row's flex: 1 wrapper would collapse in the column.
+    expect(
+      source.includes(
+        "style={stacked ? undefined : styles.postingAccountWrap}",
+      ),
+    ).toBe(true);
+  });
+
+  it("puts the amount controls under the account and remeasures live", () => {
+    expect(
+      block("postingAmountWrapStacked").includes('alignSelf: "flex-end"'),
+    ).toBe(true);
+    expect(source.includes("key={`posting-account-${fontScale}`}")).toBe(true);
+  });
+
+  // w23-routine/277: at AX2 the uncapped sign glyph + fixed lineHeight: 18
+  // pushed −/+ down onto and past the bottom rim of the fixed 28×28 circle.
+  it("caps the sign toggle glyph to the amount cap without a fixed lineHeight", () => {
+    const keyIdx = source.indexOf("key={`sign-${fontScale}`}");
+    expect(keyIdx >= 0).toBe(true);
+    const tagStart = source.lastIndexOf("<Text", keyIdx);
+    const tagEnd = source.indexOf(">", keyIdx);
+    const signTextTag = source.slice(tagStart, tagEnd + 1);
+    expect(
+      signTextTag.includes(
+        "maxFontSizeMultiplier={amountMaxFontSizeMultiplier}",
+      ),
+    ).toBe(true);
+
+    const signStyle = block("signToggleText");
+    expect(signStyle.includes("lineHeight")).toBe(false);
+
+    const sizeMatch = source.match(/const SIGN_TOGGLE_SIZE = (\d+);/);
+    expect(sizeMatch !== null).toBe(true);
+    const circleSize = Number(sizeMatch![1]);
+    expect(fontSizes.lg * amountMaxFontSizeMultiplier < circleSize).toBe(true);
+    expect(block("signTogglePlaceholder").includes("SIGN_TOGGLE_SIZE")).toBe(
+      true,
+    );
+  });
+
+  // w23-routine/282: under Persian RTL, mirroring [signToggle, postingAmountInput]
+  // placed (−)/(+) to the right of the digits and left a blank placeholder gap
+  // before 0.00 at the trailing edge.
+  it("keeps the sign button leading the amount in LTR while autoToggle stays trailing", () => {
+    const signedStyle = block("postingSignedAmount");
+    expect(signedStyle.includes('direction: "ltr"')).toBe(true);
+    expect(signedStyle.includes("minHeight: SIGN_TOGGLE_SIZE")).toBe(true);
+
+    const signedOpen = source.indexOf(
+      "<View style={styles.postingSignedAmount}>",
+    );
+    expect(signedOpen >= 0).toBe(true);
+    const autoMarker = source.indexOf("{autoToggle.rendered ?", signedOpen);
+    expect(autoMarker > signedOpen).toBe(true);
+    const signedBlock = source.slice(signedOpen, autoMarker);
+    const toggleIdx = signedBlock.indexOf("styles.signToggle");
+    const inputIdx = signedBlock.indexOf("styles.postingAmountInput");
+    expect(toggleIdx >= 0 && inputIdx > toggleIdx).toBe(true);
+    expect(signedBlock.includes("!isRtlLayout()")).toBe(true);
+    expect(signedBlock.includes("</View>")).toBe(true);
+  });
+});

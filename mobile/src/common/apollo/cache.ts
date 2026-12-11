@@ -1,0 +1,54 @@
+import {
+  InMemoryCache,
+  type Reference,
+  type StoreObject,
+} from "@apollo/client";
+
+type Row = StoreObject | Reference;
+
+export const cache = new InMemoryCache({
+  typePolicies: {
+    Query: {
+      fields: {
+        // `EntryContext` has no id, so each (entryHash, ledgerId) is one object
+        // that a second write replaces. Two documents select this field with the
+        // same variables: transaction detail's adds `generated_from`, and Edit
+        // Transaction's omits it (a server older than 2026-10-21 rejects the
+        // field, w21/508). Replacing left the detail's document incomplete,
+        // logged Apollo's "Cache data may be lost" and sent the detail back to
+        // the network for data it already had (w22/031). Merging lets the two
+        // selections accumulate; a field the server sends (even as null) still
+        // overwrites. `common/apollo/__tests__/root-field-selections.test.ts`
+        // fails when another root field gets two selections without a policy.
+        getLedgerEntryContext: { merge: true },
+        // `LedgerAccountItem` has no id either, and Add Budget mounts two reads
+        // of this list for one ledger: the close dates, and the currencies each
+        // `open` allows, a document of its own because an older server refuses
+        // the field (w23-routine/319). Each write replaced the other's rows, so
+        // the two would send each other back to the network. A row merges with
+        // the cached row of the same account; the incoming list still decides
+        // which accounts there are, in its order.
+        getLedgerAccountDirectives: {
+          merge(
+            existing: readonly Row[] | undefined,
+            incoming: readonly Row[],
+            { readField, mergeObjects },
+          ) {
+            if (!existing) return incoming;
+            const before = new Map<string, Row>();
+            for (const row of existing) {
+              const account = readField<string>("account", row);
+              if (typeof account === "string") before.set(account, row);
+            }
+            return incoming.map((row) => {
+              const account = readField<string>("account", row);
+              const cached =
+                typeof account === "string" ? before.get(account) : undefined;
+              return cached ? mergeObjects(cached, row) : row;
+            });
+          },
+        },
+      },
+    },
+  },
+});

@@ -1,0 +1,198 @@
+import { useQuery } from "@apollo/client/react";
+import {
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/common/components/ui/table";
+import { Skeleton } from "@/common/components/ui/skeleton";
+import { Database } from "lucide-react";
+import {
+  GetLedgerPostingsPerAccountDocument,
+  type GetLedgerPostingsPerAccountQuery,
+  type GetLedgerPostingsPerAccountQueryVariables,
+} from "@/graphql/definitions";
+import { Link, useParams } from "@tanstack/react-router";
+import { useLedgerSearchParams } from "@/common/hooks/use-ledger-search-params";
+import { useTranslations } from "@/common/hooks/use-translations";
+import { useErrorMessage } from "@/common/lib/errors/error-message";
+import { useQueryRetry } from "@/common/hooks/use-query-retry";
+import { useFormatNumber } from "@/common/hooks/use-format-number";
+import { useAccountReportEligibility } from "@/common/hooks/use-account-report-eligibility";
+import {
+  ACCOUNT_CELL_CLASS,
+  StatisticsErrorState,
+  StatisticsSection,
+} from "./statistics-section";
+import { AccountPath } from "@/common/components/account-name";
+
+/**
+ * Loading state component for postings per account query
+ */
+function PostingsPerAccountLoadingState() {
+  const { t } = useTranslations();
+  return (
+    <StatisticsSection
+      icon={Database}
+      title={t("page.statistics.postingsPerAccount")}
+      description={t("page.statistics.loadingQueryResults")}
+    >
+      <TableHeader>
+        <TableRow className="bg-muted/50">
+          <TableHead className="whitespace-nowrap px-2 sm:px-3 py-1.5 sm:py-2 text-muted-foreground text-xs sm:text-sm">
+            {t("component.searchControls.account")}
+          </TableHead>
+          <TableHead className="text-end whitespace-nowrap px-2 sm:px-3 py-1.5 sm:py-2 text-muted-foreground text-xs sm:text-sm">
+            {t("page.statistics.count")}
+          </TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {Array.from({ length: 8 }).map((_, i) => (
+          <TableRow key={i}>
+            <TableCell>
+              <Skeleton className="h-3 sm:h-4 w-32 sm:w-48" />
+            </TableCell>
+            <TableCell>
+              <Skeleton className="h-3 sm:h-4 w-12 sm:w-16 ml-auto" />
+            </TableCell>
+          </TableRow>
+        ))}
+      </TableBody>
+    </StatisticsSection>
+  );
+}
+
+/**
+ * Postings per account table — filtered Statistics report stream counts.
+ */
+function PostingsPerAccountTable({
+  data,
+  ledgerId,
+}: {
+  data: GetLedgerPostingsPerAccountQuery;
+  ledgerId: string;
+}) {
+  const { t } = useTranslations();
+  const formatNum = useFormatNumber();
+  const hasReport = useAccountReportEligibility(ledgerId);
+  const rows = data.getLedgerPostingsPerAccount;
+  const { ledgerOwner, ledgerName } = useParams({
+    from: "/ledger/$ledgerOwner/$ledgerName/statistics",
+  });
+  const totalRows = rows.length;
+
+  if (totalRows === 0) {
+    return (
+      <div>
+        <h2 className="flex items-center gap-2 text-lg font-semibold mb-2">
+          <Database className="h-5 w-5" />
+          {t("page.statistics.postingsPerAccount")}
+        </h2>
+        <p className="text-sm text-muted-foreground mb-4">
+          {t("page.statistics.noDataAvailableForQuery")}
+        </p>
+        <div className="flex items-center justify-center py-12 border rounded-md">
+          <p className="text-muted-foreground">
+            {t("page.statistics.noResultsFromQuery")}
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <StatisticsSection
+      icon={Database}
+      title={t("page.statistics.postingsPerAccount")}
+      description={t("page.statistics.postingsPerAccountSummary", {
+        count: totalRows,
+      })}
+    >
+      <TableHeader>
+        <TableRow className="bg-muted/50">
+          <TableHead className="whitespace-nowrap px-2 sm:px-3 py-1.5 sm:py-2 text-muted-foreground text-xs sm:text-sm">
+            {t("component.searchControls.account")}
+          </TableHead>
+          <TableHead className="text-end whitespace-nowrap px-2 sm:px-3 py-1.5 sm:py-2 text-muted-foreground text-xs sm:text-sm">
+            {t("page.statistics.count")}
+          </TableHead>
+        </TableRow>
+      </TableHeader>
+      <TableBody>
+        {rows.map((row) => (
+          <TableRow key={row.account}>
+            <TableCell className={ACCOUNT_CELL_CLASS}>
+              {hasReport(row.account) ? (
+                <Link
+                  to="/ledger/$ledgerOwner/$ledgerName/account/$accountName"
+                  params={{
+                    ledgerOwner,
+                    ledgerName,
+                    accountName: row.account,
+                  }}
+                  className="text-primary hover:text-primary/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-sm"
+                >
+                  <AccountPath account={row.account} />
+                </Link>
+              ) : (
+                <AccountPath account={row.account} />
+              )}
+            </TableCell>
+            <TableCell className="text-end font-mono text-xs sm:text-sm whitespace-nowrap px-2 sm:px-3 py-1.5 sm:py-2">
+              {formatNum(row.count)}
+            </TableCell>
+          </TableRow>
+        ))}
+      </TableBody>
+    </StatisticsSection>
+  );
+}
+
+/**
+ * Postings per Account Component
+ * Self-contained component that fetches and displays postings count per account
+ * for the active ledger search filters.
+ */
+export function PostingsPerAccount({ ledgerId }: { ledgerId: string }) {
+  const { t } = useTranslations();
+  const ledgerFilters = useLedgerSearchParams();
+  const formatError = useErrorMessage();
+
+  const { data, loading, error, refetch } = useQuery<
+    GetLedgerPostingsPerAccountQuery,
+    GetLedgerPostingsPerAccountQueryVariables
+  >(GetLedgerPostingsPerAccountDocument, {
+    variables: {
+      ledgerId: ledgerId,
+      time: ledgerFilters.searchParams.time,
+      filter: ledgerFilters.searchParams.filter,
+      account: ledgerFilters.searchParams.account,
+    },
+    skip: !ledgerId,
+  });
+
+  const { failure, retrying, retry } = useQueryRetry(error, refetch);
+
+  if (failure) {
+    return (
+      <StatisticsErrorState
+        error={failure}
+        description={t("page.statistics.failedToLoadPostingsData")}
+        message={formatError(failure)}
+        onRetry={retry}
+        retrying={retrying}
+      />
+    );
+  }
+  if (loading) {
+    return <PostingsPerAccountLoadingState />;
+  }
+
+  if (!data) {
+    return null;
+  }
+
+  return <PostingsPerAccountTable data={data} ledgerId={ledgerId} />;
+}

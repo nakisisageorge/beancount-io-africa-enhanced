@@ -1,0 +1,334 @@
+export interface TranslationEntry {
+  message: string;
+  description: string;
+}
+
+const caAiAgent: Record<string, TranslationEntry> = {
+  "aiAgent.title": {
+    message: "Pregunta a Beancount.io",
+    description: "Title for AI chat feature",
+  },
+  "aiAgent.placeholder": {
+    message:
+      "Pregunta sobre el vostre llibre major o adjunta un rebut o extracte…",
+    description: "Input placeholder text",
+  },
+  "aiAgent.readOnlyTitle": {
+    message: "Assistent de només lectura",
+    description: "Title of the agent permission notice",
+  },
+  "aiAgent.readOnlyDescription": {
+    message:
+      "Podeu fer preguntes i analitzar fitxers. Els canvis requereixen permís d'escriptura, però puc preparar-los per a vós.",
+    description: "Explanation shown when the agent cannot change the ledger",
+  },
+  "aiAgent.welcome": {
+    message:
+      "Hola! Sóc el vostre assistent d'IA per a Beancount, aquí per ajudar-vos amb la vostra comptabilitat en text pla.\n\n" +
+      "Puc:\n" +
+      "• Explicar la sintaxi de Beancount i depurar errors\n" +
+      "• Guiar-vos en l'escriptura de transaccions, comptes i directives\n" +
+      "• Respondre preguntes de comptabilitat i teneduria de llibres\n" +
+      "• Ajudar amb consultes, informes i bones pràctiques\n\n" +
+      "Què voleu saber?",
+    description: "Welcome message shown when chat loads",
+  },
+  "aiAgent.quickAskPlaceholder": {
+    message: "Pregunteu-me qualsevol cosa sobre aquest llibre major...",
+    description: "Placeholder for quick ask input on overview page",
+  },
+  "aiAgent.ask": {
+    message: "Preguntar",
+    description: "Button text to submit quick question",
+  },
+  "aiAgent.stop": {
+    message: "Atura",
+    description: "Accessible name for stopping an in-progress AI response",
+  },
+  "aiAgent.stopped": {
+    message: "Generació aturada",
+    description: "Toast shown after the user stops an in-progress AI response",
+  },
+  "aiAgent.upgradeTitle": {
+    message: "Queden pocs tokens d'IA",
+    description: "Title for upgrade panel when near AI usage cap",
+  },
+  "aiAgent.upgradeDescription": {
+    message:
+      "Heu utilitzat {used} de {max} tokens aquest mes. Canvieu a un pla superior per obtenir-ne més.",
+    description: "Description for upgrade panel showing usage",
+  },
+  "aiAgent.upgradeCta": {
+    message: "Actualitzar",
+    description: "Button text to upgrade plan",
+  },
+  "aiAgent.premiumTier": {
+    message: "Premium",
+    description: "Premium tier name",
+  },
+  "aiAgent.growthTier": {
+    message: "Creixement",
+    description: "Growth tier name",
+  },
+  "aiAgent.organizationTier": {
+    message: "Organització",
+    description: "Organization tier name",
+  },
+  "aiAgent.perMonth": {
+    message: "/mes",
+    description: "Per month pricing suffix",
+  },
+  "aiAgent.tokensPerMonth": {
+    message: "{count} tokens / mes",
+    description: "Number of AI tokens included in a tier",
+  },
+  "aiAgent.popular": {
+    message: "Popular",
+    description: "Badge label for the most popular tier",
+  },
+  "aiAgent.editApproval.title": {
+    message: "Sol·licitud d'edició",
+    description: "Title for the file edit approval card",
+  },
+  "aiAgent.editApproval.approve": {
+    message: "Aprova",
+    description: "Button to approve an AI file edit",
+  },
+  "aiAgent.editApproval.deny": {
+    message: "Denega",
+    description: "Button to deny an AI file edit",
+  },
+  "aiAgent.editApproval.approved": {
+    message: "Aprovat",
+    description: "Badge shown after user approved the edit",
+  },
+  "aiAgent.editApproval.denied": {
+    message: "Denegat",
+    description: "Badge shown after user denied the edit",
+  },
+  "aiAgent.editApproval.newFile": {
+    message: "Fitxer nou",
+    description: "Label in diff block when creating a new file",
+  },
+  "aiAgent.editApproval.replaceFile": {
+    message: "Substitueix el fitxer",
+    description: "Label in diff block when replacing an entire file",
+  },
+  "aiAgent.editApproval.deleteFile": {
+    message: "Suprimeix el fitxer",
+    description: "Label in diff block when deleting a file",
+  },
+  "aiAgent.receiptApproval.title": {
+    message: "Registra la transacció del rebut",
+    description: "Title of the receipt transaction approval card",
+  },
+  "aiAgent.receiptApproval.preparing": {
+    message: "S'està preparant la transacció…",
+    description: "Status while the receipt transaction is being prepared",
+  },
+  "aiAgent.receiptApproval.recorded": {
+    message: "Transacció registrada",
+    description: "Status after the receipt transaction was recorded",
+  },
+  "aiAgent.receiptApproval.failed": {
+    message: "No s'ha pogut registrar la transacció",
+    description: "Error when recording the receipt transaction failed",
+  },
+  "aiAgent.receiptApproval.date": {
+    message: "Data",
+    description: "Label for the receipt transaction date",
+  },
+  "aiAgent.receiptApproval.payee": {
+    message: "Beneficiari",
+    description: "Label for the receipt transaction payee",
+  },
+  "aiAgent.receiptApproval.amount": {
+    message: "Import",
+    description: "Label for the receipt transaction amount",
+  },
+  "aiAgent.receiptApproval.expense": {
+    message: "Despesa",
+    description: "Label for the receipt expense account",
+  },
+  "aiAgent.receiptApproval.payment": {
+    message: "Pagament",
+    description: "Label for the receipt payment account",
+  },
+  "aiAgent.signInToAsk": {
+    message:
+      "Inicieu la sessió per fer preguntes sobre aquest llibre comptable.",
+    description: "Notice beside the Ask composer for signed-out visitors",
+  },
+  "aiAgent.signInToAttach": {
+    message:
+      "La vostra pregunta serà aquí quan inicieu la sessió. Torneu a triar el fitxer quan hi torneu.",
+    description: "Sign-in prompt when a visitor tries to attach a file",
+  },
+  "aiAgent.attachFile": {
+    message: "Adjunta un fitxer",
+    description: "Aria label for the attach file button in the chat input",
+  },
+  "aiAgent.removeAttachment": {
+    message: "Elimina {fileName}",
+    description:
+      "Aria label for removing a staged attachment; {fileName} is the attachment file name",
+  },
+  "aiAgent.attachmentFailed": {
+    message: "ha fallat",
+    description: "Chip label when an attachment failed to upload",
+  },
+  "aiAgent.scrollToBottom": {
+    message: "Desplaçar-se al final",
+    description: "Aria label for the scroll to bottom button in the chat",
+  },
+  "aiAgent.attachment": {
+    message: "fitxer adjunt",
+    description: "Fallback filename for an attachment",
+  },
+  "aiAgent.toolList": {
+    message: "Llista",
+    description: "Label for the list-files AI tool",
+  },
+  "aiAgent.toolRead": {
+    message: "Llegir",
+    description: "Label for the read-file AI tool",
+  },
+  "aiAgent.checkingLedgerContext": {
+    message: "Comprovació del context del llibre major",
+    description: "Status while AI tools inspect a ledger",
+  },
+  "aiAgent.checkedFiles": {
+    message: "S'han comprovat {count} fitxers",
+    description:
+      "Summary of files inspected by AI tools - interpolation: {count} (base key for pluralization)",
+  },
+  "aiAgent.checkedFiles_one": {
+    message: "S'ha comprovat {count} fitxer",
+    description:
+      "Summary of files inspected by AI tools - interpolation: {count} - singular form",
+  },
+  "aiAgent.checkedFiles_many": {
+    message: "S'han comprovat {count} fitxers",
+    description:
+      "Summary of files inspected by AI tools - interpolation: {count} - form for large round counts such as millions",
+  },
+  "aiAgent.checkedFiles_other": {
+    message: "S'han comprovat {count} fitxers",
+    description:
+      "Summary of files inspected by AI tools - interpolation: {count} - plural form",
+  },
+  "aiAgent.ranQueries": {
+    message: "S'han executat {count} consultes",
+    description:
+      "Summary of queries run by AI tools - interpolation: {count} (base key for pluralization)",
+  },
+  "aiAgent.ranQueries_one": {
+    message: "S'ha executat {count} consulta",
+    description:
+      "Summary of queries run by AI tools - interpolation: {count} - singular form",
+  },
+  "aiAgent.ranQueries_many": {
+    message: "S'han executat {count} consultes",
+    description:
+      "Summary of queries run by AI tools - interpolation: {count} - form for large round counts such as millions",
+  },
+  "aiAgent.ranQueries_other": {
+    message: "S'han executat {count} consultes",
+    description:
+      "Summary of queries run by AI tools - interpolation: {count} - plural form",
+  },
+  "aiAgent.usedTools": {
+    message: "S'han utilitzat {count} eines",
+    description:
+      "Summary of tools used by the AI - interpolation: {count} (base key for pluralization)",
+  },
+  "aiAgent.usedTools_one": {
+    message: "S'ha utilitzat {count} eina",
+    description:
+      "Summary of tools used by the AI - interpolation: {count} - singular form",
+  },
+  "aiAgent.usedTools_many": {
+    message: "S'han utilitzat {count} eines",
+    description:
+      "Summary of tools used by the AI - interpolation: {count} - form for large round counts such as millions",
+  },
+  "aiAgent.usedTools_other": {
+    message: "S'han utilitzat {count} eines",
+    description:
+      "Summary of tools used by the AI - interpolation: {count} - plural form",
+  },
+  "aiAgent.unknownBlock": {
+    message: "Bloc desconegut",
+    description: "Fallback label for an unsupported AI message block",
+  },
+  "aiAgent.editApproval.preparingChanges": {
+    message: "S'estan preparant els canvis...",
+    description: "Status while AI file changes are prepared",
+  },
+  "aiAgent.editApproval.appliedOperations": {
+    message: "S'han aplicat {count} operacions",
+    description:
+      "Success status for applied AI file operations - interpolation: {count} (base key for pluralization)",
+  },
+  "aiAgent.editApproval.appliedOperations_one": {
+    message: "S'ha aplicat {count} operació",
+    description:
+      "Success status for applied AI file operations - interpolation: {count} - singular form",
+  },
+  "aiAgent.editApproval.appliedOperations_many": {
+    message: "S'han aplicat {count} operacions",
+    description:
+      "Success status for applied AI file operations - interpolation: {count} - form for large round counts such as millions",
+  },
+  "aiAgent.editApproval.appliedOperations_other": {
+    message: "S'han aplicat {count} operacions",
+    description:
+      "Success status for applied AI file operations - interpolation: {count} - plural form",
+  },
+  "aiAgent.editApproval.failed": {
+    message: "L'edició ha fallat",
+    description: "Fallback error for a failed AI file edit",
+  },
+  "aiAgent.starterPromptExpenses": {
+    message: "Desglossar les despeses del mes passat",
+    description: "Starter prompt chip asking about top recent expenses",
+  },
+  "aiAgent.starterPromptNetWorth": {
+    message: "Resumeix la tendència del meu patrimoni net",
+    description: "Starter prompt chip asking for a net worth summary",
+  },
+  "aiAgent.starterPromptAssets": {
+    message: "Mostra la meva distribució actual d'actius",
+    description: "Starter prompt chip asking for current asset allocation",
+  },
+  "aiAgent.starterPromptReview": {
+    message: "Trobar assentaments sense categoria o inusuals",
+    description:
+      "Starter prompt chip asking to review uncategorized or unusual entries",
+  },
+  "aiAgent.attachFormatsHint": {
+    message: "PDF, CSV o imatge de rebut",
+    description:
+      "Short hint beside the attach button showing supported file types",
+  },
+  "aiAgent.enterToSend": {
+    message: "Enter per enviar",
+    description: "Keyboard shortcut hint beside the send button",
+  },
+  "aiAgent.newChat": {
+    message: "Nou xat",
+    description: "Button label to reset and start a new AI agent conversation",
+  },
+  "aiAgent.generating": {
+    message: "Generant…",
+    description:
+      "Short status label beside the stop button while a response is generating",
+  },
+  "aiAgent.restorePrompt": {
+    message: "Restaurar consulta",
+    description:
+      "Button label in error banner to copy the failed message back into the composer",
+  },
+};
+
+export default caAiAgent;

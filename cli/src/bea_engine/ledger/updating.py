@@ -1,0 +1,2200 @@
+"""Locate and rewrite transactions for `bea-engine update`.
+
+An imported row is found by the identity its importer wrote: the `import-id`
+metadata every bea import stamps, the `ref` metadata bank importers use, or
+the bank's own ID that bea's import keeps beside its import-id (`bank_id`,
+`fitid`, ...). Any may repeat across entries — a re-imported statement, a
+transfer both of whose legs carry the bank's reference — so a repeated value
+is refused rather than guessed at, and `file:line` names the entry outright:
+any of its own lines, such as the posting location `bea query` prints. Only
+entries written in a ledger file resolve: a plugin-synthesized row has no
+source lines to rewrite.
+
+A rewrite touches only the entry's own lines — its header for a flag,
+narration or tags, its posting lines for an account retarget — so neighbours
+keep their bytes. Only a narration that spanned lines, replaced by one-line
+text, removes the continuation lines it no longer needs. The rewritten file is
+validated as a whole and installed through the same locked, atomic replace
+every other writer uses.
+"""
+
+from __future__ import annotations
+
+import bisect
+import codecs
+import math
+import os
+import re
+import unicodedata
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import ExitStack
+from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, NamedTuple
+
+from bea_engine import protocol
+from bea_engine.amounts import JsonFloat
+from bea_engine.ledger import reader
+from bea_engine.ledger import write as ledger_write
+from bea_engine.ledger.formatting import PostingColumns
+from bea_engine.ledger.text import (
+    BANK_ID_KEYS,
+    IMPORT_ID_KEYS,
+    FileDiffer,
+    decode_error_message,
+    is_encrypted_member,
+    ledger_roots,
+    parse_account,
+    require_flag,
+    require_tag,
+    single_line,
+    unified_file_diff,
+)
+from bea_engine.query import format_errors, same_file
+
+TYPES = ("transaction", "transactions")
+
+
+def _location_shape(id_text: str) -> tuple[str, int] | None:
+    """The `(file, line)` an id is shaped as, or None when it names no line.
+
+    The split is on the last colon, so a Windows drive letter survives it.
+    One trailing colon is Beancount's own `file:line:` spelling, the one
+    `bea query`'s `location` and every `bea check` error print; read as an id,
+    it sent a copied location to the import-id lookup (w1/392).
+    """
+    path_text, separator, line_text = id_text.removesuffix(":").rpartition(":")
+    # `isdecimal`, not `isdigit`: a superscript `²` or circled `②` is a digit
+    # `int()` cannot read, and an id such as `statement:²` crashed the lookup
+    # (w5/1041); it is metadata to match, not a line number.
+    if not separator or not path_text or not line_text.isdecimal():
+        return None
+    lineno = int(line_text)
+    if lineno < 1:
+        return None
+    return path_text, lineno
+
+
+def _location_bases(root: Path | None) -> list[str]:
+    """The folders a relative `file:line` path is looked for in, as a refusal names them."""
+    bases: list[str] = []
+    try:
+        bases.append(os.getcwd())
+    except OSError:
+        pass
+    if root is not None:
+        folder = os.path.dirname(os.path.abspath(root))
+        if folder not in bases:
+            bases.append(folder)
+    return bases
+
+
+def _file_key(filename: Any) -> str:
+    """The form two entries' `filename`s are compared in."""
+    return os.path.normcase(os.path.abspath(str(filename)))
+
+
+def _same_path(path: Path, filename: str) -> bool:
+    """Whether `path` names the file an entry records as its `filename`.
+
+    Compared by identity where the filesystem allows it, so a symlinked or
+    case-variant spelling of the ledger still resolves; otherwise by
+    normalized absolute path.
+    """
+    try:
+        if os.path.samefile(path, filename):
+            return True
+    except OSError:
+        pass
+    return _file_key(path) == _file_key(filename)
+
+
+def parse_location(id_text: str, root: Path | None = None, entries: Sequence[Any] = ()) -> tuple[Path, int] | None:
+    """A `file:line` reference, or None when the text is not one.
+
+    The path must name an existing file, so an import-id such as `stmt:42` is
+    metadata, not a location. A relative path is read from the working
+    directory and then from the root ledger's folder: `--into`, `include`
+    lines and the `WRITTEN IN` listings spell a ledger's files from there, and
+    a location written the same way named no file from the parent folder, so
+    it fell through to the import-id lookup (w1/340). When both name a file,
+    the first one holding `entries` wins, the working directory's on a tie.
+    """
+    shape = _location_shape(id_text)
+    if shape is None:
+        return None
+    path_text, lineno = shape
+    path = Path(path_text)
+    candidates = [path]
+    if not path.is_absolute() and root is not None:
+        # Kept as typed from the working directory, so a refusal names it so.
+        candidates.append(Path(os.path.dirname(os.path.abspath(root))) / path)
+    existing = [candidate for candidate in candidates if candidate.is_file()]
+    if not existing:
+        return None
+    if len(existing) > 1:
+        files = {(entry.meta or {}).get("filename") for entry in entries}
+        named = [name for name in files if isinstance(name, str) and name]
+        existing.sort(key=lambda candidate: not any(_same_path(candidate, name) for name in named))
+    return existing[0], lineno
+
+
+def _no_file_named(id_text: str, root: Path | None) -> str:
+    """`, and FILE is not a file under ...` for an id shaped `file:line`, or nothing.
+
+    The import-id refusal alone never said the id was tried as a location,
+    nor where its file was looked for (w1/340).
+    """
+    shape = _location_shape(id_text)
+    if shape is None:
+        return ""
+    path_text = shape[0]
+    bases = [] if Path(path_text).is_absolute() else _location_bases(root)
+    where = f" under {' or '.join(bases)}" if bases else ""
+    return f", and {path_text!r} is not a file{where}"
+
+
+def _same_location(entry: Any, path: Path, lineno: int) -> bool:
+    """Whether the entry is written at `path:lineno`."""
+    meta = entry.meta or {}
+    if meta.get("lineno") != lineno:
+        return False
+    filename = meta.get("filename")
+    if not isinstance(filename, str) or not filename:
+        return False
+    return _same_path(path, filename)
+
+
+def _metadata_values(entry: Any, key: str) -> list[str]:
+    """The entry's values for a metadata key, as the id forms compare them.
+
+    A `ref` may be typed — a date, a decimal — where an import-id is always a
+    string, so both compare as strings. A decimal also answers to the
+    fixed-point text listings print, since `str()` reads `0.00000001` as
+    `1E-8` and the id copied from `bea list` found nothing (w5/1030).
+    """
+    value = (entry.meta or {}).get(key)
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value]
+    forms = [str(value)]
+    if isinstance(value, Decimal) and format(value, "f") not in forms:
+        forms.append(format(value, "f"))
+    return forms
+
+
+def _where(entry: Any) -> str:
+    """The entry's `file:line`, for an error that names each match."""
+    meta = entry.meta or {}
+    return f"{meta.get('filename', '?')}:{meta.get('lineno', '?')}"
+
+
+def _ambiguous(id_text: str, key: str, matches: list[Any]) -> protocol.UsageError:
+    places = ", ".join(_where(entry) for entry in matches)
+    if key == "location":
+        return protocol.UsageError(
+            f"Location {id_text} holds {len(matches)} transactions ({places}); "
+            "a plugin duplicated the entry, so it cannot be updated in place. Nothing was written."
+        )
+    return protocol.UsageError(
+        f"{key} {id_text!r} matches {len(matches)} transactions ({places}); "
+        "name one with file:line instead. Nothing was written."
+    )
+
+
+# The id tiers a row's id is looked up in, in order.
+_ID_TIERS = (IMPORT_ID_KEYS, ("ref",), BANK_ID_KEYS)
+
+# One logical line: runs to the first line break outside a string, a comment
+# included, so a metadata string that spans lines belongs to its key's line.
+_LOGICAL_LINE = re.compile(r'(?:[^"\n;]|"(?:[^"\\]|\\.)*")*(?:;[^\n]*)?', re.DOTALL)
+
+
+def _own_end(entry: Any, lines: list[str], limit: int) -> int:
+    """The last 1-based line of the transaction's own text, at most `limit`.
+
+    The entry runs from its header past its last posting line to that
+    posting's metadata: the indented lines below it, each continuing while a
+    string it opens is unclosed. An indented comment between them belongs to
+    the entry; a blank line or an unindented one ends it, as it ends the
+    transaction for the parser.
+    """
+    meta = entry.meta or {}
+    source, start = meta.get("filename"), int(meta["lineno"])
+    # Only the lines the postings were parsed from: a plugin's posting may
+    # name another place.
+    posted = [
+        lineno
+        for posting in entry.postings
+        if (posting.meta or {}).get("filename") == source
+        and isinstance(lineno := (posting.meta or {}).get("lineno"), int)
+        and start < lineno <= limit
+    ]
+    anchor = max([start, *posted])
+
+    def logical_end(number: int) -> int:
+        text = "\n".join(lines[number - 1 : limit])
+        matched = _LOGICAL_LINE.match(text)
+        return number + text.count("\n", 0, matched.end() if matched else 0)
+
+    end = logical_end(anchor)
+    number = end + 1
+    while number <= limit:
+        line = lines[number - 1]
+        body = line.lstrip(" \t")
+        if body == line or not body.strip():
+            break
+        if body.startswith(";"):
+            number += 1
+            continue
+        end = logical_end(number)
+        number = end + 1
+    return min(end, limit)
+
+
+class EntryIndex:
+    """What locating a transaction and spanning its lines read, computed once per load.
+
+    A batch row once rescanned the whole ledger for itself: the shared
+    locations, the on-disk test of every entry, a pass per id tier, and
+    another walk of every entry for its span. A 2,000-row preview of a
+    22,000-transaction file took minutes (w1/374).
+    """
+
+    def __init__(self, entries: Sequence[Any], held_back: Sequence[tuple[str, Any]] = ()) -> None:
+        from beancount.core.data import Transaction
+
+        self._entries = entries
+        # Written transactions a plugin consumed: never located, but named
+        # for what they are instead of "not in this ledger" (w1/479).
+        self._held_back = [(plugin, entry) for plugin, entry in held_back if isinstance(entry, Transaction)]
+        shared = reader.shared_locations(entries)
+        self._at_line: dict[int, list[Any]] = {}
+        self._tiers: list[dict[str, list[Any]]] = [{} for _ in _ID_TIERS]
+        written: dict[str, list[int]] = {}
+        starts: dict[str, set[int]] = {}
+        for entry in entries:
+            # Synthesized entries never resolve and never bound a span, so a
+            # plugin row stamped inside one cannot truncate the edit.
+            if _generated(entry, shared):
+                continue
+            meta = entry.meta
+            written.setdefault(_file_key(meta["filename"]), []).append(meta["lineno"])
+            if not isinstance(entry, Transaction):
+                continue
+            self._at_line.setdefault(meta["lineno"], []).append(entry)
+            starts.setdefault(meta["filename"], set()).add(meta["lineno"])
+            for keys, tier in zip(_ID_TIERS, self._tiers, strict=True):
+                for value in dict.fromkeys(value for key in keys for value in _metadata_values(entry, key)):
+                    tier.setdefault(value, []).append(entry)
+        self._written = {key: sorted(numbers) for key, numbers in written.items()}
+        # Each file's transaction header lines, as the parser named the file.
+        self._starts = {filename: sorted(numbers) for filename, numbers in starts.items()}
+        self._lines: dict[str, list[str] | None] = {}
+
+    def _file_lines(self, filename: str) -> list[str] | None:
+        """The file's lines as the lexer counts them, or None when it cannot be read as text."""
+        if filename not in self._lines:
+            if is_encrypted_member(filename):
+                # Read decrypted, as the loader read it, so a `file:line` there
+                # resolves to the entry that `locate_changes` then refuses (w1/503).
+                decrypted = reader.decrypted_text(filename)
+                self._lines[filename] = None if decrypted is None else decrypted.split("\n")
+                return self._lines[filename]
+            try:
+                text, _ = _decode(Path(filename), Path(filename).read_bytes())
+            except (OSError, protocol.LedgerError):
+                self._lines[filename] = None
+            else:
+                self._lines[filename] = text.split("\n")
+        return self._lines[filename]
+
+    def _holding(self, path: Path, lineno: int) -> list[Any]:
+        """The on-disk transactions in `path` whose own lines include `lineno`.
+
+        A posting's location, the one `bea query` prints, a metadata line and
+        a posting's metadata all name their transaction (w1/392). Transactions
+        never overlap, so only the last one starting at or before the line can
+        hold it. The lines are read from the file only to tell where that
+        entry ends; the edit itself is planned against the loaded snapshot.
+        """
+        for filename, numbers in self._starts.items():
+            at = bisect.bisect_right(numbers, lineno) - 1
+            if at < 0 or not _same_path(path, filename):
+                continue
+            lines = self._file_lines(filename)
+            if lines is None:
+                continue
+            start = numbers[at]
+            matches = [entry for entry in self._at_line[start] if _same_location(entry, path, start)]
+            last = self.span(matches[0], len(lines))[1]
+            if any(lineno <= _own_end(entry, lines, last) for entry in matches):
+                return matches
+        return []
+
+    def locate(self, id_text: str, root: Path | None = None) -> Any:
+        """The one on-disk transaction `id_text` names.
+
+        `file:line` (or `file:line:`) resolves by location, its path read from
+        the working directory and then from the folder of `root`, the root
+        ledger, and its line any of the transaction's own lines; anything
+        else resolves by import-id (`IMPORT_ID_KEYS`, a merged transfer's
+        `import-id-2` included) first, `ref` second, and a bank ID
+        (`BANK_ID_KEYS`) third, so an import-id always wins when a `ref` or a bank
+        ID elsewhere spells the same value. A value two entries hold within one
+        tier, under one key or two, is ambiguous and an absent one is not found;
+        both are usage errors, because the caller named the wrong entry rather
+        than the ledger failing to load.
+        """
+        location = parse_location(id_text, root, self._entries)
+        if location is not None:
+            path, lineno = location
+            matches = [entry for entry in self._at_line.get(lineno, ()) if _same_location(entry, path, lineno)]
+            if not matches:
+                # Only the header line resolved, a line `bea query` never
+                # prints; the location it gives for the review-queue leg is
+                # the posting's own (w1/392).
+                matches = self._holding(path, lineno)
+            if len(matches) > 1:
+                raise _ambiguous(f"{path}:{lineno}", "location", matches)
+            if matches:
+                return matches[0]
+            self._refuse_held_back(
+                "", [held for held in self._held_back if self._held_back_holds(held[1], path, lineno)]
+            )
+            raise protocol.UsageError(
+                f"No transaction at {path}:{lineno}; the line holds no transaction of this ledger. Nothing was written."
+            )
+        # The loader reads metadata as NFC, so a decomposed id copied from the
+        # file is compared in that form too (w5/1030).
+        wanted = unicodedata.normalize("NFC", id_text)
+        # A merged transfer's `import-id-2` is the second account's own row id,
+        # the one `bea import` of that account reports as "already in the
+        # ledger"; refused here, it sent the user into the file (w1/373). The
+        # statement's own ID, which a CSV import keeps as `bank_id: "TX-1001"`
+        # beside `import-id: "bank:TX-1001"`, was refused the same way (w1/372).
+        # A tier's keys count as one, so two entries holding the value under
+        # different keys of the same tier are ambiguous too.
+        for keys, tier in zip(_ID_TIERS, self._tiers, strict=True):
+            matches = tier.get(wanted, [])
+            if len(matches) > 1:
+                held = [key for key in keys if any(wanted in _metadata_values(entry, key) for entry in matches)]
+                raise _ambiguous(id_text, " or ".join(held), matches)
+            if matches:
+                return matches[0]
+        for key in (key for keys in _ID_TIERS for key in keys):
+            self._refuse_held_back(
+                f"with {key} {id_text!r}",
+                [held for held in self._held_back if wanted in _metadata_values(held[1], key)],
+            )
+        raise protocol.UsageError(
+            f"No transaction with import-id, ref, or bank ID {id_text!r} in this ledger"
+            f"{_no_file_named(id_text, root)}. Nothing was written."
+        )
+
+    def _held_back_holds(self, entry: Any, path: Path, lineno: int) -> bool:
+        """Whether `path:lineno` is one of a held-back transaction's own lines."""
+        filename = (entry.meta or {}).get("filename")
+        if not isinstance(filename, str) or not _same_path(path, filename):
+            return False
+        lines = self._file_lines(filename)
+        start = int(entry.meta["lineno"])
+        return lines is not None and start <= lineno <= _own_end(entry, lines, len(lines))
+
+    @staticmethod
+    def _refuse_held_back(named: str, held: list[tuple[str, Any]]) -> None:
+        """Refuse an id that names written transactions no loaded entry holds, saying so (w1/479).
+
+        The line is in the file and `add` reads it there, but the edit is
+        planned and checked against the loaded ledger, which has no copy.
+        """
+        if not held:
+            return
+        plugin, entry = held[0]
+        subject = (
+            f"The transaction {named}, written at {_where(entry)}," if named else f"The transaction at {_where(entry)}"
+        )
+        raise protocol.UsageError(
+            f"{subject} is held back: {reader.held_back_reason(plugin, entry)}, and an update is planned and "
+            "checked against that ledger. Edit the entry in the file instead. Nothing was written."
+        )
+
+    def locate_changes(self, changes: _Changes, root: Path | None = None) -> Any:
+        """The transaction `changes.id` names (`locate`), recording the posting line it names in `changes.leg`.
+
+        A posting's own `file:line`, the location `bea query` prints for a
+        leg, picks that leg when the entry holds its account more than once;
+        `OLD=NEW` alone moved every posting at OLD (w1/476).
+        """
+        entry = self.locate(changes.id, root)
+        filename = (entry.meta or {}).get("filename")
+        if isinstance(filename, str) and is_encrypted_member(filename):
+            # Beancount decrypts the file only to load it: an edit would replace
+            # its ciphertext with plaintext, so it is refused by name, never
+            # reported as missing (w1/503).
+            raise protocol.UsageError(
+                f"The transaction at {_where(entry)} is in an encrypted file, and bea does not rewrite encrypted "
+                "files. Decrypt it, edit the entry, and encrypt it again. Nothing was written."
+            )
+        location = parse_location(changes.id, root, self._entries)
+        changes.leg = None
+        if location is not None:
+            path, lineno = location
+            if any(_same_location(posting, path, lineno) for posting in entry.postings):
+                changes.leg = lineno
+        return entry
+
+    def span(self, entry: Any, line_count: int) -> tuple[int, int]:
+        """The 1-based inclusive line span the entry's source lines occupy.
+
+        Bounded by the next written entry in the same file, or the end of file.
+        Trailing comments and blank lines between entries fall inside the span and
+        stay byte-identical: only the header line and the retargeted posting lines
+        are ever rewritten.
+        """
+        meta = entry.meta or {}
+        start = int(meta["lineno"])
+        written = self._written.get(_file_key(meta["filename"]), [])
+        following = bisect.bisect_right(written, start)
+        return start, written[following] - 1 if following < len(written) else line_count
+
+
+def locate_transaction(entries: Sequence[Any], id_text: str, root: Path | None = None) -> Any:
+    """The one on-disk transaction `id_text` names among `entries` (`EntryIndex.locate`)."""
+    return EntryIndex(entries).locate(id_text, root)
+
+
+@dataclass
+class _Changes:
+    """One validated update request: which entry, and what about it changes."""
+
+    id: str
+    account: str | None = None
+    from_account: str | None = None
+    flag: str | None = None
+    tags: list[str] | None = None
+    narration: str | None = None
+    has_narration: bool = False
+    # The posting line `id` names as `file:line`, filled once it is located.
+    leg: int | None = None
+
+
+_REQUEST_FIELDS = ("id", "account", "flag", "tags", "narration")
+
+
+def _json_kind(value: Any) -> str:
+    """A JSON value as a refusal names it: `the boolean true`, `the number 1.5`, `an object`."""
+    if isinstance(value, bool):
+        return f"the boolean {'true' if value else 'false'}"
+    if isinstance(value, JsonFloat):
+        return f"the number {value.literal}"
+    if isinstance(value, dict):
+        return "an object"
+    if isinstance(value, list):
+        return "an array"
+    return type(value).__name__
+
+
+def _validate_request(request: dict[str, Any], *, csv: bool = False) -> _Changes:
+    """The request as validated changes, or a usage failure naming the problem.
+
+    Unknown keys are refused rather than ignored: a misspelled `acount` that
+    silently changed nothing would read as a categorized row. A `csv` row came
+    from a CSV mapping, which carries only an account and a flag, so a row
+    that changes nothing is pointed at those cells rather than at `tags` and
+    `narration`, columns the CSV form refuses (w1/380).
+    """
+    unknown = [key for key in request if key not in _REQUEST_FIELDS]
+    if unknown:
+        raise protocol.UsageError(
+            f"Unknown update field {', '.join(repr(key) for key in unknown)}; "
+            f"use {', '.join(_REQUEST_FIELDS)}. Nothing was written."
+        )
+    raw_id = request.get("id")
+    # An importer's `transaction_id: 12345` lists as a number, so a copied id
+    # arrives as one; read it as its decimal text, as the CSV form reads every
+    # id. Any other type is named rather than called missing (w1/378).
+    if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+        raw_id = str(raw_id)
+    elif raw_id is not None and not isinstance(raw_id, str):
+        raise protocol.UsageError(
+            f"'id' must be text or a whole number, not {_json_kind(raw_id)}. Nothing was written."
+        )
+    if not isinstance(raw_id, str) or not raw_id.strip():
+        raise protocol.UsageError(
+            "An update needs an 'id': an import-id, a ref, a bank ID, or file:line. Nothing was written."
+        )
+    changes = _Changes(id=raw_id)
+    account = request.get("account")
+    if account is not None:
+        if not isinstance(account, str) or not account.strip():
+            raise protocol.UsageError("'account' must be an account name, optionally as OLD=NEW. Nothing was written.")
+        changes.account = account.strip()
+    flag = request.get("flag")
+    if flag is not None:
+        if not isinstance(flag, str):
+            raise protocol.UsageError("'flag' must be a one-character flag such as '*' or '!'. Nothing was written.")
+        try:
+            changes.flag = require_flag(flag)
+        except ValueError as exc:
+            raise protocol.UsageError(f"{exc} Nothing was written.") from None
+    tags = request.get("tags")
+    if tags is not None:
+        if not isinstance(tags, list) or any(not isinstance(tag, str) for tag in tags):
+            raise protocol.UsageError("'tags' must be a list of tag names. Nothing was written.")
+        try:
+            changes.tags = [require_tag(tag) for tag in tags]
+        except ValueError as exc:
+            raise protocol.UsageError(f"{exc} Nothing was written.") from None
+    if "narration" in request:
+        narration = request["narration"]
+        if not isinstance(narration, str):
+            raise protocol.UsageError("'narration' must be a string. Nothing was written.")
+        # A field, so escaped like `add` escapes its fields: a pasted line
+        # break becomes a space rather than a second directive.
+        changes.narration = single_line(narration)
+        changes.has_narration = True
+    if changes.account is None and changes.flag is None and not changes.tags and not changes.has_narration:
+        remedy = (
+            "fill its account or flag cell, or drop the row"
+            if csv
+            else "pass 'account', 'flag', 'tags', or 'narration' alongside 'id'"
+        )
+        raise protocol.UsageError(f"Nothing to change: {remedy}. Nothing was written.")
+    return changes
+
+
+def _gate_load_errors(errors: list[Any], file: Path, *, allow_errors: bool) -> None:
+    """Refuse to plan an edit against a ledger that does not load.
+
+    The span and the line edits are computed from the parse; on a broken parse
+    they could name the wrong lines. `--allow-errors` tolerates pre-existing
+    errors the write itself does not touch, like every other writer, and the
+    refusal says so as theirs does: `bea check`'s bare `N error(s).` named
+    neither that nothing was written nor the remedy (w1/378).
+    """
+    if errors and not allow_errors:
+        raise ledger_write.preexisting_refusal(errors, format_errors(errors, file))
+
+
+def _generated(entry: Any, shared: frozenset[tuple[str, int]]) -> bool:
+    """Whether the entry is plugin-synthesized rather than written in its file."""
+    return reader.entry_generated(entry, type(entry).__name__.lower(), shared)
+
+
+_HEADER_DATE = re.compile(r"\d{4,}[-/]\d+[-/]\d+")
+_HEADER_STRING = re.compile(r'"(?:[^"\\]|\\.)*"', re.DOTALL)
+_HEADER_MARK = re.compile(r"[#^][A-Za-z0-9\-_/.]+")
+_TAG_CHARACTER = re.compile(r"[A-Za-z0-9\-_/.]")
+
+
+@dataclass
+class _Header:
+    """A transaction header's token spans, as offsets into its logical text.
+
+    The logical header runs from the date to the first line break outside a
+    string, so a payee or narration that continues onto later lines belongs
+    to it whole (w5/1026).
+    """
+
+    end: int
+    flag: tuple[int, int]
+    strings: list[tuple[int, int]]
+    marks: list[tuple[int, int]]
+
+
+def _skip_gap(text: str, at: int) -> int:
+    """The offset past the spaces, tabs and carriage returns the lexer ignores."""
+    while at < len(text) and text[at] in " \t\r":
+        at += 1
+    return at
+
+
+def _lex_header(text: str) -> _Header | None:
+    """The written header's spans, lexed as Beancount's lexer does, or None.
+
+    Tokens may touch without whitespace — `!"Merchant""Coffee"#tag^link` is
+    one flag, two strings, a tag and a link (w5/1039, w5/1042). `txn`, a
+    punctuation flag, or a capital letter followed by whitespace is the flag;
+    a `#` that starts a tag is a tag, not the flag.
+    """
+    date = _HEADER_DATE.match(text)
+    if date is None:
+        return None
+    at = _skip_gap(text, date.end())
+    if text.startswith("txn", at):
+        flag = (at, at + 3)
+    elif at < len(text) and (
+        text[at] in "*!&?%"
+        or (text[at] == "#" and _TAG_CHARACTER.match(text, at + 1) is None)
+        or ("A" <= text[at] <= "Z" and (at + 1 == len(text) or text[at + 1] in " \t\n"))
+    ):
+        flag = (at, at + 1)
+    else:
+        return None
+    strings: list[tuple[int, int]] = []
+    marks: list[tuple[int, int]] = []
+    at = flag[1]
+    while True:
+        at = _skip_gap(text, at)
+        if at == len(text) or text[at] == "\n":
+            break
+        if text[at] == ";":
+            newline = text.find("\n", at)
+            at = len(text) if newline < 0 else newline
+            break
+        token = _HEADER_STRING.match(text, at) if not marks else None
+        if token is not None:
+            strings.append(token.span())
+        else:
+            token = _HEADER_MARK.match(text, at)
+            if token is None:
+                return None
+            marks.append(token.span())
+        at = token.end()
+    return _Header(end=at, flag=flag, strings=strings, marks=marks)
+
+
+def _fresh_tags(entry: Any, changes: _Changes) -> list[str]:
+    """The requested tags the entry does not already carry, in request order."""
+    return [tag for tag in dict.fromkeys(changes.tags or []) if tag not in set(entry.tags or ())]
+
+
+def _edit_header(text: str, entry: Any, changes: _Changes) -> tuple[str, int]:
+    """The logical header with the requested flag, narration and tags applied.
+
+    `text` runs from the header's first line to the entry's end; the answer is
+    the rewritten header and the length of the original header it replaces.
+    Each edit splices one written token's span, so adjacent strings, tags,
+    links, comments and spacing keep their bytes: the flag swaps only the flag
+    token, the narration lands in the written narration slot — the second of
+    two strings, the only one of one, or right after the flag of a bare header,
+    ahead of every tag and link — and new tags follow the last tag or link,
+    outside every string. Byte-identical when nothing about the header
+    changes: an equal flag keeps even the `txn` keyword's spelling.
+    """
+    header = _lex_header(text)
+    if header is None:  # pragma: no cover - the located entry parsed from these lines
+        raise protocol.UsageError(
+            f"Cannot update the entry at {_where(entry)}: its header line is no longer a transaction line. "
+            "Nothing was written."
+        )
+    original = text[: header.end]
+    flag_start, flag_end = header.flag
+    glued = flag_end < len(original) and original[flag_end] not in " \t\r\n"
+    # (start, end, replacement) in original offsets; at one offset, the
+    # earlier splice reads first.
+    splices: list[tuple[int, int, str]] = []
+    if changes.flag is not None and changes.flag != entry.flag:
+        # A capital letter is only a flag when whitespace follows it.
+        spaced = changes.flag.isalpha() and glued and not (changes.has_narration and not header.strings)
+        splices.append((flag_start, flag_end, changes.flag + (" " if spaced else "")))
+    if changes.has_narration:
+        assert changes.narration is not None
+        quoted = '"' + changes.narration.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        # The slot is the one the header writes — not the loaded payee's,
+        # which a plugin may have filled or dropped (w5/1026).
+        if header.strings:
+            start, end = header.strings[-1]
+            splices.append((start, end, quoted))
+        else:
+            splices.append((flag_end, flag_end, f" {quoted}" + (" " if glued else "")))
+    fresh = _fresh_tags(entry, changes) if changes.tags else []
+    if fresh:
+        # After the existing tags and links, which a reviewer reads left to right.
+        at = max(end for _, end in [header.flag, *header.strings, *header.marks])
+        splices.append((at, at, "".join(f" #{tag}" for tag in fresh)))
+    edited = original
+    for _, (start, end, replacement) in sorted(
+        enumerate(splices), key=lambda item: (item[1][0], item[0]), reverse=True
+    ):
+        edited = edited[:start] + replacement + edited[end:]
+    return edited, header.end
+
+
+def holding_account(options: dict[str, Any]) -> str:
+    """The account imports park uncategorized rows in under this ledger's roots."""
+    return f"{ledger_roots(options)[-1]}:Uncategorized"
+
+
+# The account ends at whitespace or at a comment's `;`, which may touch it:
+# `Expenses:Uncategorized; note` is that account (w5/1047).
+_POSTING_LINE = re.compile(r"^(\s+)((?:[*!&#?%]\s*|[A-Z]\s+)?)([^\s;]+)(.*)$")
+
+
+def _line_account(line: str) -> str | None:
+    """The account a posting line writes, as the loader reads it, or None for no posting line.
+
+    The loader reads the account in NFC; a decomposed `Café` in the file is
+    that same account (w5/1038). Metadata never matches: its key ends with a
+    colon, which no account does.
+    """
+    matched = _POSTING_LINE.match(line)
+    if matched is None or matched.group(3).endswith(":"):
+        return None
+    return unicodedata.normalize("NFC", matched.group(3))
+
+
+class _WrittenLeg(NamedTuple):
+    """A posting as its own line writes it, and the account the ledger's plugins read it as when that differs."""
+
+    account: str
+    units: Any
+    meta: dict[str, Any]
+    read_as: str | None
+
+
+def _as_written(entry: Any, lines: list[str], bounds: tuple[int, int]) -> Any:
+    """The entry with the legs its own posting lines among `lines` write, each named as written (w1/508).
+
+    An update rewrites the lines, so a retarget is matched against what they
+    write. A plugin that rewrites a posting's account but keeps its location
+    (a payee categorizer, `rename_accounts`) left no name both the loaded
+    entry and the file held: the loaded name was "no posting line names it",
+    the written one "no posting to it", and every retarget was refused. One
+    line is one leg, however many postings booking or a plugin made of it. A
+    posting no line writes, such as one a plugin adds, is left out: no update
+    can rewrite it, so no refusal offers its account. An entry none of whose
+    postings has its own line is returned as loaded.
+    """
+    start, end = bounds
+    last = min(end, len(lines))
+    source = (entry.meta or {}).get("filename")
+    legs: dict[int, _WrittenLeg] = {}
+    for posting in entry.postings:
+        meta = posting.meta or {}
+        lineno = meta.get("lineno")
+        if meta.get("filename") != source or not isinstance(lineno, int) or not start <= lineno <= last:
+            continue
+        written = _line_account(lines[lineno - 1])
+        if written is not None and lineno not in legs:
+            read_as = None if written == posting.account else posting.account
+            legs[lineno] = _WrittenLeg(written, posting.units, meta, read_as)
+    return entry._replace(postings=list(legs.values())) if legs else entry
+
+
+def _written_lines(entry: Any) -> set[int]:
+    """The 1-based lines of the entry's legs as written (`_as_written`)."""
+    return {posting.meta["lineno"] for posting in entry.postings if isinstance(posting, _WrittenLeg)}
+
+
+def _plugins_read(options: dict[str, Any]) -> str:
+    """Who reads a written account as another: the ledger's one plugin by name, or its plugins."""
+    names = list(dict.fromkeys(str(name) for name, _config in options.get("plugin") or ()))
+    return f"plugin {names[0]} reads" if len(names) == 1 else "the ledger's plugins read"
+
+
+def _posted(entry: Any, options: dict[str, Any]) -> str:
+    """The entry's accounts as its posting lines write them, each one a plugin reads as another saying so."""
+    return ", ".join(
+        f"{posting.account} (which {_plugins_read(options)} as {posting.read_as})"
+        if getattr(posting, "read_as", None)
+        else posting.account
+        for posting in entry.postings
+    )
+
+
+def _not_posted(entry: Any, options: dict[str, Any], old: str, new: str) -> protocol.UsageError:
+    """The refusal for an OLD the entry does not write, naming the line a plugin reads as OLD (w1/508).
+
+    `bea list` and reports show the loaded name, so that is the name a user
+    copies; the update rewrites the line, so it names what the line writes.
+    """
+    read = [posting for posting in entry.postings if getattr(posting, "read_as", None) == old]
+    if not read:
+        return protocol.UsageError(
+            f"No posting to {old} in the entry at {_where(entry)}; it posts to {_posted(entry, options)}. "
+            "Nothing was written."
+        )
+    lines = ", ".join(f"{_where(posting)} writes {posting.account}" for posting in read)
+    return protocol.UsageError(
+        f"No posting line of the entry at {_where(entry)} writes {old}: {lines}, which {_plugins_read(options)} "
+        f"as {old}. An update rewrites the line as written, so name that account: "
+        f"{read[0].account}={new}. Nothing was written."
+    )
+
+
+def _refuse_cancelling(entry: Any, held: list[str], old: str, new: str) -> None:
+    """Refuse moving the leg onto the entry's only other account.
+
+    Retargeting the review leg of a row imported from Assets:Checking onto
+    Assets:Checking posts `+5` and `-5` to one account: written with exit 0,
+    and the charge is gone from its balance (w1/328), as `bea import` refuses
+    for a counter account equal to its source (w5/468). Merging into another
+    account the entry already posts to, beside a third one, stays allowed.
+    """
+    if old != new and set(held) == {old, new}:
+        raise protocol.UsageError(
+            f"The entry at {_where(entry)} already posts to {new}; moving {old} there leaves every posting on "
+            f"{new}, so the entry would post against its own source and cancel out. Name the account its money "
+            "goes to or comes from. Nothing was written."
+        )
+
+
+class _Retarget(NamedTuple):
+    """The posting accounts a change retargets, and the one posting line it is limited to, if any."""
+
+    old: str
+    new: str
+    leg: int | None
+
+
+def _legs(entry: Any, account: str) -> list[Any]:
+    """The entry's postings to `account`."""
+    return [posting for posting in entry.postings if posting.account == account]
+
+
+def _named_posting(entry: Any, changes: _Changes) -> Any | None:
+    """The entry's posting whose own line the id named, or None."""
+    if changes.leg is None:
+        return None
+    source = (entry.meta or {}).get("filename")
+    return next(
+        (
+            posting
+            for posting in entry.postings
+            if (posting.meta or {}).get("lineno") == changes.leg and (posting.meta or {}).get("filename") == source
+        ),
+        None,
+    )
+
+
+def _doubled_legs(
+    entry: Any, account: str, *, holding: bool = True, claimed: Mapping[int, int] | None = None
+) -> protocol.UsageError:
+    """The refusal for an id naming the whole of an entry that posts to the account to retarget more than once.
+
+    It advised `OLD=NEW`, which with OLD the holding account moved every leg
+    at once, so a split receipt's two categories became one (w1/476). In a
+    batch, `claimed` maps the posting lines earlier rows name to those rows'
+    0-based indexes: the refusal lists only the legs no row names, since a
+    row naming the entry whole beside them was told to "merge them into one
+    row", which no one row can do for a split (w1/478).
+    """
+    claimed = claimed or {}
+    legs = _legs(entry, account)
+    times = "twice" if len(legs) == 2 else f"{len(legs)} times"
+    what = f"the holding account {account}" if holding else account
+    lines: list[Any] = [(posting.meta or {}).get("lineno") for posting in legs]
+    taken = "".join(
+        f" and row {claimed[line] + 1} already names {_where(posting)}"
+        for posting, line in zip(legs, lines, strict=True)
+        if line in claimed
+    )
+    named = ", ".join(
+        f"{_where(posting)} for {posting.units}"
+        for posting, line in zip(legs, lines, strict=True)
+        if line not in claimed
+    )
+    return protocol.UsageError(
+        f"The entry at {_where(entry)} posts to {what} {times}{taken}; name the leg to retarget "
+        f"by its own line as the id ({named}), since {account}=NEW moves every posting to {account}. "
+        "Nothing was written."
+    )
+
+
+def _retarget_accounts(entry: Any, options: dict[str, Any], changes: _Changes) -> _Retarget:
+    """The posting accounts the change retargets, and the one posting line it is limited to.
+
+    A bare account retargets the review queue's leg: the unique posting to the
+    holding account, or the only posting when the entry holds one. An entry
+    with no holding leg that already posts to the account is already
+    categorized: the change is a no-op (old == new), so rerunning an applied
+    mapping reports the row unchanged instead of rejecting it. Anything
+    less clear names the entry's accounts and asks for OLD=NEW, which retargets
+    every posting at OLD.
+
+    An id naming a posting's own line speaks for that leg (w1/476): when the
+    entry holds the account being retargeted — OLD, or the holding account
+    for a bare one — more than once and the line is one of them, only it
+    moves; when the line already posts to the new account, nothing does, so
+    rerunning a mapping that split an entry by its posting lines, after one
+    of its rows was applied, cannot move another leg onto that row's account.
+
+    `entry` is the entry as its lines write it (`_as_written`), so every name
+    here is one the edit can find in the file (w1/508).
+    """
+    assert changes.account is not None
+    held = [posting.account for posting in entry.postings]
+    named = _named_posting(entry, changes)
+    if "=" in changes.account:
+        old, _, new = changes.account.partition("=")
+        old = parse_account(old.strip())
+        new = parse_account(new.strip())
+        if named is not None and named.account == new:
+            return _Retarget(new, new, None)
+        if old not in held:
+            raise _not_posted(entry, options, old, new)
+        if named is not None and named.account == old and held.count(old) > 1:
+            # Another leg stays at OLD, so the entry cannot cancel out.
+            return _Retarget(old, new, changes.leg)
+        _refuse_cancelling(entry, held, old, new)
+        return _Retarget(old, new, None)
+    new = parse_account(changes.account)
+    if named is not None and named.account == new:
+        return _Retarget(new, new, None)
+    holding = holding_account(options)
+    candidates = [account for account in held if account == holding]
+    if len(candidates) == 1:
+        _refuse_cancelling(entry, held, holding, new)
+        return _Retarget(holding, new, None)
+    if not candidates and len(held) == 1:
+        return _Retarget(held[0], new, None)
+    if not candidates and new in held:
+        return _Retarget(new, new, None)
+    if len(candidates) > 1:
+        if named is None or named.account != holding:
+            raise _doubled_legs(entry, holding)
+        return _Retarget(holding, new, changes.leg)
+    raise protocol.UsageError(
+        f"The entry at {_where(entry)} posts to {_posted(entry, options)}, so {new} alone does not say which leg "
+        "to retarget; name it as OLD=NEW. Nothing was written."
+    )
+
+
+def _moved(entry: Any, retarget: _Retarget) -> int:
+    """How many postings the retarget moves."""
+    return 1 if retarget.leg is not None else len(_legs(entry, retarget.old))
+
+
+def _leg_notes(entry: Any, options: dict[str, Any], changes: _Changes) -> list[str]:
+    """What one entry's retarget does to legs the change does not name (w1/476).
+
+    `OLD=NEW` moves every posting at OLD; an id naming a posting already at
+    the new account moves none, though the entry may still post to the
+    account the change retargets from.
+    """
+    if changes.account is None:
+        return []
+    old, new, leg = _retarget_accounts(entry, options, changes)
+    if old != new:
+        legs = _legs(entry, old)
+        if leg is not None or len(legs) < 2:
+            return []
+        return [
+            f"{old}={new} retargets all {len(legs)} postings to {old} in the entry at {_where(entry)}; to "
+            f"retarget one alone, name its own line as the id: {', '.join(_where(posting) for posting in legs)}."
+        ]
+    named = _named_posting(entry, changes)
+    if "=" in changes.account:
+        source = parse_account(changes.account.partition("=")[0].strip())
+    else:
+        source = holding_account(options)
+    left = _legs(entry, source)
+    if named is None or source == new or not left:
+        return []
+    return [
+        f"{_where(named)} already posts to {new}, so nothing moves; the entry still posts to {source} at "
+        f"{', '.join(_where(posting) for posting in left)}: name that line as the id to retarget it."
+    ]
+
+
+def _summarize(entry: Any, options: dict[str, Any], changes: _Changes) -> list[str]:
+    """The row's changes as `field: old → new` phrases, for the batch table."""
+    summary = []
+    if changes.account is not None:
+        retarget = _retarget_accounts(entry, options, changes)
+        if retarget.old != retarget.new:
+            moved = _moved(entry, retarget)
+            count = f" ({moved} postings)" if moved > 1 else ""
+            summary.append(f"account: {retarget.old} → {retarget.new}{count}")
+    if changes.flag is not None and changes.flag != entry.flag:
+        summary.append(f"flag: {entry.flag} → {changes.flag}")
+    fresh = _fresh_tags(entry, changes) if changes.tags else []
+    if fresh:
+        summary.append(f"tags: {', '.join(f'+{tag}' for tag in fresh)}")
+    if changes.has_narration and changes.narration != entry.narration:
+        before = entry.narration if entry.narration is not None else "—"
+        summary.append(f"narration: {before!r} → {changes.narration!r}")
+    return summary
+
+
+def plan_lines(
+    lines: list[str],
+    bounds: tuple[int, int],
+    options: dict[str, Any],
+    entry: Any,
+    changes: _Changes,
+    columns: PostingColumns,
+) -> dict[int, str | None]:
+    """The entry's rewritten lines by 0-based index; every other line stays verbatim.
+
+    A `None` removes its line: a narration that spanned lines and is replaced
+    by one-line text leaves its continuation lines behind, so the header's
+    first line carries the whole new header and the rest go. Every other edit
+    keeps the line count. One row's plan, computed against the file as read:
+    batch rows plan against the same original and combine, which is sound
+    because entry spans never overlap and every index names an original line.
+    `bounds` is the entry's span, as `EntryIndex.span` reads it, `entry` is
+    the entry as those lines write it (`_as_written`), and `columns` measures
+    `lines` for aligning a retargeted posting.
+    """
+    start, end = bounds
+    planned: dict[int, str | None] = {}
+    if changes.flag is not None or changes.has_narration or changes.tags:
+        text = "\n".join(lines[start - 1 : end])
+        rewritten, consumed = _edit_header(text, entry, changes)
+        old_lines = text[:consumed].split("\n")
+        new_lines = rewritten.split("\n")
+        if len(new_lines) == len(old_lines):
+            for offset, (old, new) in enumerate(zip(old_lines, new_lines, strict=True)):
+                if old != new:
+                    planned[start - 1 + offset] = new
+        else:
+            planned[start - 1] = rewritten
+            for offset in range(1, len(old_lines)):
+                planned[start - 1 + offset] = None
+    if changes.account is not None:
+        old, new, leg = _retarget_accounts(entry, options, changes)
+        if old != new:
+            # The account token is swapped, then the line is aligned where
+            # `bea format` would put it in the edited file, as `add` writes a
+            # new posting, so a formatted file stays formatted: keeping the
+            # old spacing moved the amount by the difference in name length
+            # (w1/391). Flags, amounts and comments keep their text. Metadata
+            # lines can never match: their first token ends with a colon,
+            # which no account does. Nor can a line inside a multiline memo,
+            # narration or metadata string that happens to start with the
+            # account: only the lines the postings were parsed from are
+            # candidates (w5/1025), and of those only the leg the id named
+            # when it picked one (w1/476).
+            span = range(start - 1, min(end, len(lines)))
+            source = (entry.meta or {}).get("filename")
+            posted = {
+                lineno - 1
+                for posting in entry.postings
+                if (posting.meta or {}).get("filename") == source
+                and isinstance(lineno := (posting.meta or {}).get("lineno"), int)
+            }
+            numbers = sorted(posted & set(span)) if posted else list(span)
+            if leg is not None:
+                numbers = [number for number in numbers if number == leg - 1]
+            retargeted: list[int] = []
+            for number in numbers:
+                matched = _POSTING_LINE.match(lines[number])
+                if matched is None or _line_account(lines[number]) != old:
+                    continue
+                planned[number] = f"{matched.group(1)}{matched.group(2)}{new}{matched.group(4)}"
+                retargeted.append(number)
+            if not retargeted:
+                # A requested retarget that edits no posting line must not
+                # pass as written, or as a no-op beside a header edit.
+                raise protocol.UsageError(
+                    f"Cannot retarget {old} at {_where(entry)}: no posting line of the entry names it in the file. "
+                    "Nothing was written."
+                )
+            planned.update(columns.aligned(planned, retargeted))
+    return planned
+
+
+def _decode(target: Path, original: bytes) -> tuple[str, bool]:
+    """The file's text, and whether a byte-order mark prefixes it.
+
+    Decoded for editing and re-encoded with the mark restored, so a BOM file
+    keeps its first bytes; the header pattern would otherwise miss a line-one
+    entry glued to the mark.
+    """
+    try:
+        return original.decode("utf-8-sig"), original.startswith(codecs.BOM_UTF8)
+    except UnicodeDecodeError as exc:
+        raise protocol.LedgerError(decode_error_message(target, exc)) from exc
+
+
+class _EntryPlan(NamedTuple):
+    """One entry's update planned against its file."""
+
+    #: The entry as its lines write it (`_as_written`).
+    entry: Any
+    #: The rewritten lines by 0-based index (`plan_lines`).
+    edits: dict[int, str | None]
+    #: The rewritten file content.
+    text: str
+    #: Its unified diff; empty when nothing changes.
+    diff: str
+
+
+def plan_rewrite(
+    index: EntryIndex,
+    options: dict[str, Any],
+    entry: Any,
+    changes: _Changes,
+    original: bytes,
+    target: Path,
+) -> _EntryPlan:
+    """One entry's update, planned against `original`, the bytes of its file.
+
+    Lines are counted the way the lexer counts them — by `\\n` alone — so a
+    carriage return or a Unicode line break inside a string cannot shift the
+    span. Every line outside the entry's span, and every unmatched line inside
+    it, is returned verbatim.
+    """
+    text, bom = _decode(target, original)
+    lines = text.split("\n")
+    span = index.span(entry, len(lines))
+    entry = _as_written(entry, lines, span)
+    planned = plan_lines(lines, span, options, entry, changes, PostingColumns(lines))
+    if not planned:
+        return _EntryPlan(entry, planned, text, "")
+    new_text = _combined_text(lines, planned)
+    return _EntryPlan(entry, planned, ("\ufeff" if bom else "") + new_text, _file_diff(text, new_text, target, bom=bom))
+
+
+#: One retargeted entry: the real file it is in, the entry as written, and its line edits.
+_Edited = tuple[Path, Any, Mapping[int, str | None]]
+
+
+class _Reread:
+    """How the ledger's plugins read each retargeted posting line once the edit stands (w1/508).
+
+    A plugin that rewrites accounts runs on the edited file as it ran on the
+    old one, so a line can write the account asked for and load as another:
+    reports and `bea list` then show the other. The edit's own validation
+    load is inspected, so finding out costs no load, and a ledger that
+    declares no plugin is not inspected at all.
+    """
+
+    def __init__(self, options: dict[str, Any]) -> None:
+        self.reads = _plugins_read(options) if options.get("plugin") else None
+        #: The loaded account of each retargeted line, by real file and 0-based line before the edit.
+        self.read: dict[tuple[Path, int], str] = {}
+
+    @staticmethod
+    def _wanted(edited: Iterable[_Edited]) -> dict[tuple[Path, int], tuple[int, str]]:
+        """Each retargeted posting line, by real file and 1-based line after the edit.
+
+        Mapped to its 0-based line before the edit and the account it writes:
+        a narration that drops its continuation lines moves every later line up.
+        """
+        by_file: dict[Path, tuple[dict[int, str | None], set[int]]] = {}
+        for target, entry, edits in edited:
+            merged, legs = by_file.setdefault(target, ({}, set()))
+            merged.update(edits)
+            legs.update(_written_lines(entry))
+        wanted: dict[tuple[Path, int], tuple[int, str]] = {}
+        for target, (merged, legs) in by_file.items():
+            removed = 0
+            for number in sorted(merged):
+                text = merged[number]
+                if text is None:
+                    removed += 1
+                elif number + 1 in legs and (account := _line_account(text)) is not None:
+                    wanted[(target, number + 1 - removed)] = (number, account)
+        return wanted
+
+    def watch(self, edited: Iterable[_Edited]) -> Callable[[list[Any], dict[Path, Path]], None] | None:
+        """A validation `inspect` that records what the plugins read the retargeted lines of `edited` as."""
+        if self.reads is None:
+            return None
+        wanted = self._wanted(edited)
+        if not wanted:
+            return None
+        numbers = {line for _, line in wanted}
+
+        def inspect(entries: list[Any], filenames: dict[Path, Path]) -> None:
+            real: dict[str, Path] = {}
+            for entry in entries:
+                for posting in getattr(entry, "postings", None) or ():
+                    meta = posting.meta or {}
+                    name, lineno = meta.get("filename"), meta.get("lineno")
+                    if lineno not in numbers or not isinstance(name, str):
+                        continue
+                    if name not in real:
+                        real[name] = filenames.get(Path(name), Path(name)).resolve()
+                    # A line's first posting speaks for it, as in `_as_written`.
+                    found = wanted.pop((real[name], lineno), None)
+                    if found is not None:
+                        self.read[(real[name], found[0])] = posting.account
+
+        return inspect
+
+    def notes(self, edited: Iterable[_Edited]) -> list[str]:
+        """A note for each retargeted line of `edited` that the plugins read as another account than it writes."""
+        notes = []
+        for (target, line), (number, written) in sorted(self._wanted(edited).items()):
+            loaded = self.read.get((target, number))
+            if loaded is not None and loaded != written:
+                notes.append(
+                    f"After the edit, {target}:{line} writes {written}, which {self.reads} as {loaded}: reports "
+                    f"and `bea list` show {loaded} there, not {written}."
+                )
+        return notes
+
+
+def _entry_file(filename: str) -> Path:
+    """The real file an entry's lines live in, as `add` writes to (`ledger_write.destination`).
+
+    The loader names an entry by the lexical path it read, through any
+    symbolic link. The rewrite is installed by renaming a validated copy over
+    its target, so renaming onto that name replaced the link with a regular
+    file: the linked ledger never got the edit, and every later write went to
+    the orphan copy (w1/363).
+    """
+    return Path(filename).resolve()
+
+
+def _planned_answer(
+    changes: _Changes, target: Path, entry: Any, diff: str, *, written: int, warnings: list[str]
+) -> dict[str, Any]:
+    return {
+        "id": changes.id,
+        "target": str(target),
+        "lineno": (entry.meta or {}).get("lineno"),
+        "diff": diff,
+        "written": written,
+        "warnings": warnings,
+    }
+
+
+def _notes(
+    rows: Sequence[tuple[Any, _Changes]], options: dict[str, Any], snapshot: ledger_write.LedgerSnapshot
+) -> list[str]:
+    """Warn, row by row, when a retarget spells an account in another normalization than the ledger.
+
+    Each account is read against the ledger once: that reads every file of a
+    non-ASCII ledger, so a batch that read it per row read it per row (w1/374).
+    """
+    read: dict[str, list[str]] = {}
+    notes: list[str] = []
+    for entry, changes in rows:
+        if changes.account is None:
+            continue
+        old, new, _ = _retarget_accounts(entry, options, changes)
+        if old == new:
+            continue
+        if new not in read:
+            read[new] = ledger_write.respelled_account_notes([new], snapshot)
+        notes.extend(read[new])
+    return notes
+
+
+@dataclass
+class _RowPlan:
+    """One batch row, resolved to its entry and planned against the file as read."""
+
+    index: int
+    changes: _Changes
+    #: The entry as its lines write it (`_as_written`).
+    entry: Any
+    target: Path
+    lineno: int
+    span: tuple[int, int]
+    edits: dict[int, str | None]
+    summary: list[str]
+
+    @property
+    def edited(self) -> _Edited:
+        """The row's file, entry as written, and line edits, as `_Reread` reads them."""
+        return self.target, self.entry, self.edits
+
+
+class _Rejection(NamedTuple):
+    """A rejected row's `Row N` reason, the located ledger errors behind it, and the entry it resolved to.
+
+    `entry` is the file and header line a row named before it was refused,
+    or None when it named none: the summary counts rows, not transactions,
+    once two rows name one entry, whether or not they planned (w1/478).
+    """
+
+    reason: str
+    details: list[str]
+    entry: tuple[Path, int] | None = None
+
+
+_NOTHING_WRITTEN = re.compile(r";\s*nothing was written(?=[.;])|\s*\bNothing was written\.")
+
+
+def _batch_text(message: str) -> str:
+    """A refusal's text without its "nothing was written" claim.
+
+    The single-row refusals say it as `... Nothing was written.` and the
+    ledger's as `...; nothing was written.`; a batch must say neither, because
+    its other rows may still write (w1/258).
+    """
+    return _NOTHING_WRITTEN.sub("", message).strip()
+
+
+def _row_reason(index: int, exc: Exception) -> str:
+    """`Row N: ...` for a row's failure."""
+    return f"Row {index + 1}: {_batch_text(str(exc))}"
+
+
+def _ledger_rejection(index: int, exc: protocol.LedgerError) -> _Rejection:
+    """A row the ledger refused, carrying the errors that refused it (w1/258)."""
+    return _Rejection(_row_reason(index, exc), list(exc.details))
+
+
+def _header_request(changes: _Changes) -> tuple[Any, ...] | None:
+    """The header changes a row asks for — flag, tags, narration — or None when it asks for none."""
+    if changes.flag is None and not changes.tags and not changes.has_narration:
+        return None
+    return (changes.flag, tuple(changes.tags or ()), changes.has_narration, changes.narration)
+
+
+def _clash(
+    index: int, changes: _Changes, edits: dict[int, str | None], sharing: Iterable[_RowPlan], where: str
+) -> str | None:
+    """Why a row cannot write beside the rows already planned on its entry, or None.
+
+    Rows naming different posting lines of one entry write together (w1/476),
+    so they must ask the same of its header — a flag one row requests and
+    another row's flag would overwrite unseen — and must not retarget one
+    posting two ways.
+    """
+    asked = _header_request(changes)
+    for other in sharing:
+        theirs = _header_request(other.changes)
+        if asked is not None and theirs is not None and asked != theirs:
+            return (
+                f"Row {index + 1} names another posting of the entry at {where} than row {other.index + 1} but "
+                "changes its header differently; give the flag, tags and narration on one of the two rows, "
+                "or the same on both."
+            )
+        number = next((n for n, line in edits.items() if n in other.edits and other.edits[n] != line), None)
+        if number is not None:
+            return (
+                f"Row {index + 1} retargets line {number + 1} of the entry at {where}, which row {other.index + 1} "
+                "retargets differently; merge them into one row."
+            )
+    return None
+
+
+def _split_beside_legs(
+    entry: Any, options: dict[str, Any], changes: _Changes, claims: Mapping[int | None, _RowPlan]
+) -> protocol.UsageError | None:
+    """The split refusal for a row naming the whole entry beside rows that name its legs, or None.
+
+    Rows naming different posting lines of one entry write together (w1/476).
+    A row naming that entry whole — its import-id, header, metadata, or a
+    posting not at the account it retargets — beside them was refused as
+    already targeted and told to "merge them into one row", which no row can
+    do when the entry posts to that account more than once (w1/478). It gets
+    the refusal it gets alone, listing only the legs no earlier row names.
+    """
+    if changes.account is None or not claims or None in claims:
+        return None
+    holding = holding_account(options)
+    try:
+        if "=" in changes.account:
+            old, _, new = changes.account.partition("=")
+            old, new = parse_account(old.strip()), parse_account(new.strip())
+        else:
+            old, new = holding, parse_account(changes.account)
+    except protocol.UsageError:
+        # The row's own plan names the bad account.
+        return None
+    named = _named_posting(entry, changes)
+    legs = _legs(entry, old)
+    if old == new or len(legs) < 2 or (named is not None and named.account in (old, new)):
+        return None
+    claimed = {line: plan.index for line, plan in claims.items() if line is not None}
+    if all((leg.meta or {}).get("lineno") in claimed for leg in legs):
+        return None
+    return _doubled_legs(entry, old, holding=old == holding, claimed=claimed)
+
+
+def _plan_rows(
+    ledger: EntryIndex,
+    options: dict[str, Any],
+    rows: list[Any],
+    file_lines: dict[Path, list[str]],
+    *,
+    root: Path,
+    into: Path | None = None,
+    csv: bool = False,
+) -> tuple[list[_RowPlan], dict[int, _Rejection], bool]:
+    """Resolve and plan every row.
+
+    Returns the plans, each rejected row's reason by 0-based index, and
+    whether any row failed its own shape (which earns the answer an example
+    row). A row that resolves but changes nothing plans to no edits; it
+    reports `unchanged`, never rejected.
+    """
+    plans: list[_RowPlan] = []
+    reasons: dict[int, _Rejection] = {}
+    schema_rejects = False
+    # Each entry's planned rows by the posting line their id names, None for
+    # a row naming the entry another way: rows naming different posting
+    # lines may share an entry, so a split receipt's legs can each take their
+    # own row (w1/476); any other row claims the entry whole.
+    seen: dict[tuple[str, int], dict[int | None, _RowPlan]] = {}
+    # One per file, so a file is measured for alignment once per batch.
+    columns = {path: PostingColumns(lines) for path, lines in file_lines.items()}
+
+    def refuse(index: int, reason: str, *, schema: bool = False, entry: tuple[Path, int] | None = None) -> None:
+        reasons[index] = _Rejection(reason, [], entry)
+        nonlocal schema_rejects
+        schema_rejects = schema_rejects or schema
+
+    for index, item in enumerate(rows):
+        if not isinstance(item, dict):
+            refuse(index, f"Row {index + 1} must be an object with 'id' and the fields to change.", schema=True)
+            continue
+        try:
+            changes = _validate_request(item, csv=csv)
+        except protocol.UsageError as exc:
+            refuse(index, _row_reason(index, exc), schema=True)
+            continue
+        try:
+            entry = ledger.locate_changes(changes, root)
+        except protocol.UsageError as exc:
+            refuse(index, _row_reason(index, exc))
+            continue
+        target = _entry_file((entry.meta or {})["filename"])
+        key = (str(target), int((entry.meta or {})["lineno"]))
+        located = (target, key[1])
+        span = ledger.span(entry, len(file_lines[target]))
+        entry = _as_written(entry, file_lines[target], span)
+        claims = seen.get(key, {})
+        split = _split_beside_legs(entry, options, changes, claims)
+        if split is not None:
+            refuse(index, _row_reason(index, split), entry=located)
+            continue
+        rival = next(iter(claims.values()), None) if changes.leg is None else claims.get(changes.leg, claims.get(None))
+        if rival is not None:
+            refuse(
+                index,
+                f"Row {index + 1} targets {key[0]}:{key[1]}, already targeted by row {rival.index + 1}; "
+                "merge them into one row.",
+                entry=located,
+            )
+            continue
+        try:
+            _require_into(target, into)
+            summary = _summarize(entry, options, changes)
+            edits = plan_lines(file_lines[target], span, options, entry, changes, columns[target])
+        except protocol.UsageError as exc:
+            refuse(index, _row_reason(index, exc), entry=located)
+            continue
+        clash = _clash(index, changes, edits, claims.values(), f"{key[0]}:{key[1]}")
+        if clash is not None:
+            refuse(index, clash, entry=located)
+            continue
+        plan = _RowPlan(
+            index=index,
+            changes=changes,
+            entry=entry,
+            target=target,
+            lineno=key[1],
+            span=span,
+            edits=edits,
+            summary=summary,
+        )
+        # Only a row that plans claims its entry: a rejected one reserved it,
+        # and the valid row after it was refused as "already targeted"
+        # (w5/1051).
+        seen.setdefault(key, {})[changes.leg] = plan
+        plans.append(plan)
+    return plans, reasons, schema_rejects
+
+
+def _rejection_lines(reasons: dict[int, _Rejection]) -> list[str]:
+    """Every rejected row's `Row N` reason with its located errors beneath it, in row order."""
+    return [line for index in sorted(reasons) for line in (reasons[index].reason, *reasons[index].details)]
+
+
+def _updated(
+    total: int, plans: Sequence[_RowPlan], reasons: Mapping[int, _Rejection], written_rows: Sequence[int]
+) -> str:
+    """The batch summary's count: `N of M transactions`, or rows and the transactions they wrote.
+
+    Rows retargeting two legs of one entry are one transaction (w1/476), so
+    counting rows as transactions claimed one that never changed. When rows
+    share an entry, the count stays in rows, as `written` is, says so, and
+    names how many transactions the written rows changed (w1/477). A row
+    refused after it named its entry shares it too: one planned row and one
+    "already targeted" read as two transactions, though one was there (w1/478).
+    """
+    entries = {plan.index: (plan.target, plan.lineno) for plan in plans}
+    entries.update((index, rejection.entry) for index, rejection in reasons.items() if rejection.entry is not None)
+    if len(set(entries.values())) == len(entries):
+        return f"{len(written_rows)} of {total} transactions"
+    transactions = len({entries[index] for index in written_rows})
+    return f"{len(written_rows)} of {total} rows ({transactions} transaction{'' if transactions == 1 else 's'})"
+
+
+def _merge_edits(plans: Sequence[_RowPlan]) -> dict[int, str | None]:
+    """Every planned line rewrite, by 0-based index.
+
+    Spans of different entries never overlap; rows retargeting two legs of one
+    entry rewrite different posting lines and plan its header alike, so none collide.
+    """
+    return {number: line for plan in plans for number, line in plan.edits.items()}
+
+
+def _combined_text(lines: list[str], edits: dict[int, str | None]) -> str:
+    """The file's lines with every planned rewrite applied and every `None` line removed."""
+    rewritten: list[str | None] = list(lines)
+    for number, new_line in edits.items():
+        rewritten[number] = new_line
+    return "\n".join(line for line in rewritten if line is not None)
+
+
+def _file_diff(text: str, new_text: str, target: Path, *, bom: bool = False) -> str:
+    """One file's unified diff, in the shape the import preview answers (w5/1115)."""
+    return unified_file_diff(text, new_text, str(target), bom=bom)
+
+
+def _validate_text(
+    target: Path,
+    snapshot: ledger_write.LedgerSnapshot,
+    new_text: str,
+    *,
+    allow_errors: bool,
+    earlier: Mapping[Path, str] | None = None,
+    inspect: Callable[[list[Any], dict[Path, Path]], None] | None = None,
+) -> list[str]:
+    """The warnings for a candidate file content, raising what it would break.
+
+    `earlier` is the content of files that write first, so this one is judged
+    beside them as the sequential apply sees it (w5/1081). `inspect` is handed
+    the candidate's loaded entries (`ledger_write.validate_candidate`).
+    """
+    with ExitStack() as stack:
+        stood = {
+            path: stack.enter_context(ledger_write.candidate_file(path, text)) for path, text in (earlier or {}).items()
+        }
+        candidate = stack.enter_context(ledger_write.candidate_file(target, new_text))
+        return ledger_write.validate_candidate(
+            candidate, target, allow_errors=allow_errors, snapshot=snapshot, also=stood, inspect=inspect
+        )
+
+
+def _validate_plans(
+    plans: list[_RowPlan],
+    file_lines: dict[Path, list[str]],
+    snapshot: ledger_write.LedgerSnapshot,
+    reasons: dict[int, _Rejection],
+    *,
+    allow_errors: bool,
+    reread: _Reread | None = None,
+) -> dict[Path, list[_RowPlan]]:
+    """Each file's rows that write, giving every other row its reason in `reasons`.
+
+    Apply writes the files in path order, each once, and validates each beside
+    the ledger the earlier ones left, so each file's rows are judged beside
+    the rows kept in the files before it: two edits in two files that pass
+    alone but jointly break a rule (`onecommodity`) refuse the later one here
+    too, instead of the preview calling both ready (w5/1081). Validation
+    details are already `file:line` located, so they join the answer verbatim
+    beneath their `Row N` line. `reread` records what the plugins read the
+    retargeted lines as in each load that judges them.
+    """
+    by_file: dict[Path, list[_RowPlan]] = {}
+    for plan in plans:
+        if plan.edits:
+            by_file.setdefault(plan.target, []).append(plan)
+    valid: dict[Path, list[_RowPlan]] = {}
+    earlier: list[_RowPlan] = []
+    for target in sorted(by_file):
+        kept = _judge_rows(
+            target, by_file[target], earlier, file_lines, snapshot, reasons, allow_errors=allow_errors, reread=reread
+        )
+        if kept:
+            valid[target] = kept
+            earlier.extend(kept)
+    return valid
+
+
+def _judge_rows(
+    target: Path,
+    plans: list[_RowPlan],
+    earlier: list[_RowPlan],
+    file_lines: dict[Path, list[str]],
+    snapshot: ledger_write.LedgerSnapshot,
+    reasons: dict[int, _Rejection],
+    *,
+    allow_errors: bool,
+    reread: _Reread | None = None,
+) -> list[_RowPlan]:
+    """One file's rows that write beside `earlier`, the rows kept before it; each other row gets its reason.
+
+    Trying every row alone cost a ledger load per row, so one bad row among
+    500 cost 500 loads (w1/374). The rows are judged as `add transactions
+    --partial` judges its rows instead: the rows whose lines the combined
+    refusal locates are tried alone and the rest retried together (w5/123);
+    what remains is scanned forward, keeping every leading run that loads and
+    refusing the row that breaks it, found by halving the rows in order
+    (w5/537) until that costs more than judging the rest in order would
+    (w5/720). Rows that load together are written together, even one that
+    fails alone: two rows moving an amount between two asserted accounts each
+    fail alone and pass together. A refused row that passes alone fails only
+    beside rows kept before it, and its reason names the fewest of those it
+    fails with; the rows outside that conflict still write, where every row
+    that passed alone used to be rejected as failing together (w1/388).
+    """
+    lines = file_lines[target]
+    trials: dict[frozenset[int], protocol.LedgerError | None] = {}
+
+    def trial(subset: Sequence[_RowPlan]) -> protocol.LedgerError | None:
+        key = frozenset(plan.index for plan in subset)
+        if key not in trials:
+            by_file: dict[Path, list[_RowPlan]] = {target: []}
+            for plan in subset:
+                by_file.setdefault(plan.target, []).append(plan)
+            texts = {path: _combined_text(file_lines[path], _merge_edits(group)) for path, group in by_file.items()}
+            inspect = reread.watch(plan.edited for plan in subset) if reread is not None else None
+            try:
+                _validate_text(
+                    target, snapshot, texts.pop(target), allow_errors=allow_errors, earlier=texts, inspect=inspect
+                )
+            except protocol.LedgerError as exc:
+                # Kept past this frame, so without the frames, each holding a
+                # loaded ledger, that raised it.
+                exc.__traceback__ = exc.__context__ = exc.__cause__ = None
+                trials[key] = exc
+            else:
+                trials[key] = None
+        return trials[key]
+
+    def partners(context: list[_RowPlan], plan: _RowPlan) -> list[_RowPlan]:
+        """The fewest rows of `context`, which loads, that `plan`, which loads alone, fails beside.
+
+        Each round halves for the shortest leading run of `context` the named
+        rows fail beside and names its last row, then searches the run before
+        that row until the named rows fail by themselves.
+        """
+        named = [plan]
+        pool = context
+        while trial(named) is None:
+            # `named` with pool[:low] loads; `named` with pool[:high] does not.
+            low, high = 0, len(pool)
+            while high - low > 1:
+                middle = (low + high) // 2
+                if trial([*pool[:middle], *named]) is None:
+                    low = middle
+                else:
+                    high = middle
+            named.append(pool[low])
+            pool = pool[:low]
+        return sorted(named[1:], key=lambda partner: partner.index)
+
+    refused: set[int] = set()
+    searching = 0
+
+    def refuse_alone(plan: _RowPlan) -> bool:
+        alone = trial([plan])
+        if alone is not None:
+            reasons[plan.index] = _ledger_rejection(plan.index, alone)
+            refused.add(plan.index)
+        return alone is not None
+
+    def refuse(plan: _RowPlan, context: list[_RowPlan], together: protocol.LedgerError) -> None:
+        """Refuse `plan`, which meets `together` beside `context`, the rows kept before it."""
+        nonlocal searching
+        if refuse_alone(plan):
+            return
+        before = len(trials)
+        reasons[plan.index] = _together_rejection(plan.index, partners(context, plan), together)
+        refused.add(plan.index)
+        searching += len(trials) - before
+
+    rest = plans
+    error = trial([*earlier, *rest])
+    while error is not None:
+        if not [plan for plan in _named_plans(error, rest, lines, target) if refuse_alone(plan)]:
+            break
+        rest = [plan for plan in rest if plan.index not in refused]
+        error = trial([*earlier, *rest]) if rest else None
+    kept = list(earlier)
+    halvings = math.ceil(math.log2(max(len(rest), 2)))
+    overspend = 0
+    while rest and error is not None:
+        if overspend > halvings + 1:
+            for plan in rest:
+                found = trial([*kept, plan])
+                if found is None:
+                    kept.append(plan)
+                else:
+                    refuse(plan, kept, found)
+            break
+        # `kept` with rest[:low] loads; `kept` with rest[:high] meets `error`.
+        spent, searched = len(trials), searching
+        low, high = 0, len(rest)
+        while high - low > 1:
+            middle = (low + high) // 2
+            found = trial([*kept, *rest[:middle]])
+            if found is None:
+                low = middle
+            else:
+                high, error = middle, found
+        refuse(rest[low], [*kept, *rest[:low]], error)
+        kept.extend(rest[:low])
+        rest = rest[low + 1 :]
+        error = trial([*kept, *rest]) if rest else None
+        # Loads spent past the rows decided, floored, as `--partial` counts
+        # them; naming a refused row's partners costs the same either way.
+        overspend = max(0, overspend + len(trials) - spent - (searching - searched) - (low + 1))
+    return [plan for plan in plans if plan.index not in refused]
+
+
+def _together_rejection(index: int, partners: list[_RowPlan], together: protocol.LedgerError) -> _Rejection:
+    """A row valid alone that fails beside the kept `partners`, with the errors they meet (w1/388)."""
+    names = [f"row {plan.index + 1}" for plan in partners]
+    listed = names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+    which = "which is kept" if len(names) == 1 else "which are kept"
+    return _Rejection(
+        f"Row {index + 1}: valid alone, but fails together with {listed}, {which}: {_batch_text(str(together))}",
+        list(together.details),
+    )
+
+
+def _named_plans(error: protocol.LedgerError, plans: list[_RowPlan], lines: list[str], target: Path) -> list[_RowPlan]:
+    """The plans whose entry's lines hold a line the refusal locates, in plan order.
+
+    The refusal numbers the lines of the candidate the plans wrote, where a
+    narration that dropped its continuation lines moved every later line up.
+    """
+    if not isinstance(error, ledger_write.CandidateRejected):
+        return []
+    edits = _merge_edits(plans)
+    written = [number for number in range(len(lines)) if edits.get(number, "") is not None]
+    # Rows retargeting two legs of one entry share its lines (w1/476).
+    owners: dict[int, list[int]] = {}
+    for plan in plans:
+        for line in range(plan.span[0], plan.span[1] + 1):
+            owners.setdefault(line, []).append(plan.index)
+    named = {
+        owner
+        for source, lineno in error.locations
+        if lineno is not None and 1 <= lineno <= len(written) and Path(source).resolve() == target
+        for owner in owners.get(written[lineno - 1] + 1, ())
+    }
+    return [plan for plan in plans if plan.index in named]
+
+
+def _differs(plans: list[_RowPlan], file_texts: dict[Path, str], marks: dict[Path, bool]) -> dict[Path, FileDiffer]:
+    """A differ for each file a row plans to rewrite, over its text as read."""
+    return {
+        target: FileDiffer(file_texts[target], str(target), bom=marks.get(target, False))
+        for target in dict.fromkeys(plan.target for plan in plans)
+    }
+
+
+def _row_payload(
+    rows: list[Any],
+    plans: list[_RowPlan],
+    reasons: dict[int, _Rejection],
+    differs: dict[Path, FileDiffer],
+) -> list[dict[str, Any]]:
+    """Every row's result, in input order: one JSON object per row."""
+    by_index = {plan.index: plan for plan in plans}
+    payload = []
+    for index, item in enumerate(rows):
+        raw_id = item.get("id") if isinstance(item, dict) else None
+        if isinstance(raw_id, JsonFloat):
+            # Echoed as typed, not as the marker's repr `JsonFloat('1.5')`.
+            raw_id = raw_id.literal
+        if index in reasons:
+            rejection = reasons[index]
+            payload.append(
+                {
+                    "row": index + 1,
+                    "id": raw_id,
+                    "status": "rejected",
+                    "reason": rejection.reason,
+                    "details": rejection.details,
+                }
+            )
+            continue
+        plan = by_index[index]
+        if not plan.edits:
+            payload.append(
+                {
+                    "row": index + 1,
+                    "id": plan.changes.id,
+                    "status": "unchanged",
+                    "target": str(plan.target),
+                    "lineno": plan.lineno,
+                    "changes": [],
+                    "diff": "",
+                    "noop": True,
+                }
+            )
+            continue
+        payload.append(
+            {
+                "row": index + 1,
+                "id": plan.changes.id,
+                "status": "ok",
+                "target": str(plan.target),
+                "lineno": plan.lineno,
+                "changes": plan.summary,
+                "diff": differs[plan.target].diff(plan.edits),
+            }
+        )
+    return payload
+
+
+def _transactions(
+    file: Path, request: dict[str, Any], *, into: Path | None, apply: bool, allow_errors: bool
+) -> dict[str, Any]:
+    """Preview or apply a batch of rows, writing every valid row.
+
+    Unlike `add transactions`, there is no `--partial`: on apply, valid rows
+    always write and rejected rows never abort them. The apply's exit status is
+    still nonzero whenever any row was rejected — the documented
+    partial-failure code, 1 — with `written_rows` and `rejected_rows` in the
+    result, as `add` reports. A preview writes nothing and answers every row's
+    status with exit 0 even when some are rejected; its `rejected` count is
+    what tells the caller to fix the mapping before applying.
+    """
+    from bea_engine import managed_load
+
+    rows = request.get("rows")
+    if not isinstance(rows, list):
+        raise protocol.UsageError("'rows' must be an array of update rows. Nothing was written.")
+    if not rows:
+        raise protocol.UsageError("No rows to update. Nothing was written.")
+    form = request.get("form", "json")
+    if form not in ("json", "csv"):
+        raise protocol.UsageError("'form' must be 'json' or 'csv'. Nothing was written.")
+    csv = form == "csv"
+
+    def load(snapshot: ledger_write.LedgerSnapshot | None = None) -> tuple[EntryIndex, dict[str, Any]]:
+        entries, errors, options = managed_load.load_file(file, snapshot=snapshot)
+        _gate_load_errors(errors, file, allow_errors=allow_errors)
+        return EntryIndex(entries, reader.held_back(options)), options
+
+    def files(snapshot: ledger_write.LedgerSnapshot) -> tuple[dict[Path, str], dict[Path, list[str]], dict[Path, bool]]:
+        """Every member's text, keyed by the real file a row plans against (w1/363)."""
+        texts, lines, marks = {}, {}, {}
+        for path, content in snapshot.contents.items():
+            # An encrypted member holds no row's target (`locate_changes`
+            # refuses it), and its ciphertext is no text (w1/503).
+            if snapshot.stats[path] is None or is_encrypted_member(path):
+                continue
+            text, bom = _decode(path, content)
+            real = _entry_file(str(path))
+            texts[real] = text
+            lines[real] = text.split("\n")
+            marks[real] = bom
+        return texts, lines, marks
+
+    def report(
+        row_payload: list[dict[str, Any]],
+        diff: str,
+        *,
+        written: int,
+        rejected_rows: list[int],
+        unchanged_rows: list[int],
+        warnings: list[str],
+    ) -> dict[str, Any]:
+        return {
+            "rows": row_payload,
+            "diff": diff,
+            "ready": sum(1 for row in row_payload if row["status"] == "ok"),
+            "unchanged": len(unchanged_rows),
+            "rejected": len(rejected_rows),
+            "written": written,
+            "warnings": warnings,
+        }
+
+    def refuse_partial(
+        row_payload: list[dict[str, Any]],
+        reasons: dict[int, _Rejection],
+        *,
+        plans: list[_RowPlan],
+        written: int,
+        written_rows: list[int],
+        unchanged_rows: list[int],
+        schema_rejects: bool,
+    ) -> protocol.LedgerError:
+        rejected_rows = sorted(reasons)
+        count = len(rejected_rows)
+        noun = "row was" if count == 1 else "rows were"
+        message = f"Updated {_updated(len(rows), plans, reasons, written_rows)}; {count} {noun} rejected."
+        if unchanged_rows:
+            alone = "was" if len(unchanged_rows) == 1 else "were"
+            message += f" {len(unchanged_rows)} {alone} already up to date."
+        # Listed in row order, as the rows are, whichever check refused each one.
+        details = _rejection_lines(reasons)
+        if schema_rejects:
+            # The example follows the mapping's form: a JSON object was no
+            # row a user editing a CSV could paste (w1/381).
+            example = (
+                "Example row: 9f2c,Expenses:Groceries,* under the header id,account,flag."
+                if csv
+                else 'Example row: {"id": "9f2c", "account": "Expenses:Groceries", "flag": "*"}.'
+            )
+            details.append(f"{example} Use bea update transactions --help for the full row shape.")
+        return protocol.LedgerError(
+            message,
+            details=details,
+            result={
+                "rows": row_payload,
+                "written": written,
+                "written_rows": sorted(written_rows),
+                "rejected_rows": rejected_rows,
+                "unchanged_rows": sorted(unchanged_rows),
+            },
+        )
+
+    if not apply:
+        ledger, options = load()
+        snapshot = ledger_write.LedgerSnapshot.capture(file)
+        file_texts, file_lines, marks = files(snapshot)
+        plans, reasons, schema_rejects = _plan_rows(ledger, options, rows, file_lines, root=file, into=into, csv=csv)
+        reread = _Reread(options)
+        valid = _validate_plans(plans, file_lines, snapshot, reasons, allow_errors=allow_errors, reread=reread)
+        diffs = "".join(
+            _file_diff(
+                file_texts[target],
+                _combined_text(file_lines[target], _merge_edits(valid[target])),
+                target,
+                bom=marks.get(target, False),
+            )
+            for target in sorted(valid)
+        )
+        notes = _notes(
+            [(plan.entry, plan.changes) for plan in plans if plan.edits and plan.index not in reasons],
+            options,
+            snapshot,
+        )
+        notes.extend(reread.notes(plan.edited for kept in valid.values() for plan in kept))
+        row_payload = _row_payload(rows, plans, reasons, _differs(plans, file_texts, marks))
+        unchanged_rows = [row["row"] - 1 for row in row_payload if row["status"] == "unchanged"]
+        return report(
+            row_payload,
+            diffs,
+            written=0,
+            rejected_rows=sorted(reasons),
+            unchanged_rows=unchanged_rows,
+            warnings=notes,
+        )
+
+    with ledger_write.locked_graph(file, file, deciding=True) as snapshot:
+        ledger, options = load(snapshot)
+        file_texts, file_lines, marks = files(snapshot)
+        plans, reasons, schema_rejects = _plan_rows(ledger, options, rows, file_lines, root=file, into=into, csv=csv)
+        # Every file validates before any file writes, so a validation failure
+        # never leaves half the batch behind.
+        reread = _Reread(options)
+        valid = _validate_plans(plans, file_lines, snapshot, reasons, allow_errors=allow_errors, reread=reread)
+        # Each candidate stages beside the real file it replaces, which a
+        # symbolic link can put outside every member's directory.
+        for directory in dict.fromkeys(
+            [*(target.parent for target in valid), *(path.parent for path in snapshot.contents)]
+        ):
+            ledger_write.sweep_abandoned_candidates(directory)
+        # The loop below re-reads every file before each write; the answer's
+        # diffs compare against the files as they were, or each earlier file's
+        # rows reported an empty diff once it had been written (w5/1029).
+        before_texts, before_lines, before_marks = dict(file_texts), dict(file_lines), dict(marks)
+        written_rows: list[int] = []
+        warnings: list[str] = []
+        for target in sorted(valid):
+            # Re-read the bytes each previous replace left: the next file's
+            # plan is unaffected (each file is written once, from its own lines),
+            # but its validation and compare must run against the ledger as it
+            # stands, with every earlier file's retargets already in it.
+            snapshot = ledger_write.LedgerSnapshot.capture(file)
+            file_texts, file_lines, marks = files(snapshot)
+            file_plans = valid[target]
+            combined = _combined_text(file_lines[target], _merge_edits(file_plans))
+            original = snapshot.require_target(target)
+            try:
+                original_stat = target.stat()
+            except OSError:
+                raise protocol.ConflictError(
+                    f"The ledger changed during the operation: {target}. Nothing was written; retry."
+                ) from None
+            try:
+                ledger_write.require_writable(target)
+            except protocol.AuthError as exc:
+                if not written_rows:
+                    raise
+                # An earlier file is already replaced: "nothing was written"
+                # was false, and the answer named no row (w5/1040).
+                unwritten = sorted(
+                    plan.index for plan in plans if plan.index not in written_rows and plan.index not in reasons
+                )
+                # A read-only mount, which no chmod makes writable (w1/532).
+                refused, remedy = (
+                    (
+                        f"Cannot write {target}: it is on a read-only file system.",
+                        "Use a writable disk or remount the volume read-write, then retry them.",
+                    )
+                    if ledger_write.on_read_only_file_system(target)
+                    else (
+                        f"Ledger file is read-only or not writable: {target}.",
+                        "Change its permissions and retry them.",
+                    )
+                )
+                raise protocol.AuthError(
+                    f"{refused} {len(written_rows)} of {len(rows)} rows "
+                    f"were already written (rows {', '.join(str(i + 1) for i in sorted(written_rows))}); rows "
+                    f"{', '.join(str(i + 1) for i in unwritten)} were not. {remedy}",
+                    result={
+                        "written": len(written_rows),
+                        "written_rows": sorted(written_rows),
+                        "unwritten_rows": unwritten,
+                        "rejected_rows": sorted(reasons),
+                    },
+                ) from exc
+            new_text = ("\ufeff" if marks[target] else "") + combined
+            with ledger_write.candidate_file(target, new_text) as candidate:
+                try:
+                    warnings.extend(
+                        ledger_write.validate_candidate(candidate, target, allow_errors=allow_errors, snapshot=snapshot)
+                    )
+                except protocol.LedgerError as exc:
+                    for plan in file_plans:
+                        reasons[plan.index] = _ledger_rejection(plan.index, exc)
+                    continue
+                try:
+                    snapshot.verify()
+                    ledger_write.replace_checked(target, candidate, original, original_stat)
+                except protocol.ConflictError as exc:
+                    raise protocol.ConflictError(
+                        f"{exc} {len(written_rows)} of {len(rows)} rows were already written; retry to apply the rest.",
+                        result={
+                            "written": len(written_rows),
+                            "written_rows": sorted(written_rows),
+                            "rejected_rows": sorted(reasons),
+                        },
+                    ) from exc
+            written_rows.extend(plan.index for plan in file_plans)
+            warnings.extend(_notes([(plan.entry, plan.changes) for plan in file_plans], options, snapshot))
+            warnings.extend(reread.notes(plan.edited for plan in file_plans))
+        row_payload = _row_payload(rows, plans, reasons, _differs(plans, before_texts, before_marks))
+        unchanged_rows = [row["row"] - 1 for row in row_payload if row["status"] == "unchanged"]
+        diffs = "".join(
+            _file_diff(
+                before_texts[target],
+                _combined_text(before_lines[target], _merge_edits(valid[target])),
+                target,
+                bom=before_marks.get(target, False),
+            )
+            for target in sorted(valid)
+            if all(plan.index in written_rows for plan in valid[target])
+        )
+        if reasons:
+            raise refuse_partial(
+                row_payload,
+                reasons,
+                plans=plans,
+                written=len(written_rows),
+                written_rows=written_rows,
+                unchanged_rows=unchanged_rows,
+                schema_rejects=schema_rejects,
+            )
+        return report(
+            row_payload,
+            diffs,
+            written=len(written_rows),
+            rejected_rows=[],
+            unchanged_rows=unchanged_rows,
+            warnings=warnings,
+        )
+
+
+def _require_into(target: Path, into: Path | None) -> None:
+    """An explicit file constrains existing entries; updates never relocate them."""
+    if into is not None and not same_file(target, into):
+        raise protocol.UsageError(
+            f"Transaction in {target} does not match --into {into}. "
+            "Select the entry's existing file; updates never move entries. Nothing was written."
+        )
+
+
+def answer(
+    file: Path,
+    directive_type: str,
+    request: dict[str, Any],
+    *,
+    into: Path | None = None,
+    apply: bool = False,
+    allow_errors: bool = False,
+) -> dict[str, Any]:
+    """Preview or apply one entry's update, and report what changed."""
+    selected = ledger_write.destination(file, into) if into is not None else None
+    if directive_type == "transactions":
+        return _transactions(file, request, into=selected, apply=apply, allow_errors=allow_errors)
+    if directive_type != "transaction":
+        raise protocol.UsageError(f"Unknown directive type {directive_type!r}. Use one of: {', '.join(TYPES)}.")
+    from bea_engine import managed_load
+
+    changes = _validate_request(request)
+    if not apply:
+        entries, errors, options = managed_load.load_file(file)
+        _gate_load_errors(errors, file, allow_errors=allow_errors)
+        index = EntryIndex(entries, reader.held_back(options))
+        entry = index.locate_changes(changes, file)
+        target = _entry_file((entry.meta or {})["filename"])
+        _require_into(target, selected)
+        snapshot = ledger_write.LedgerSnapshot.capture(file)
+        original = snapshot.require_target(target)
+        entry, edits, new_text, diff = plan_rewrite(index, options, entry, changes, original, target)
+        if not diff:
+            notes = _leg_notes(entry, options, changes)
+            return {**_planned_answer(changes, target, entry, diff, written=0, warnings=notes), "noop": True}
+        # The preview judges the edit as the apply will, as the batch preview
+        # does: a diff the apply refuses is a refusal now, not "repeat with
+        # --apply" (w1/259). The refusal still carries the diff it judged.
+        reread = _Reread(options)
+        try:
+            warnings = _validate_text(
+                target, snapshot, new_text, allow_errors=allow_errors, inspect=reread.watch([(target, entry, edits)])
+            )
+        except protocol.LedgerError as exc:
+            if exc.result is None:
+                exc.result = _planned_answer(changes, target, entry, diff, written=0, warnings=[])
+            raise
+        return _planned_answer(
+            changes,
+            target,
+            entry,
+            diff,
+            written=0,
+            warnings=[
+                *warnings,
+                *_notes([(entry, changes)], options, snapshot),
+                *_leg_notes(entry, options, changes),
+                *reread.notes([(target, entry, edits)]),
+            ],
+        )
+    with ledger_write.locked_graph(file, file, deciding=True) as snapshot:
+        # Read under the locks: a queued bea writer's commit lands in this
+        # read rather than tripping the verify below (w5/183). The entry's own
+        # file is in the graph the load read, so it is locked too.
+        entries, errors, options = managed_load.load_file(file, snapshot=snapshot)
+        _gate_load_errors(errors, file, allow_errors=allow_errors)
+        index = EntryIndex(entries, reader.held_back(options))
+        entry = index.locate_changes(changes, file)
+        target = _entry_file((entry.meta or {})["filename"])
+        _require_into(target, selected)
+        original = snapshot.require_target(target)
+        entry, edits, new_text, diff = plan_rewrite(index, options, entry, changes, original, target)
+        if not diff:
+            notes = _leg_notes(entry, options, changes)
+            return {**_planned_answer(changes, target, entry, diff, written=0, warnings=notes), "noop": True}
+        for directory in dict.fromkeys([target.parent, *(path.parent for path in snapshot.contents)]):
+            ledger_write.sweep_abandoned_candidates(directory)
+        snapshot.verify()
+        try:
+            original_stat = target.stat()
+        except OSError:
+            raise protocol.ConflictError(
+                f"The ledger changed during the operation: {target}. Nothing was written; retry."
+            ) from None
+        ledger_write.require_writable(target)
+        reread = _Reread(options)
+        with ledger_write.candidate_file(target, new_text) as candidate:
+            warnings = ledger_write.validate_candidate(
+                candidate,
+                target,
+                allow_errors=allow_errors,
+                snapshot=snapshot,
+                inspect=reread.watch([(target, entry, edits)]),
+            )
+            snapshot.verify()
+            ledger_write.replace_checked(target, candidate, original, original_stat)
+        warnings = [
+            *warnings,
+            *_notes([(entry, changes)], options, snapshot),
+            *_leg_notes(entry, options, changes),
+            *reread.notes([(target, entry, edits)]),
+        ]
+        return _planned_answer(changes, target, entry, diff, written=1, warnings=warnings)

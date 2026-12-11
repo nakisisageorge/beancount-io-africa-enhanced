@@ -1,0 +1,10 @@
+query GetLedgerCommodities($ledgerId: String!, $time: String) {
+  getLedgerCommodities(ledgerId: $ledgerId, time: $time) {
+    base
+    quote
+    prices {
+      date
+      value
+    }
+  }
+}

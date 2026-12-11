@@ -1,0 +1,41 @@
+# Dependency Review Configuration for beancount-io-africa-enhanced
+# This file configures the GitHub Dependency Review Action
+
+# Severity thresholds
+fail-on-severity: high
+
+# Allow specific licenses
+allow-licenses:
+  - MIT
+  - Apache-2.0
+  - BSD-2-Clause
+  - BSD-3-Clause
+  - ISC
+  - MPL-2.0
+  - LGPL-2.1-or-later
+  - CC0-1.0
+  - Unlicense
+  - Python-2.0
+  - Zlib
+  - Unicode-DFS-2016
+  - OpenSSL
+  - WTFPL
+
+# Deny specific licenses (copyleft)
+deny-licenses:
+  - GPL-3.0-or-later
+  - AGPL-3.0-or-later
+  - GPL-2.0-or-later
+  - LGPL-3.0-or-later
+
+# Allow specific packages with denied licenses (exceptions)
+allow-packages:
+  - name: "some-package"
+    version: "1.0.0"
+    reason: "Required for core functionality, no alternative available"
+
+# Scope configuration
+scope: "all"  # Check all dependencies including dev dependencies
+
+# Configuration for private registries (if any)
+# private-registries: []

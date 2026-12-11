@@ -1,0 +1,328 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import OAuthConsentPage from "../consent";
+import IdentityOAuthConsentPage from "../identity-consent";
+import MobileOAuthConsentPage from "../mobile-consent";
+
+const state = vi.hoisted(() => {
+  const readPage = vi.fn();
+  return {
+    scope: "openid ledger.read",
+    ledgers: [{ id: "1", fullName: "ada/personal", name: "Personal" }],
+    requester: null as Record<string, unknown> | null,
+    chooseMobileAccount: false,
+    client: { query: readPage },
+    readPage,
+  };
+});
+
+const CURSOR = {
+  redirect: "cursor://anysphere.cursor-mcp",
+  clientName: "Cursor",
+  vouchedBy: null,
+  loopbackOnly: false,
+};
+vi.mock("@apollo/client/react", () => ({
+  useQuery: () => ({
+    client: state.client,
+    data: { listLedgers: state.ledgers },
+    loading: false,
+  }),
+  useApolloClient: () => ({}),
+  useMutation: () => [vi.fn()],
+}));
+vi.mock("@tanstack/react-router", () => ({
+  getRouteApi: (path: string) => ({
+    useSearch: () => ({ uid: "interaction-1", scope: state.scope }),
+    useLoaderData: () =>
+      path === "/oauth/mobile-consent"
+        ? {
+            initialState: state.chooseMobileAccount
+              ? {
+                  step: "choose_account",
+                  email: "ada@example.com",
+                  alternative: "login",
+                }
+              : { step: "approve", email: "ada@example.com" },
+          }
+        : { initialStep: path === "/oauth/consent" ? "ledger" : "approve" },
+  }),
+  Link: ({
+    children,
+    to,
+    search,
+    ...props
+  }: React.ComponentProps<"a"> & {
+    to: string;
+    search: Record<string, string>;
+  }) => (
+    <a {...props} href={`${to}?${new URLSearchParams(search)}`}>
+      {children}
+    </a>
+  ),
+}));
+
+/** The requester summary has loaded; approval depends on it. */
+function whoIsAsking() {
+  return screen.findByRole("region", { name: "Who is asking" });
+}
+
+function approvalForm() {
+  return screen
+    .getByRole("button", { name: "Approve access" })
+    .closest("form")!;
+}
+
+beforeEach(() => {
+  state.scope = "openid ledger.read";
+  state.ledgers = [{ id: "1", fullName: "ada/personal", name: "Personal" }];
+  state.requester = CURSOR;
+  state.chooseMobileAccount = false;
+  state.readPage.mockReset();
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      expect(url).toMatch(
+        /^\/oauth\/(consent|identity-consent|mobile-consent)\/requester\?uid=interaction-1$/,
+      );
+      return state.requester
+        ? Response.json(state.requester)
+        : Response.json(null, { status: 404 });
+    }),
+  );
+});
+
+describe("MCP consent", () => {
+  it("can grant access to a ledger from the second catalog page", async () => {
+    const ledgers = Array.from({ length: 31 }, (_, index) => ({
+      id: String(index + 1),
+      fullName: `ada/ledger-${index + 1}`,
+      name: `Ledger ${index + 1}`,
+    }));
+    state.ledgers = ledgers.slice(0, 30);
+    state.readPage.mockResolvedValue({
+      data: { listLedgers: ledgers.slice(30) },
+    });
+    render(<OAuthConsentPage />);
+    fireEvent.click(await screen.findByRole("radio", { name: /Ledger 31/ }));
+    expect(new FormData(approvalForm()).get("ledgerId")).toBe("ada/ledger-31");
+    expect(
+      screen.getByRole("button", { name: "Approve access" }),
+    ).toBeEnabled();
+  });
+
+  it("requires a choice and submits exactly the selected restriction", async () => {
+    render(<OAuthConsentPage />);
+    await whoIsAsking();
+    const approve = screen.getByRole("button", { name: "Approve access" });
+    expect(approve).toBeDisabled();
+    fireEvent.click(screen.getByRole("radio", { name: /Personal/ }));
+    expect(approve).toBeEnabled();
+    expect(Object.fromEntries(new FormData(approvalForm()))).toEqual({
+      ledgerId: "ada/personal",
+      scope: "openid ledger.read",
+    });
+    fireEvent.click(
+      screen.getByRole("radio", { name: /All accessible ledgers/ }),
+    );
+    expect(Object.fromEntries(new FormData(approvalForm()))).toEqual({
+      accountWide: "true",
+      scope: "openid ledger.read",
+    });
+    fireEvent.click(screen.getByRole("radio", { name: /Personal/ }));
+    expect(new FormData(approvalForm()).has("accountWide")).toBe(false);
+    expect(approvalForm().getAttribute("action")).toBe(
+      "/oauth/consent?uid=interaction-1",
+    );
+  });
+
+  it("allows explicit account-wide consent before a ledger exists", async () => {
+    state.ledgers = [];
+    render(<OAuthConsentPage />);
+    await whoIsAsking();
+    const createLink = screen.getByRole("link", { name: "Create Ledger" });
+    expect(createLink.getAttribute("href")).toBe(
+      "/auth/welcome?oauthUid=interaction-1&oauthScope=openid+ledger.read",
+    );
+    expect(createLink).toHaveClass("w-full");
+    expect(createLink.querySelector("button")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: "Approve access" }),
+    ).toBeDisabled();
+    fireEvent.click(
+      screen.getByRole("radio", { name: /All accessible ledgers/ }),
+    );
+    expect(
+      screen.getByRole("button", { name: "Approve access" }),
+    ).toBeEnabled();
+    expect(new FormData(approvalForm()).get("accountWide")).toBe("true");
+  });
+
+  it("keeps cancellation separate from the selected authority", async () => {
+    render(<OAuthConsentPage />);
+    await whoIsAsking();
+    const cancel = screen.getByRole("button", {
+      name: "Cancel",
+    }) as HTMLButtonElement;
+    expect(cancel.name).toBe("decision");
+    expect(cancel.value).toBe("cancel");
+    expect(cancel.form).not.toBe(approvalForm());
+    expect(cancel.form?.getAttribute("action")).toBe(
+      "/oauth/consent?uid=interaction-1",
+    );
+  });
+
+  it("preserves old ledger-only links without offering undisclosed broader scopes", async () => {
+    state.scope = "";
+    render(<OAuthConsentPage />);
+    await whoIsAsking();
+    expect(
+      screen.queryByRole("radio", { name: /All accessible ledgers/ }),
+    ).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("radio", { name: /Personal/ }));
+    expect(Object.fromEntries(new FormData(approvalForm()))).toEqual({
+      ledgerId: "ada/personal",
+    });
+  });
+});
+
+describe("MCP consent keyboard focus (w3-routine/561)", () => {
+  it("draws focus on the ledger card whose hidden radio has it, before any choice", async () => {
+    const user = userEvent.setup();
+    render(<OAuthConsentPage />);
+    await whoIsAsking();
+    const radio = screen.getByRole("radio", { name: /Personal/ });
+
+    for (let i = 0; i < 10 && document.activeElement !== radio; i++) {
+      await user.tab();
+    }
+
+    expect(radio).toHaveFocus();
+    expect(radio).not.toBeChecked();
+    expect(radio).toHaveClass("sr-only");
+    // The card draws the ring for the hidden radio, apart from selection.
+    const card = radio.closest("label")!;
+    expect(card).toHaveClass("has-[:focus-visible]:ring-2");
+    expect(card).not.toHaveClass("border-primary");
+  });
+});
+
+describe("MCP consent names who is asking (ADR 019 D4)", () => {
+  function serve(requester: Record<string, unknown> | null) {
+    state.requester = requester;
+  }
+
+  it("shows where the code goes and labels the name as the app's own", async () => {
+    serve(CURSOR);
+    render(<OAuthConsentPage />);
+    const region = await whoIsAsking();
+    expect(region).toHaveTextContent(
+      "you return to cursor://anysphere.cursor-mcp",
+    );
+    expect(region).toHaveTextContent("It calls itself “Cursor”");
+    expect(region).not.toHaveTextContent("published by");
+  });
+
+  it("names the vouching domain of a metadata-document client", async () => {
+    serve({
+      ...CURSOR,
+      redirect: "claude.ai",
+      clientName: "Claude",
+      vouchedBy: "claude.ai",
+    });
+    render(<OAuthConsentPage />);
+    expect(await whoIsAsking()).toHaveTextContent("published by claude.ai");
+  });
+
+  it("says when the app gave no name", async () => {
+    serve({ ...CURSOR, clientName: null });
+    render(<OAuthConsentPage />);
+    expect(await whoIsAsking()).toHaveTextContent("did not give a name");
+  });
+
+  it("warns when every redirect is this computer", async () => {
+    serve({ ...CURSOR, redirect: "127.0.0.1:61000", loopbackOnly: true });
+    render(<OAuthConsentPage />);
+    expect(await whoIsAsking()).toHaveTextContent(
+      "only returns to your own computer",
+    );
+  });
+});
+
+const consentPages = [
+  {
+    path: "consent",
+    Page: OAuthConsentPage,
+    title: "Choose a ledger",
+  },
+  {
+    path: "identity-consent",
+    Page: IdentityOAuthConsentPage,
+    title: "Continue to sign in",
+  },
+  {
+    path: "mobile-consent",
+    Page: MobileOAuthConsentPage,
+    title: "Allow Beancount Mobile?",
+  },
+];
+
+function expectPageTitle(title: string) {
+  expect(screen.getAllByRole("main")).toHaveLength(1);
+  expect(screen.getAllByRole("heading", { level: 1 })).toHaveLength(1);
+  expect(screen.getByRole("main")).toContainElement(
+    screen.getByRole("heading", { level: 1, name: title }),
+  );
+  expect(document.title).toBe(`${title} · Beancount.io`);
+  expect(document.head.querySelectorAll("title")).toHaveLength(1);
+}
+
+describe.each(consentPages)(
+  "/oauth/$path requester verification",
+  ({ path, Page, title }) => {
+    it("offers recovery when the interaction is unavailable", async () => {
+      state.requester = null;
+      const { container } = render(<Page />);
+      expect(container.querySelector("form")).toBeNull();
+      expect(
+        await screen.findByRole("heading", {
+          name: "Authorization request unavailable",
+        }),
+      ).toBeInTheDocument();
+      expectPageTitle("Authorization request unavailable");
+      expect(screen.getByText(/start again from the app/i)).toBeInTheDocument();
+      expect(container.querySelector("form")).toBeNull();
+      expect(screen.queryByRole("radio")).not.toBeInTheDocument();
+      expect(fetch).toHaveBeenCalledWith(
+        `/oauth/${path}/requester?uid=interaction-1`,
+        expect.objectContaining({ credentials: "same-origin" }),
+      );
+    });
+
+    it("shows the decision form after the interaction is verified", async () => {
+      const { container } = render(<Page />);
+      expect(container.querySelector("form")).toBeNull();
+      const approve = await screen.findByRole("button", {
+        name: "Approve access",
+      });
+      expect(approve.closest("form")?.getAttribute("action")).toMatch(
+        new RegExp(`^/oauth/${path}\\?uid=interaction-1(?:&|$)`),
+      );
+      expectPageTitle(title);
+    });
+  },
+);
+
+it("updates the heading and title when continuing with the chosen mobile account", async () => {
+  state.chooseMobileAccount = true;
+  const user = userEvent.setup();
+  render(<MobileOAuthConsentPage />);
+  const continueAs = await screen.findByRole("button", {
+    name: /Continue as ada@example.com/,
+  });
+  expectPageTitle("Which account should the app use?");
+  await user.click(continueAs);
+  await screen.findByRole("button", { name: "Approve access" });
+  expectPageTitle("Allow Beancount Mobile?");
+});

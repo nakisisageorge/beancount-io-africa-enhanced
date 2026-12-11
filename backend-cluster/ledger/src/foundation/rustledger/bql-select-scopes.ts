@@ -1,0 +1,628 @@
+import { rowsAfterFrom, type Token } from "./bql-tokens";
+
+/**
+ * A query read one SELECT at a time, for the rewrites that answer a set
+ * column the engine reads differently from stock (`entry-accounts.ts`,
+ * `stock-other-accounts.ts`, `stock-posting-accounts.ts`): which SELECT a
+ * token belongs to, which clause it sits in, and the item shapes those
+ * rewrites can answer.
+ */
+
+type Clause =
+  | "select"
+  | "from"
+  | "where"
+  | "group"
+  | "having"
+  | "order"
+  | "pivot"
+  | "limit";
+
+export const CLAUSES: ReadonlySet<string> = new Set<Clause>([
+  "from",
+  "where",
+  "group",
+  "having",
+  "order",
+  "pivot",
+  "limit",
+]);
+
+const AGGREGATES: ReadonlySet<string> = new Set([
+  "sum",
+  "count",
+  "min",
+  "max",
+  "avg",
+  "first",
+  "last",
+  "only",
+  "any_value",
+  "every",
+]);
+
+/** Words a membership test's literal may follow. */
+const BEFORE_MEMBER: ReadonlySet<string> = new Set([
+  "select",
+  "distinct",
+  "all",
+  "where",
+  "and",
+  "or",
+  "not",
+  "by",
+  "having",
+]);
+
+/** Words that may follow a membership test. */
+const AFTER_MEMBER: ReadonlySet<string> = new Set([
+  ...CLAUSES,
+  "and",
+  "or",
+  "as",
+  "asc",
+  "desc",
+]);
+
+/** A token of one SELECT, with its parenthesis depth inside that SELECT. */
+export type Own = { token: Token; rel: number; clause: Clause };
+
+/** One SELECT: whether it is the outermost, and its own tokens. */
+export type SelectScope = { top: boolean; own: Own[] };
+
+/**
+ * Each SELECT's own tokens: a subquery's tokens belong to its SELECT, the
+ * parentheses around it to the enclosing one.
+ */
+export function selectScopes(significant: Token[]): SelectScope[] {
+  const open: { depth: number; top: boolean; own: Own[] }[] = [];
+  const closed: { depth: number; top: boolean; own: Own[] }[] = [];
+  let depth = 0;
+  for (const token of significant) {
+    if (token.text === ")") {
+      depth -= 1;
+      // A `)` past every open SELECT closes none: comparing an empty stack's
+      // -1 with a depth below it pushed `undefined` until the array outgrew
+      // memory, gigabytes and seconds later (w31-routine/379).
+      while (open.length > 0 && (open[open.length - 1]?.depth ?? 0) > depth) {
+        closed.push(open.pop() as (typeof open)[number]);
+      }
+    }
+    if (lower(token) === "select") {
+      open.push({
+        depth,
+        top: open.length === 0 && closed.length === 0,
+        own: [],
+      });
+    }
+    const scope = open[open.length - 1];
+    if (scope !== undefined) {
+      const rel = depth - scope.depth;
+      const word = lower(token);
+      const previous = scope.own[scope.own.length - 1];
+      const clause =
+        rel === 0 && CLAUSES.has(word)
+          ? (word as Clause)
+          : (previous?.clause ?? "select");
+      scope.own.push({ token, rel, clause });
+    }
+    if (token.text === "(") depth += 1;
+  }
+  return [...closed, ...open].map(({ top, own }) => ({ top, own }));
+}
+
+/** The query's SELECTs, and its tokens to find a subquery's SELECT by. */
+export type Query = { scopes: SelectScope[]; significant: Token[] };
+
+/**
+ * Each SELECT's own tokens, the last to start first. A `FROM (SELECT …)`
+ * starts after the SELECT that reads it, so in this order each subquery comes
+ * before the SELECT whose `*` stands for its columns.
+ */
+export function latestFirst(scopes: SelectScope[]): Own[][] {
+  const startOf = (own: Own[]): number => own[0]?.token.start ?? 0;
+  return scopes.map(({ own }) => own).sort((a, b) => startOf(b) - startOf(a));
+}
+
+/** One SELECT item: its expression, and the name `AS` gives it. */
+type Item = { expr: Own[]; alias: string | undefined };
+
+/**
+ * Each SELECT's items and FROM subquery, read once: a guard reads them for
+ * each of its keys, and reading them again for each costs time that grows
+ * with the square of the query's length (w31-routine/379).
+ */
+const itemsOf = new WeakMap<Own[], Item[]>();
+const subqueries = new WeakMap<Own[], Own[] | undefined>();
+
+/** The SELECT's items, after any `DISTINCT` or `ALL`. */
+export function selectItems(own: Own[]): Item[] {
+  const known = itemsOf.get(own);
+  if (known !== undefined) return known;
+  const list = own.filter((entry) => entry.clause === "select").slice(1);
+  const modifier = lower(list[0]?.token);
+  if (modifier === "distinct" || modifier === "all") list.shift();
+  const items = splitAtCommas(list).map((expr) => {
+    const n = expr.length;
+    const name = expr[n - 1]?.token;
+    return n >= 3 && lower(expr[n - 2]?.token) === "as" && name?.kind === "word"
+      ? { expr: expr.slice(0, n - 2), alias: lower(name) }
+      : { expr, alias: undefined };
+  });
+  itemsOf.set(own, items);
+  return items;
+}
+
+/** `entries` split at the commas `depth` parentheses deep in their SELECT. */
+export function splitAtCommas(entries: Own[], depth = 0): Own[][] {
+  const parts: Own[][] = [[]];
+  for (const entry of entries) {
+    if (entry.rel === depth && entry.token.text === ",") parts.push([]);
+    else parts[parts.length - 1]?.push(entry);
+  }
+  return parts;
+}
+
+/** The own tokens of the SELECT in this SELECT's `FROM (…)`, if it has one. */
+export function subqueryOf(query: Query, own: Own[]): Own[] | undefined {
+  if (subqueries.has(own)) return subqueries.get(own);
+  const from = fromAt(own);
+  const open = own[from + 1]?.token;
+  let inner: Own[] | undefined;
+  if (from !== -1 && open?.text === "(") {
+    const { significant, scopes } = query;
+    const first = significant[(offsetsOf(significant).get(open) ?? -1) + 1];
+    inner = first === undefined ? undefined : firstOwnOf(scopes).get(first);
+  }
+  subqueries.set(own, inner);
+  return inner;
+}
+
+/**
+ * Each token's offset in a query's tokens, and each SELECT's tokens by its
+ * first token (the first SELECT to start there), read once per query: a
+ * subquery found by reading them again for each SELECT costs time that
+ * grows with the square of the query's length (w31-routine/381).
+ */
+const offsets = new WeakMap<Token[], Map<Token, number>>();
+const firstOwns = new WeakMap<SelectScope[], Map<Token, Own[]>>();
+
+function offsetsOf(significant: Token[]): Map<Token, number> {
+  let known = offsets.get(significant);
+  if (known === undefined) {
+    known = new Map();
+    for (const [at, token] of significant.entries()) {
+      if (!known.has(token)) known.set(token, at);
+    }
+    offsets.set(significant, known);
+  }
+  return known;
+}
+
+function firstOwnOf(scopes: SelectScope[]): Map<Token, Own[]> {
+  let known = firstOwns.get(scopes);
+  if (known === undefined) {
+    known = new Map();
+    for (const { own } of scopes) {
+      const first = own[0]?.token;
+      if (first !== undefined && !known.has(first)) known.set(first, own);
+    }
+    firstOwns.set(scopes, known);
+  }
+  return known;
+}
+
+/**
+ * The names a SELECT's items answer to: the first item each `AS` name is
+ * given, the columns its unaliased items name, and whether one is `*`. Read
+ * once per SELECT: finding an item among them for each key that names one
+ * costs time that grows with the square of the query's length (w31-routine/381).
+ */
+type ItemNames = {
+  aliased: Map<string, Own[]>;
+  bare: Set<string>;
+  star: boolean;
+};
+
+const itemNamesOf = new WeakMap<Own[], ItemNames>();
+
+function itemNames(own: Own[]): ItemNames {
+  const known = itemNamesOf.get(own);
+  if (known !== undefined) return known;
+  const names: ItemNames = { aliased: new Map(), bare: new Set(), star: false };
+  for (const { expr, alias } of selectItems(own)) {
+    if (alias !== undefined) {
+      if (!names.aliased.has(alias)) names.aliased.set(alias, expr);
+      continue;
+    }
+    const name = columnName(expr);
+    if (name !== undefined) names.bare.add(name);
+    if (expr.length === 1 && expr[0]?.token.text === "*") names.star = true;
+  }
+  itemNamesOf.set(own, names);
+  return names;
+}
+
+/** The expression of the SELECT's first item `AS` names `name`, if any. */
+export function aliasedItem(own: Own[], name: string): Own[] | undefined {
+  return itemNames(own).aliased.get(name);
+}
+
+/**
+ * What the name `name` reads from the subquery `inner`: the expression of the
+ * item it aliases, `passed` when the subquery hands its own `name` on (a bare
+ * column or `*`), or `undefined` when its rows have no such column.
+ */
+export function subqueryColumn(
+  inner: Own[],
+  name: string,
+): Own[] | "passed" | undefined {
+  const { aliased, bare, star } = itemNames(inner);
+  const named = aliased.get(name);
+  if (named !== undefined) return named;
+  return star || bare.has(name) ? "passed" : undefined;
+}
+
+/** The column a bare or `table.`-prefixed name reads, lowercased. */
+export function columnName(expr: Own[]): string | undefined {
+  const inner = unwrapped(expr);
+  const last = inner[inner.length - 1]?.token;
+  if (last?.kind !== "word") return undefined;
+  if (inner.length === 1) return lower(last);
+  return inner.length === 3 &&
+    inner[0]?.token.kind === "word" &&
+    inner[1]?.token.text === "."
+    ? lower(last)
+    : undefined;
+}
+
+/** The function name and arguments when the expression is one call. */
+export function callOf(
+  expr: Own[],
+): { name: string; args: Own[][] } | undefined {
+  const [head, open] = expr;
+  const close = expr[expr.length - 1];
+  if (
+    expr.length < 3 ||
+    head?.token.kind !== "word" ||
+    open?.token.text !== "(" ||
+    close?.token.text !== ")"
+  ) {
+    return undefined;
+  }
+  const body = expr.slice(2, -1);
+  if (!body.every((entry) => entry.rel > open.rel)) return undefined;
+  return { name: lower(head.token), args: splitAtCommas(body, open.rel + 1) };
+}
+
+/** The text of `query` an expression spans, as written. */
+export function textOf(query: string, expr: Own[]): string {
+  const first = expr[0];
+  const last = expr[expr.length - 1];
+  return first === undefined || last === undefined
+    ? ""
+    : query.slice(first.token.start, last.token.end);
+}
+
+/** The tokens inside any parentheses around the whole expression. */
+export function unwrapped(expr: Own[]): Own[] {
+  // A pair of parentheses wraps what is left when its `(` leads, its `)`
+  // ends, and everything between sits deeper than its `(`. Pairs come off
+  // from the outside while that holds. What sits between the pairs that may
+  // wrap is read once, from the inside out: reading it again for each pair
+  // costs time that grows with the square of the nesting (w31-routine/379).
+  const n = expr.length;
+  let pairs = 0;
+  while (
+    2 * pairs + 2 <= n &&
+    expr[pairs]?.token.text === "(" &&
+    expr[n - 1 - pairs]?.token.text === ")"
+  ) {
+    pairs += 1;
+  }
+  const deepest = new Array<number>(pairs);
+  let shallowest = Infinity;
+  for (let at = pairs; at < n - pairs; at += 1) {
+    shallowest = Math.min(shallowest, (expr[at] as Own).rel);
+  }
+  for (let pair = pairs - 1; pair >= 0; pair -= 1) {
+    deepest[pair] = shallowest;
+    shallowest = Math.min(
+      shallowest,
+      (expr[pair] as Own).rel,
+      (expr[n - 1 - pair] as Own).rel,
+    );
+  }
+  let peeled = 0;
+  while (
+    peeled < pairs &&
+    (deepest[peeled] as number) > (expr[peeled] as Own).rel
+  ) {
+    peeled += 1;
+  }
+  return peeled === 0 ? expr : expr.slice(peeled, n - peeled);
+}
+
+/** The index of the SELECT's own `FROM`, or -1. */
+export function fromAt(own: Own[]): number {
+  return own.findIndex(
+    ({ token, rel }) => rel === 0 && lower(token) === "from",
+  );
+}
+
+/**
+ * The postings tables: `FROM #postings` dedupes the engine's set members, the
+ * default table (no `FROM`, or a `FROM` filter) keeps one per posting.
+ */
+export type PostingRows = "default" | "postings";
+
+/** Whether a SELECT reads postings, a subquery's rows, or another table's. */
+export function postingRowsOf(own: Own[]): PostingRows | "subquery" | "other" {
+  const from = fromAt(own);
+  if (from === -1) return "default";
+  const first = own[from + 1]?.token;
+  if (first?.text === "(") return "subquery";
+  const table = first?.text === "#" ? own[from + 2]?.token : first;
+  if (lower(table) === "postings") return "postings";
+  // A filter that opens with a literal (`FROM 'x' IN tags`) keeps postings.
+  if (first !== undefined && first.kind === "string") return "default";
+  const target = own.slice(from + 1).map(({ token }) => token);
+  return rowsAfterFrom(target, 0) === "postings" ? "default" : "other";
+}
+
+/** Whether `own[at]` reads the column `name` (not a call, alias or field). */
+export function isMention(own: Own[], at: number, name: string): boolean {
+  const token = own[at]?.token;
+  if (token?.kind !== "word" || lower(token) !== name) return false;
+  const previous = own[at - 1]?.token;
+  const next = own[at + 1]?.token;
+  if (previous?.text === "." || next?.text === "(" || next?.text === ".") {
+    return false;
+  }
+  return !(previous !== undefined && lower(previous) === "as");
+}
+
+/** A `<literal> [NOT] IN <column>` span. */
+export type Member = {
+  start: number;
+  end: number;
+  /** The literal's text, quotes included. */
+  source: string;
+  /** The value it names. */
+  literal: string;
+  negated: boolean;
+};
+
+/** The `<literal> [NOT] IN <column>` that ends at `own[at]`, if it is one. */
+export function memberAt(own: Own[], at: number): Member | undefined {
+  const column = own[at]?.token as Token;
+  if (lower(own[at - 1]?.token) !== "in") return undefined;
+  let literalAt = at - 2;
+  const negated = lower(own[literalAt]?.token) === "not";
+  if (negated) literalAt -= 1;
+  const literal = own[literalAt]?.token;
+  if (literal?.kind !== "string") return undefined;
+  const before = own[literalAt - 1]?.token;
+  if (
+    before !== undefined &&
+    before.text !== "(" &&
+    before.text !== "," &&
+    !(before.kind === "word" && BEFORE_MEMBER.has(lower(before)))
+  ) {
+    return undefined;
+  }
+  const after = own[at + 1]?.token;
+  if (
+    after !== undefined &&
+    after.text !== ")" &&
+    after.text !== "," &&
+    after.text !== ";" &&
+    !(after.kind === "word" && AFTER_MEMBER.has(lower(after)))
+  ) {
+    return undefined;
+  }
+  return {
+    start: literal.start,
+    end: column.end,
+    source: literal.text,
+    literal: literal.text.slice(1, -1),
+    negated,
+  };
+}
+
+/** The position and alias of a plain SELECT item at `own[at]`. */
+export function plainItemAt(
+  own: Own[],
+  at: number,
+): { item: number; alias: string | undefined } | undefined {
+  const { rel, clause } = own[at] as Own;
+  if (rel !== 0 || clause !== "select") return undefined;
+  if (!startsItem(own[at - 1]?.token)) return undefined;
+  let alias: string | undefined;
+  if (lower(own[at + 1]?.token) === "as") {
+    const name = own[at + 2]?.token;
+    if (name?.kind !== "word" || !endsItem(own[at + 3]?.token)) {
+      return undefined;
+    }
+    alias = lower(name);
+  } else if (!endsItem(own[at + 1]?.token)) {
+    return undefined;
+  }
+  return { item: listCommasBefore(own)[at] as number, alias };
+}
+
+/**
+ * For each offset of a SELECT, how many commas of its list come before it,
+ * read once per SELECT: counting them again for each item costs time that
+ * grows with the square of the query's length (w31-routine/381).
+ */
+const listCommas = new WeakMap<Own[], Int32Array>();
+
+function listCommasBefore(own: Own[]): Int32Array {
+  let known = listCommas.get(own);
+  if (known === undefined) {
+    known = new Int32Array(own.length + 1);
+    for (const [at, { rel, clause, token }] of own.entries()) {
+      const comma = rel === 0 && clause === "select" && token.text === ",";
+      known[at + 1] = (known[at] as number) + (comma ? 1 : 0);
+    }
+    listCommas.set(own, known);
+  }
+  return known;
+}
+
+/** Whether the SELECT answers row by row, so a cell can be filled by its id. */
+export function answersItems(own: Own[]): boolean {
+  return lower(own[1]?.token) !== "distinct" && keepsRows(own);
+}
+
+/**
+ * Whether each answer row is one input row with the SELECT's items as its
+ * columns, `DISTINCT` aside: no `*`, `GROUP BY`, `HAVING`, `PIVOT BY` or
+ * aggregate.
+ */
+export function keepsRows(own: Own[]): boolean {
+  if (starItem(own)) return false;
+  return !own.some(
+    ({ token, rel, clause }, at) =>
+      (rel === 0 &&
+        (clause === "group" || clause === "having" || clause === "pivot")) ||
+      (clause === "select" &&
+        AGGREGATES.has(lower(token)) &&
+        own[at + 1]?.token.text === "("),
+  );
+}
+
+/** Whether the SELECT list holds a bare `*`. */
+export function starItem(own: Own[]): boolean {
+  return own.some(
+    ({ token, rel, clause }, at) =>
+      rel === 0 &&
+      clause === "select" &&
+      token.text === "*" &&
+      startsItem(own[at - 1]?.token) &&
+      endsItem(own[at + 1]?.token),
+  );
+}
+
+/** The `length(<column>)` call around the column at `own[at]`, if it is one. */
+export function lengthAt(
+  own: Own[],
+  at: number,
+): { start: number; end: number } | undefined {
+  const name = own[at - 2]?.token;
+  const close = own[at + 1]?.token;
+  if (
+    name === undefined ||
+    lower(name) !== "length" ||
+    own[at - 1]?.token.text !== "(" ||
+    own[at - 3]?.token.text === "." ||
+    close?.text !== ")"
+  ) {
+    return undefined;
+  }
+  return { start: name.start, end: close.end };
+}
+
+/** Whether the SELECT declares the alias `name`. */
+export function declaresAlias(own: Own[], name: string): boolean {
+  return own.some(
+    ({ token }, at) =>
+      lower(token) === "as" && lower(own[at + 1]?.token) === name,
+  );
+}
+
+/** Whether `alias` is read anywhere in the query but its own declaration. */
+export function readsAlias(significant: Token[], alias: string): boolean {
+  return (wordCountsOf(significant).get(alias) ?? 0) > 1;
+}
+
+/**
+ * How often each word, lowercased, is written in a query's tokens, not after
+ * a `.`, read once per query: counting one alias's reads at a time costs time
+ * that grows with the square of the query's length (w31-routine/381).
+ */
+const wordCounts = new WeakMap<Token[], Map<string, number>>();
+
+function wordCountsOf(significant: Token[]): Map<string, number> {
+  let known = wordCounts.get(significant);
+  if (known === undefined) {
+    known = new Map();
+    for (const [at, token] of significant.entries()) {
+      if (token.kind !== "word" || significant[at - 1]?.text === ".") continue;
+      const word = lower(token);
+      known.set(word, (known.get(word) ?? 0) + 1);
+    }
+    wordCounts.set(significant, known);
+  }
+  return known;
+}
+
+/**
+ * Whether an `ORDER BY` ordinal reads one of `items` by position, or would
+ * read a hidden column a fill appends. Stock resolves an ordinal against the
+ * visible items and refuses one past the end (`invalid ORDER-BY column
+ * index`); an appended column would rescue exactly that ordinal and sort by
+ * it instead, answering where stock refuses.
+ */
+export function ordersByOrdinal(own: Own[], items: number[]): boolean {
+  const read = new Set(items);
+  // The visible SELECT width: its own commas plus one. Only explicit lists
+  // reach here (a star refuses in answersItems before this runs).
+  const width =
+    own.filter(
+      ({ token, rel, clause }) =>
+        rel === 0 && clause === "select" && token.text === ",",
+    ).length + 1;
+  return own.some(({ token, rel, clause }, at) => {
+    if (rel !== 0 || clause !== "order" || !/^\d+$/.test(token.text)) {
+      return false;
+    }
+    const previous = lower(own[at - 1]?.token);
+    if (previous !== "by" && previous !== ",") return false;
+    const index = Number(token.text) - 1;
+    return index >= width || read.has(index);
+  });
+}
+
+/** Whether a SELECT list item starts after `token`. */
+function startsItem(token: Token | undefined): boolean {
+  if (token === undefined) return false;
+  if (token.text === ",") return true;
+  const word = lower(token);
+  return word === "select" || word === "distinct" || word === "all";
+}
+
+/** Whether a SELECT list item ends before `token`. */
+function endsItem(token: Token | undefined): boolean {
+  if (token === undefined) return true;
+  if (token.text === "," || token.text === ")" || token.text === ";") {
+    return true;
+  }
+  return token.kind === "word" && CLAUSES.has(lower(token));
+}
+
+/** The index of `name` in `columns` when it occurs exactly once, else -1. */
+export function onlyIndex(columns: readonly string[], name: string): number {
+  const at = columns.indexOf(name);
+  return at !== -1 && columns.indexOf(name, at + 1) === -1 ? at : -1;
+}
+
+export type Edit = { start: number; end: number; text: string };
+
+/** `query` with each edit's span replaced by its text. */
+export function applyEdits(query: string, edits: Edit[]): string {
+  if (edits.length === 0) return query;
+  edits.sort((a, b) => a.start - b.start);
+  let out = "";
+  let cursor = 0;
+  for (const edit of edits) {
+    out += query.slice(cursor, edit.start) + edit.text;
+    cursor = edit.end;
+  }
+  return out + query.slice(cursor);
+}
+
+export function lower(token: Token | undefined): string {
+  return token?.kind === "word" ? token.text.toLowerCase() : "";
+}

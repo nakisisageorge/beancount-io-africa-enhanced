@@ -1,0 +1,7261 @@
+"""Validate a candidate ledger before atomically replacing its entry file."""
+
+from __future__ import annotations
+
+import datetime
+import difflib
+import errno
+import fnmatch
+import glob
+import hashlib
+import itertools
+import logging
+import operator
+import os
+import re
+import secrets
+import shlex
+import stat
+import sys
+import time
+import unicodedata
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from contextvars import ContextVar
+from dataclasses import dataclass, field, replace
+from decimal import Decimal, Inexact, InvalidOperation, localcontext
+from functools import partial
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from bea_engine import stopping
+from bea_engine.include_glob import check_glob, stray_include_message, stray_matches, unmatchable_folder_cause
+from bea_engine.ledger.text import (
+    bea_command,
+    escape_format_characters,
+    is_encrypted_member,
+    lexer_lines,
+    new_account_format_problem,
+    root_name_options,
+    single_line,
+    undecodable_message,
+)
+from bea_engine.paths import expand_path
+from bea_engine.protocol import (
+    AuthError,
+    ConflictError,
+    EngineError,
+    LedgerError,
+    PluginExited,
+    StagingFailed,
+    UndecodableLedger,
+    UsageError,
+    notice,
+)
+from bea_engine.query import format_error, is_unlocated_include, same_file, unlocated_occurrences
+
+if TYPE_CHECKING:
+    from beancount.parser.lexer import LexBuilder
+
+
+def cache_dir() -> Path:
+    """Where the write locks live — the same directory `cli.config.cache_dir` names.
+
+    Every writer — `bea add`, `bea import`, `bea ask` via `bea-engine append` —
+    runs in the engine process and must contend for the same lock file.
+    A relative `XDG_CACHE_HOME` is ignored, as the XDG Base Directory spec
+    requires: it would resolve against whatever directory a command ran from,
+    and the managed price cache writes this path into staged includes.
+    """
+    xdg = expand_path(Path(os.environ.get("XDG_CACHE_HOME") or ""), "$XDG_CACHE_HOME")
+    base = xdg if xdg.is_absolute() else Path.home() / ".cache"
+    return base / "bea"
+
+
+def destination(root: Path, into: Path | None = None) -> Path:
+    """Destinations are relative to the root ledger, independently of cwd.
+
+    `..` is read from the root's folder as the user reached it, as an include
+    line's is: under a symlinked folder, resolving it through the link named
+    the file beside the link's target, so `--into ../shared/x.bean` copied
+    from `include "../shared/x.bean"` was refused as not included (w1/428).
+
+    A file `--into` creates takes the NFC spelling of its name, as new
+    directives do: one typed NFD (pasted from Finder) was created NFD, and the
+    next keyboard-typed `--into` was refused as a respelling (w5/536).
+    Directories keep the spelling they have on disk. On a volume that answers
+    an NFD lookup with the NFC file, the NFD spelling that created the file
+    keeps writing to it: when the typed leaf is not NFC, its NFC form is the
+    name on disk, and both spellings reach the same file, the NFC name is
+    used (w5/721). A spelling already exact on disk keeps its meaning: a
+    case-only respelling, and a globbed file's other form, are still refused.
+
+    A literal include line decides the spelling of the file it names, as the
+    load names it: see `_include_spelling` (w1/426).
+    """
+    if into is None:
+        return root.resolve()
+    target = Path(os.path.normpath(root.parent / expand_path(into, "--into")))
+    try:
+        os.lstat(target)
+    except OSError as exc:
+        # `exists()` raises this one since Python 3.12, which reached the
+        # user as `OSError: [Errno 63] File name too long` (w5/817).
+        if exc.errno == errno.ENAMETOOLONG:
+            raise UsageError(f"--into {into} has a name too long for the filesystem; choose a shorter one.") from None
+    nfc = target.with_name(unicodedata.normalize("NFC", target.name))
+    if not (target.exists() or target.is_symlink()):
+        target = nfc
+    elif nfc.name != target.name:
+        names = _directory_names(target.parent)
+        if nfc.name in names and target.name not in names and same_file(nfc, target):
+            target = nfc
+    return _include_spelling(root, target.resolve())
+
+
+def _include_spelling(root: Path, target: Path) -> Path:
+    """The path a literal include line spells `target` by, when the two differ only in Unicode form.
+
+    The load names a literally included file as its include line spells it.
+    An include pasted from Finder spells it NFD, while `--into` took the NFC
+    name, so a new file read as not included and was advised the include the
+    root already had; once it existed, every spelling of `--into` was refused
+    as a respelling of the include's (w1/426). Taking the include's spelling
+    creates the file as the include finds it on any volume, and writes an
+    existing one under the name the load knows. A file `--into` names that
+    exists apart from the included one (a volume that tells the forms apart)
+    keeps its own name, and a case-only difference keeps its refusal.
+    """
+    text = str(target)
+    folded = unicodedata.normalize("NFC", text)
+    if folded == unicodedata.normalize("NFD", text):
+        # No character with another Unicode form: there is nothing to respell.
+        return target
+    try:
+        patterns = LedgerSnapshot.capture(root).patterns
+        spelled = [Path(os.path.normpath(pattern)).resolve() for pattern in patterns if not glob.has_magic(pattern)]
+    except (OSError, RuntimeError, UsageError):
+        # The write's own read reports why the ledger cannot be read.
+        return target
+    if target in spelled:
+        return target
+    exists = target.exists() or target.is_symlink()
+    return next(
+        (
+            path
+            for path in spelled
+            if unicodedata.normalize("NFC", str(path)) == folded and (not exists or same_file(path, target))
+        ),
+        target,
+    )
+
+
+def _directory_names(directory: Path) -> list[str]:
+    """The names as they are on disk, or nothing when the directory cannot be listed."""
+    try:
+        return os.listdir(directory)
+    except OSError:
+        return []
+
+
+def _includes(content: bytes) -> Iterator[tuple[int, int, str]]:
+    from bea_engine.ledger.text import iter_includes
+
+    for span in iter_includes(content):
+        yield span.start, span.end, span.target
+
+
+def _not_a_regular_file(path: Path, status: os.stat_result) -> str | None:
+    """Why a ledger member cannot be read as a file, or None when it can.
+
+    `/dev/null` is the one special file allowed: it reads as empty, as it
+    always has.
+    """
+    mode = status.st_mode
+    if stat.S_ISREG(mode) or stat.S_ISDIR(mode) or os.path.realpath(path) == os.devnull:
+        # A directory fails in `read_bytes` and is named by the OSError branch.
+        return None
+    if stat.S_ISFIFO(mode):
+        return "it is a named pipe, not a file"
+    if stat.S_ISSOCK(mode):
+        return "it is a socket, not a file"
+    if stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
+        return "it is a device, not a file"
+    return "it is not a regular file"
+
+
+@dataclass
+class LedgerSnapshot:
+    """Freeze the root and its include graph for validation and conflict checks.
+
+    A planned destination has empty contents and a None stat. It participates
+    in staged loads, but must remain absent until the validated write commits.
+
+    `strays` holds, per include pattern, the files it matches only because a
+    folder name on the includer's path holds `*`, `?` or `[` (w1/423). They
+    are left out of `patterns` and of the closure: a load reports each one
+    at its include line instead of reading another folder's files.
+
+    `includers` maps each included member to the first file found including
+    it, which a refusal of that member names (w5/120, w1/504).
+    """
+
+    root: Path
+    contents: dict[Path, bytes] = field(default_factory=dict)
+    stats: dict[Path, os.stat_result | None] = field(default_factory=dict)
+    patterns: dict[str, tuple[Path, ...]] = field(default_factory=dict)
+    strays: dict[str, tuple[Path, ...]] = field(default_factory=dict)
+    includers: dict[Path, Path] = field(default_factory=dict)
+
+    @classmethod
+    def capture(cls, root: Path, *, discovery: _IncluderBudget | None = None) -> LedgerSnapshot:
+        # Lexical, like Beancount's loader: a symlinked root's includes sit
+        # beside the link, not beside its target (w1/056).
+        from bea_engine.managed_prices import is_url_include_target
+
+        snapshot = cls(Path(os.path.abspath(root)))
+        pending = [snapshot.root]
+        includers = snapshot.includers
+        while pending:
+            path = pending.pop(0)
+            if path in snapshot.contents:
+                continue
+            try:
+                status = snapshot.stats[path] = discovery.stat(path) if discovery else path.stat()
+                special = _not_a_regular_file(path, status)
+                if special is not None:
+                    # Refused before it is opened: opening a FIFO with no
+                    # writer never returns, and `/dev/zero` reads until memory
+                    # runs out (w5/435).
+                    if path not in includers:
+                        raise UsageError(f"Ledger file '{path}' is not readable: {special}.")
+                    raise UsageError(
+                        f"Included file '{path}' (included from '{includers[path]}') is not readable: {special}. "
+                        "Correct the file, or remove the include."
+                    )
+                snapshot.contents[path] = discovery.read(path) if discovery else path.read_bytes()
+            except OSError as exc:
+                if path not in includers:
+                    # The root: the frontend names it and the source that selected it.
+                    raise
+                # An include is part of the ledger, so it fails as an unreadable
+                # root does, in one line, rather than as a bare exception — a
+                # traceback from native `check` (w5/120).
+                if path.is_symlink() and not path.exists():
+                    reason = "it is a broken symbolic link"
+                elif path.is_dir():
+                    reason = "it is a directory, not a file"
+                else:
+                    reason = exc.strerror or type(exc).__name__
+                raise UsageError(
+                    f"Included file '{path}' (included from '{includers[path]}') is not readable: {reason}. "
+                    "Correct the file or its permissions, or remove the include."
+                ) from None
+            # An encrypted member keeps its ciphertext for conflict checks and
+            # staged loads, and is never read as source text (w5/671); its
+            # includes are read from its plaintext, held in memory (w1/512).
+            for _, _, name in _includes(snapshot.source(path)):
+                if is_url_include_target(name):
+                    # A URL is a managed price request or a refusal the load
+                    # reports, never a local file glob: `https://example.com/x`
+                    # otherwise matched `./https:/example.com/x` (w5/450).
+                    continue
+                pattern = str(path.parent / name)
+                # Normalized the way the loader names an included file —
+                # `normpath`, without resolving links. Left as `2026/../shared`,
+                # a member's key never matched the name errors came back under,
+                # so messages quoted the staged copy and an error already in
+                # that file read as newly introduced (w5/096).
+                matches = _glob_members(pattern, discovery=discovery)
+                strays = {Path(stray) for stray in stray_matches(str(path.parent), name)}
+                if strays:
+                    snapshot.strays[pattern] = tuple(sorted(strays))
+                    matches = tuple(match for match in matches if match not in strays)
+                snapshot.patterns[pattern] = matches
+                for match in matches:
+                    includers.setdefault(match, path)
+                pending.extend(matches)
+        return snapshot
+
+    def source(self, path: Path) -> bytes:
+        """The text the loader parses for a closure file: its bytes, or an encrypted member's plaintext (w1/512).
+
+        Beancount decrypts a `.gpg` or armored `.asc` member and follows the
+        includes inside it, so a file only such a member includes is a ledger
+        file. Read from the ciphertext, those includes were not there: a
+        write into the file was refused as not included, with advice that
+        broke the ledger once followed, and `price export` left it out. The
+        plaintext is decrypted as the loader decrypts it and held in memory
+        only (w1/506). A member gpg cannot decrypt reads as empty; its load
+        is refused naming it (w1/504).
+        """
+        content = self.contents[path]
+        if not is_encrypted_member(path):
+            return content
+        from bea_engine.ledger.reader import loaded_text
+
+        text = loaded_text(path)
+        return b"" if text is None else text.encode("utf-8")
+
+    def refuse_undecryptable(self) -> None:
+        """Refuse a load gpg cannot finish, naming the encrypted member and its includer (w1/504).
+
+        Beancount raises `Could not decrypt file (2): <gpg's stderr>`, naming
+        no file, or lets the missing `gpg` program's FileNotFoundError escape:
+        every read and write failed with a Python class name and a `--debug`
+        hint, and native `check` printed a traceback. Called once a load has
+        raised, so a ledger the load cache answers still loads without the key.
+        """
+        from bea_engine.ledger.reader import decryption_failure
+
+        for path in self.contents:
+            reason = decryption_failure(str(path)) if is_encrypted_member(path) else None
+            if reason is None:
+                continue
+            advice = (
+                "Make gpg and the key that encrypted it available "
+                "(gpg on PATH, the key in gpg-agent or in the keyring GNUPGHOME names)"
+            )
+            if path not in self.includers:
+                raise UsageError(f"Ledger file '{path}' cannot be decrypted: {reason}. {advice}.")
+            raise UsageError(
+                f"Included file '{path}' (included from '{self.includers[path]}') cannot be decrypted: {reason}. "
+                f"{advice}, or remove the include."
+            )
+
+    def require_target(self, target: Path, *, into: Path | None = None) -> bytes:
+        """Register an included destination without creating it; return its frozen bytes."""
+        from bea_engine.managed_price_cache import managed_source_for_path
+
+        source = managed_source_for_path(target)
+        if source is not None:
+            raise UsageError(
+                f"Write destination {target} is a managed price feed resolved from {source} and is read-only; "
+                "declare a price directive in your own ledger file to override it."
+            )
+        refuse_encrypted_write(target)
+        resolved = target.resolve()
+        for path, content in self.contents.items():
+            if path.resolve() == resolved:
+                return content
+        # The same file under another letter case or Unicode form — what a
+        # case- and normalization-insensitive volume answers to. Compared as
+        # text it matched nothing, the glob below then took it for a new
+        # file, and its existing on disk read as a concurrent edit that no
+        # retry could clear (w5/097).
+        folded = unicodedata.normalize("NFC", str(resolved)).casefold()
+        for path in self.contents:
+            if unicodedata.normalize("NFC", str(path.resolve())).casefold() == folded and same_file(resolved, path):
+                raise UsageError(
+                    f"Write destination {target} is the ledger file {path} spelled in another letter case or "
+                    f"Unicode form. {self._respelling(path, resolved)} Nothing was written."
+                )
+        self._refuse_stray_destination(target, resolved)
+        matching = [pattern for pattern in self.patterns if _included_new_file(resolved, pattern)]
+        if matching and self.strays:
+            # Only the folder the includer names takes in a new file: one beside
+            # it that the folder's name also matches is what the next read
+            # leaves out (w1/423).
+            named = {pattern: literal for _, _, pattern, literal in self._glob_folder_includes()}
+            matching = [pattern for pattern in matching if _included_new_file(resolved, named.get(pattern, pattern))]
+        if not (resolved.exists() or resolved.is_symlink()):
+            self._refuse_pattern_destination(target, resolved, into, matching)
+        if matching:
+            if resolved.exists() or resolved.is_symlink():
+                raise ConflictError(f"The ledger changed during the operation: {resolved}. Nothing was written; retry.")
+            # A new file is created, its directory never is; found only when
+            # staging, that read as an internal failure, exit 1 (w5/492).
+            if not resolved.parent.is_dir():
+                state = "is not a directory" if resolved.parent.exists() else "does not exist"
+                raise UsageError(
+                    f"Write destination {target}: directory {resolved.parent} {state}. Create it first; bea "
+                    "creates only the file. Nothing was written."
+                )
+            self.contents[resolved] = b""
+            self.stats[resolved] = None
+            for pattern in matching:
+                self.patterns[pattern] = tuple(sorted({*self.patterns[pattern], resolved}))
+            return b""
+        claimed = self._glob_claim_in_another_spelling(resolved)
+        if claimed is not None:
+            raise UsageError(
+                f"Write destination {target} is in the directory {claimed.parent} spelled in another letter case "
+                f"or Unicode form, and the include pattern matches only that spelling. "
+                f"{self._respelling(claimed, resolved)} Nothing was written."
+            )
+        # An encrypted member gpg cannot decrypt may be what includes it: the
+        # advice to add an include would load the file twice (w1/512).
+        self.refuse_undecryptable()
+        base = f"A relative --into path is based on {self.root.parent}, the root ledger's directory."
+        correction = self._cwd_into_hint(into)
+        if correction is not None:
+            raise UsageError(
+                f"Write destination {target} is not included by {self.root}. {base} {correction} Nothing was written."
+            )
+        # No relative include in the root can match anything in a folder whose
+        # name the loader reads as a glob: advising one sent the user to add
+        # it, then repeated the advice over the line, and every load failed
+        # on it (w1/421).
+        cause = unmatchable_folder_cause(str(self.root.parent))
+        if cause is not None:
+            raise UsageError(
+                f"Write destination {target} is not included by {self.root}. {cause} Rename that folder without "
+                "[ and ]; an include can then take the file in. Nothing was written."
+            )
+        include = self._include_advice(resolved)
+        # Nothing includes the file, so a missing directory is never the
+        # whole problem: advice naming only the directory got a second,
+        # different refusal once it was followed (w1/316).
+        if not resolved.parent.is_dir():
+            state = "is not a directory" if resolved.parent.exists() else "does not exist"
+            raise UsageError(
+                f"Write destination {target} is not included by {self.root}, and its directory {resolved.parent} "
+                f"{state}. {base} Create the directory and the file, and add {include}. Nothing was written."
+            )
+        if resolved.is_dir():
+            raise UsageError(
+                f"Write destination {target} is a directory, not a file. {base} Pass --into a file the root "
+                "includes. Nothing was written."
+            )
+        create = "Add" if resolved.exists() else "Create it and add"
+        raise UsageError(
+            f"Write destination {target} is not included by {self.root}. {base} {create} {include}. "
+            "Nothing was written."
+        )
+
+    def _glob_folder_includes(self) -> Iterator[tuple[Path, Any, str, str]]:
+        """Each relative include in a file under a folder whose name holds `*`, `?` or `[`.
+
+        As (includer, span, pattern, literal): `pattern` is how the loader
+        globs it, `literal` the same with the folder escaped (w1/423).
+        """
+        from bea_engine.ledger.text import iter_includes
+
+        for path in self.contents:
+            if not glob.has_magic(str(path.parent)):
+                continue
+            for span in iter_includes(self.source(path)):
+                if not os.path.isabs(span.target):
+                    literal = os.path.join(glob.escape(str(path.parent)), span.target)
+                    yield path, span, str(path.parent / span.target), literal
+
+    def _refuse_stray_destination(self, target: Path, resolved: Path) -> None:
+        """Refuse a destination an include reaches only through its folder's name read as a glob (w1/423).
+
+        The load leaves such a file out, so it is not part of the ledger, and
+        the pattern that matched it read the write as a concurrent edit.
+        """
+        for path, span, pattern, _ in self._glob_folder_includes() if self.strays else ():
+            for stray in self.strays.get(pattern, ()):
+                if stray.resolve() == resolved:
+                    reason = stray_include_message(str(path), span.target, str(stray))
+                    raise UsageError(
+                        f"Write destination {target} is not part of the ledger: {path}:{span.line}: {reason} "
+                        "Nothing was written."
+                    )
+
+    def _refuse_pattern_destination(self, target: Path, resolved: Path, into: Path | None, matching: list[str]) -> None:
+        """Refuse a new destination named as a glob pattern rather than as a file.
+
+        `--into 'txns/*.bean'`, copied from the include line, matched that
+        include (`*` matches the literal `*`) and created a file named
+        `*.bean` that every later shell glob over the folder also took in,
+        and that Windows cannot name at all (w1/422). A new name holding `*`
+        or `?`, or spelled as an include's own pattern, is refused; brackets
+        alone stay writable (`new [2].bean`, w5/247), as does any file that
+        already exists under such a name.
+        """
+        name = resolved.name
+        spells = [
+            pattern
+            for pattern in self.patterns
+            if glob.has_magic(name)
+            and os.path.basename(pattern) == name
+            and _same_directory(Path(os.path.normpath(os.path.dirname(pattern))).resolve(), resolved.parent)
+        ]
+        if not ("*" in name or "?" in name or spells):
+            return
+        pattern = next(iter(spells or matching), None)
+        what = f"--into {shlex.quote(str(into))}" if into is not None else f"Write destination {target}"
+        advice = "Name the file to write"
+        if pattern is not None:
+            example = next(
+                (m for m in self.patterns[pattern] if self.stats.get(m) is not None and not glob.has_magic(m.name)),
+                None,
+            )
+            existing = (
+                f"an existing one such as {shlex.quote(self._from_root(example))}, or " if example is not None else ""
+            )
+            include = _quoted_include(self._from_root(pattern))
+            advice += f": {existing}a new name that include {include} takes in"
+        raise UsageError(
+            f"{what} is a pattern, not a file: a write destination names one file, and this would create one "
+            f"literally named {name!r}. {advice}. Nothing was written."
+        )
+
+    def _include_advice(self, resolved: Path) -> str:
+        """The include line that would take in `resolved`, and a directory glob when one fits."""
+        relative = self._from_root(resolved)
+        advice = f"include {literal_include(relative)} to the root"
+        directory = os.path.dirname(relative)
+        # A glob over the root's own directory would include the root itself,
+        # and one above it reaches files that are not the books.
+        if directory and Path(directory).parts[0] != os.pardir:
+            spelled = os.path.join(glob.escape(directory), "*" + glob.escape(resolved.suffix))
+            advice += f" (or a glob such as include {_quoted_include(spelled)})"
+        return advice
+
+    def _cwd_into_hint(self, into: Path | None) -> str | None:
+        """A root-relative correction when interpreting the path from cwd names a ledger member."""
+        if into is None or expand_path(into, "--into").is_absolute():
+            return None
+        try:
+            alternative = Path.cwd() / expand_path(into, "--into")
+        except (OSError, ValueError):
+            return None
+        for member in self.contents:
+            if same_file(alternative, member):
+                return f"Did you mean --into {shlex.quote(self._from_root(member))}?"
+        return None
+
+    def _from_root(self, path: Path | str) -> str:
+        """`path` relative to the root ledger's directory, as `--into` and an include line spell it.
+
+        A resolved path names a symlinked folder by its target (on macOS `/tmp`
+        is `/private/tmp`). Taken relative to the folder as the user reached
+        it, the advice climbed out through `../../private/tmp/…` (w1/427).
+        Both an include line and `--into` read `..` from the folder as
+        reached, so a path is named from the nearest folder on the way up
+        that holds it, as reached or through its links: `../shared/x.bean`,
+        not a climb to the volume root and back (w1/428).
+        """
+        directory = self.root.parent
+        relative = os.path.relpath(path, directory)
+        if Path(relative).parts[:1] != (os.pardir,):
+            return relative
+        for climbed, folder in enumerate((directory, *directory.parents)):
+            for base in (folder, os.path.realpath(folder)):
+                try:
+                    inside = os.path.relpath(path, base)
+                except ValueError:
+                    # Another drive on Windows.
+                    return relative
+                if Path(inside).parts[:1] != (os.pardir,):
+                    return os.path.normpath(os.path.join(*[os.pardir] * climbed, inside))
+        return relative
+
+    def _respelling(self, accepted: Path, given: Path) -> str:
+        """Which spelling `--into` takes: the include's, relative to the root, which is what bea matches.
+
+        Naming the file's base name read as "the name on disk" even when the
+        user had passed the on-disk name, and a Unicode-form difference looks
+        identical in a terminal, so it is named too (w5/434).
+        """
+        spelled = self._from_root(accepted)
+        # A file an include glob matched is named by the disk, not by any
+        # include line, which says only `Ausgaben/*.bean` (w5/536).
+        globbed = any(
+            accepted in matches and any(mark in pattern for mark in "*?[") for pattern, matches in self.patterns.items()
+        )
+        source = "the file is named on disk" if globbed else "the include line spells it"
+        advice = f"Pass --into {shlex.quote(spelled)} as {source}."
+        if unicodedata.normalize("NFC", str(accepted)) == unicodedata.normalize("NFC", str(given)):
+            if unicodedata.normalize("NFC", spelled) == spelled:
+                form = "NFC"
+            elif unicodedata.normalize("NFD", spelled) == spelled:
+                form = "NFD"
+            else:
+                form = "mixed"
+            where = "the file's name" if globbed else "the include line"
+            advice += f" The two differ only in Unicode form; {where} is {form}."
+        return advice
+
+    def _glob_claim_in_another_spelling(self, resolved: Path) -> Path | None:
+        """The new destination an include glob would claim, were its directory spelled as the glob finds it.
+
+        `--into MONTHS/feb.bean` under `include "months/*.bean"` on a
+        case-insensitive volume names that directory, but the glob, which
+        lists `months`, never matches it (w5/434).
+        """
+        if not resolved.parent.is_dir():
+            return None
+        for pattern in self.patterns:
+            for directory in glob.glob(os.path.dirname(pattern), recursive=True):
+                listed = Path(os.path.normpath(directory)).resolve()
+                if listed != resolved.parent and same_file(listed, resolved.parent):
+                    claimed = listed / resolved.name
+                    if _included_new_file(claimed, pattern):
+                        return claimed
+        return None
+
+    def verify(self) -> None:
+        for path, original in self.contents.items():
+            try:
+                before = self.stats[path]
+                if before is None:
+                    try:
+                        path.lstat()
+                    except FileNotFoundError:
+                        changed = False
+                    else:
+                        changed = True
+                else:
+                    current = path.stat()
+                    changed = (current.st_ino, current.st_mtime_ns, current.st_size) != (
+                        before.st_ino,
+                        before.st_mtime_ns,
+                        before.st_size,
+                    ) or path.read_bytes() != original
+            except OSError:
+                changed = True
+            if changed:
+                raise ConflictError(f"The ledger changed during the operation: {path}. Nothing was written; retry.")
+        for pattern, before_paths in self.patterns.items():
+            current_paths = _glob_members(pattern)
+            existing_paths = tuple(path for path in before_paths if self.stats[path] is not None)
+            # The glob still lists the files it reached outside the includer's
+            # folder, which capture left out (w1/423).
+            if pattern in self.strays:
+                existing_paths = tuple(sorted({*existing_paths, *self.strays[pattern]}))
+            missing_still_included = all(
+                _included_new_file(path, pattern) for path in before_paths if self.stats[path] is None
+            )
+            if current_paths != existing_paths or not missing_still_included:
+                raise ConflictError(f"The included files changed: {pattern}. Nothing was written; retry.")
+
+    def _includers(self, target: Path) -> set[Path]:
+        """The files whose load reads `target`: itself and everything that includes it, transitively."""
+        included_by: dict[Path, set[Path]] = {}
+        for path in self.contents:
+            for _, _, name in _includes(self.source(path)):
+                for match in self.patterns.get(str(path.parent / name), ()):
+                    included_by.setdefault(match, set()).add(path)
+        # Every name the file goes by, a case variant or a link as much as its
+        # own: the one the load keeps first may not be the one written to.
+        found = {path for path in self.contents if self._stands_for(path, target)}
+        pending = list(found)
+        while pending:
+            for parent in included_by.get(pending.pop(), ()):
+                if parent not in found:
+                    found.add(parent)
+                    pending.append(parent)
+        return found
+
+    def _identity(self, path: Path) -> tuple[int, int] | None:
+        """The (device, inode) a closure file had when captured, or None."""
+        status = self.stats.get(path)
+        return None if status is None else (status.st_dev, status.st_ino)
+
+    @contextmanager
+    def staged(
+        self, candidate: Path, target: Path, also: Mapping[Path, Path] | None = None
+    ) -> Iterator[tuple[Path, dict[Path, Path]]]:
+        """Stage the changed file and its includers, each beside its source.
+
+        Staging beside the source keeps documents and plugins at their paths.
+        Only the destination and the files that (transitively) include it need
+        a copy — their include lines must lead to the candidate — so a file
+        the write cannot affect is read where it is, and a read-only shared
+        directory elsewhere in the include graph does not block the write
+        (w1/073).
+
+        A file the ledger reaches again under another name is left out of a
+        staged include line, as a read leaves it out: the staged copy's new
+        inode hid it from that check, and the candidate was validated beside
+        a second copy of its own entries (w5/574). So is a file a glob
+        reaches through a folder name read as a pattern (w1/423).
+        `staged_include_errors` restores the errors the read reports for them.
+
+        `also` maps other files to the candidates standing in for them, so a
+        later file of a multi-file write is judged beside the earlier files'
+        edits, as the sequential apply sees it (w5/1081).
+
+        An encrypted includer gets no copy, which would hold its plaintext on
+        disk: the load reads it where it is, its include lines rewritten in
+        memory (`staged_plaintext`, w1/512). An encrypted root is therefore
+        the root the staged load starts from.
+
+        A failure the body raises names the files the copies stand for
+        (`_unstaged`, w1/526).
+        """
+        from bea_engine.managed_load import _duplicate_members
+
+        duplicates = _duplicate_members(self)
+        replaced = {target: candidate, **(also or {})}
+        with ExitStack() as stack:
+            members = set().union(*(self._includers(path) for path in replaced))
+            encrypted = {path for path in members if is_encrypted_member(path)}
+            paths = {path: stack.enter_context(candidate_file(path, "")) for path in members - encrypted}
+            # The staged file listing a glob's matches stands for its includer.
+            listings: dict[Path, Path] = {}
+            held: dict[Path, str] = {}
+            for path in [*paths, *encrypted]:
+                stand_in = next(
+                    (stood for original, stood in replaced.items() if self._stands_for(path, original)), None
+                )
+                content = stand_in.read_bytes() if stand_in is not None else self.source(path)
+                for start, end, name in reversed(list(_includes(content))):
+                    pattern = str(path.parent / name)
+                    matches = self.patterns.get(pattern, ())
+                    if matches or pattern in self.strays:
+                        kept = [paths.get(p, p) for p in matches if p not in duplicates]
+                        replacement = staged_include(stack, path, kept, listings)
+                        content = content[:start] + replacement.encode() + content[end:]
+                if path in encrypted:
+                    held[path] = content.decode("utf-8")
+                else:
+                    paths[path].write_bytes(content)
+            if held:
+                # Imported only here: its models pull in pydantic's plugins,
+                # which fail in a deleted working directory (w5/248).
+                from bea_engine.ledger.reader import staged_plaintext
+
+                stack.enter_context(staged_plaintext(held))
+            filenames = {staged: original for original, staged in paths.items()}
+            try:
+                yield paths.get(self.root, self.root), filenames
+            except EngineError as exc:
+                self._unstaged(exc, {**filenames, **listings})
+                raise
+
+    def _unstaged(self, exc: EngineError, originals: Mapping[Path, Path]) -> None:
+        """Reword a staged load's failure in place: the files it names are the ones the copies stand for.
+
+        The copies are hidden `.bea-*.tmp` files gone by the time the command
+        returns, and the load raised before anything mapped its names back: a
+        plugin's `sys.exit` on the write's own entry refused every write
+        naming one (w1/526), and so did a file the parser cannot decode,
+        quoting a byte offset into the copy, whose rewritten include lines
+        are longer than the file's own. A failure of a file as it stands then
+        reads as every other command words it.
+        """
+        named = {os.path.normpath(staged): original for staged, original in originals.items()}
+
+        def unstage(text: str) -> str:
+            for staged, original in originals.items():
+                text = text.replace(str(staged), str(original))
+            # A bare name, as a staging failure gives it, is beside its original.
+            for staged, original in originals.items():
+                text = text.replace(staged.name, original.name)
+            return text
+
+        message = unstage(str(exc))
+        if isinstance(exc, UndecodableLedger) and (original := named.get(os.path.normpath(exc.path))) is not None:
+            # Quoted from the file itself: the copy's offsets are not the file's.
+            message = undecodable_message(original, self.contents.get(original, b"")) or message
+            exc.path = str(original)
+        exc.args = (message, *exc.args[1:])
+        exc.details = [unstage(line) for line in exc.details]
+        exc.ledger_errors = [unstage(line) for line in exc.ledger_errors]
+
+    def _stands_for(self, path: Path, target: Path) -> bool:
+        """Whether a closure file is the write's target under one of its names."""
+        identity = self._identity(target)
+        return path.resolve() == target or (identity is not None and self._identity(path) == identity)
+
+    def staged_include_errors(self, target: Path) -> list[Any]:
+        """The errors a read reports on the include lines `staged` rewrites.
+
+        `Duplicate include` (w5/574) and a file reached through a folder name
+        read as a glob (w1/423). Reported where the read reports them, so a
+        ledger that already had one keeps it through a write: its gate
+        applies, and `--allow-errors` sees it as the error it was, not a new one.
+        """
+        from beancount.loader import LoadError
+
+        from bea_engine.ledger.text import iter_includes
+        from bea_engine.managed_load import _duplicate_members, duplicate_include_message
+
+        duplicates = _duplicate_members(self)
+        if not duplicates and not self.strays:
+            return []
+        found = []
+        for path in sorted(self._includers(target)):
+            for span in iter_includes(self.source(path)):
+                where = {"filename": str(path), "lineno": span.line}
+                pattern = str(path.parent / span.target)
+                for again in self.patterns.get(pattern, ()):
+                    if again in duplicates:
+                        found.append(LoadError(where, duplicate_include_message(again, duplicates[again]), None))
+                for stray in self.strays.get(pattern, ()):
+                    found.append(LoadError(where, stray_include_message(str(path), span.target, str(stray)), None))
+        return found
+
+
+def _glob_members(pattern: str, *, discovery: _IncluderBudget | None = None) -> tuple[Path, ...]:
+    """The files an include pattern matches now, each named as the loader names it."""
+    try:
+        if discovery is None:
+            check_glob(pattern)
+        else:
+            check_glob(pattern, work=discovery.glob_work, on_cycle=discovery.glob_cycle)
+    except OSError as exc:
+        failed = os.fsdecode(exc.filename) if exc.filename else pattern
+        reason = exc.strerror or type(exc).__name__
+        raise UsageError(
+            f"Cannot expand include glob {pattern!r}: {failed} cannot be read: {reason}. "
+            "Correct its permissions, then retry."
+        ) from None
+    return tuple(sorted(Path(os.path.normpath(os.path.abspath(p))) for p in glob.glob(pattern, recursive=True)))
+
+
+def staged_include(
+    stack: ExitStack, includer: Path, targets: Sequence[Path], listings: dict[Path, Path] | None = None
+) -> str:
+    """The quoted target that makes one `include` line reach every staged match of its glob.
+
+    A staged includer must keep the line numbering of the file it stands for:
+    errors are paired with their pre-write twins by line, and entries are
+    judged written or synthesized by reading the real file at their line. An
+    include line takes one target, and writing a glob's N matches as N lines
+    moved everything below it down N-1 (w5/079). Several matches therefore go
+    through one staged file beside the includer that only lists them, in
+    order, so the includer's own line count never changes. `listings`, when
+    given, records that staged file against the includer it stands for.
+    """
+    if len(targets) == 1:
+        return literal_include(targets[0])
+    listing = "".join(f"include {literal_include(target)}\n" for target in targets)
+    staged = stack.enter_context(candidate_file(includer, listing))
+    if listings is not None:
+        listings[staged] = includer
+    return literal_include(staged)
+
+
+def literal_include(path: Path | str) -> str:
+    """The quoted `include` target that reaches exactly the file at `path`.
+
+    Beancount globs every include string, so a resolved path written back as
+    it is spelled stops naming its file once the name holds `[`, `*` or `?`:
+    `2024 [old].bean` read as a character class that matched nothing, and
+    `q?.bean` also took in the `q2.bean` beside it (w5/247).
+    """
+    return _quoted_include(glob.escape(str(path)))
+
+
+def _quoted_include(pattern: str) -> str:
+    """The include string for a glob pattern, as Beancount reads it back."""
+    from beancount.utils import misc_utils
+
+    escape_string: Callable[[str], str] = misc_utils.escape_string
+    # `escape_string` leaves line breaks and tabs raw; a raw newline inside
+    # the string split the include over two lines, which no later rewrite of
+    # the staged copy or an exported root could locate (w5/301).
+    quoted = escape_string(pattern)
+    return '"' + quoted.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t") + '"'
+
+
+def include_claims(patterns: Iterable[str]) -> Callable[[Path], str | None]:
+    """The include pattern that would read a new file at a resolved path, or None, for many paths.
+
+    `_included_new_file` per path and pattern made `price export` resolve and
+    glob once per pair: 37 s for a 1,500-file ledger `check` reads in under
+    one (w5/317). A literal include names one file, so those are resolved
+    once into a lookup; only patterns with wildcards are matched one by one.
+    """
+    literal: dict[Path, str] = {}
+    wildcards: list[str] = []
+    for pattern in patterns:
+        if glob.has_magic(pattern):
+            wildcards.append(pattern)
+        else:
+            parent, name = os.path.split(pattern)
+            # Lexically first, as the loader does: `link/..` is the includer's
+            # directory, not the symlink target's parent (w5/451).
+            literal.setdefault(Path(os.path.normpath(parent)).resolve() / name, pattern)
+
+    def claim(target: Path) -> str | None:
+        return literal.get(target) or next(
+            (pattern for pattern in wildcards if _included_new_file(target, pattern, any_spelling=True)), None
+        )
+
+    return claim
+
+
+def _included_new_file(target: Path, pattern: str, *, any_spelling: bool = False) -> bool:
+    """Match an absent leaf using the same directory and hidden-file rules as glob.
+
+    `any_spelling` matches a directory however it is spelled, which a claim
+    check needs (w5/595); `--into` matches the spelling the glob lists, and
+    names the other one itself (w5/434).
+    """
+    parent, name = os.path.split(pattern)
+    if target.name.startswith(".") and not name.startswith("."):
+        return False
+    if not fnmatch.fnmatch(target.name, name):
+        return False
+    if name == "**":
+        parent = os.path.join(parent, "**")
+    same = _same_directory if any_spelling else operator.eq
+    if any(
+        same(Path(os.path.normpath(directory)).resolve(), target.parent)
+        for directory in glob.glob(parent, recursive=True)
+    ):
+        return True
+    # A directory the write would create is not on disk for `glob` to list:
+    # `price export` into a new `snap/` under `include "*/*.bean"` wrote a
+    # copy the next load read back as part of the books (w5/296).
+    return _directory_matches(target.parent, parent, same)
+
+
+def _directory_matches(directory: Path, pattern: str, same: Callable[[Path, Path], bool]) -> bool:
+    """Whether `glob` would list `directory` for `pattern` once it exists."""
+    parts = Path(pattern).parts
+    fixed = next((i for i, part in enumerate(parts) if glob.has_magic(part)), len(parts))
+    base = Path(os.path.normpath(Path(*parts[:fixed]))).resolve()
+    below = next(
+        (directory.relative_to(ancestor).parts for ancestor in (directory, *directory.parents) if same(ancestor, base)),
+        None,
+    )
+    return below is not None and _components_match(below, parts[fixed:])
+
+
+def _same_directory(found: Path, wanted: Path) -> bool:
+    """Whether two resolved directories are one, however each is spelled.
+
+    `resolve()` keeps the spelling typed, so on a case- and normalization-
+    insensitive volume (macOS's default) `Txns/` and `txns/` compared unequal
+    while naming one directory, and an output or load cache there joined the
+    books (w5/595). Spellings that fold together are compared by identity.
+    """
+    if found == wanted:
+        return True
+    if unicodedata.normalize("NFC", str(found)).casefold() != unicodedata.normalize("NFC", str(wanted)).casefold():
+        return False
+    try:
+        return os.path.samefile(found, wanted)
+    except OSError:
+        return False
+
+
+def _components_match(names: tuple[str, ...], patterns: tuple[str, ...]) -> bool:
+    """Glob's component rules: `**` spans any depth, and wildcards skip hidden names."""
+    if not patterns:
+        return not names
+    head, rest = patterns[0], patterns[1:]
+    if head == "**":
+        if _components_match(names, rest):
+            return True
+        return bool(names) and not names[0].startswith(".") and _components_match(names[1:], patterns)
+    if not names or (names[0].startswith(".") and not head.startswith(".")):
+        return False
+    return fnmatch.fnmatch(names[0], head) and _components_match(names[1:], rest)
+
+
+#: How long a staged candidate must have been sitting before another write
+#: treats it as abandoned. A write takes seconds, so an hour is far beyond any
+#: live one and this can only ever catch a file whose owner is gone.
+_ABANDONED_CANDIDATE_SECONDS = 3600
+
+_CANDIDATE_NAME = re.compile(r"\.bea-[0-9a-f]{16}\.tmp")
+
+#: A candidate that never became one: `candidate_file` fills and locks a
+#: scratch file first and only then renames it to the sweepable name, so a
+#: sweepable name always means a complete, locked file (w5/719).
+_STAGING_NAME = re.compile(r"\.bea-[0-9a-f]{16}\.staging")
+
+#: What the sweep may remove: a candidate, a scratch file orphaned before its
+#: rename, or the pickle-cache sidecar Beancount writes beside one. The
+#: sidecar name *prepends* a dot to the file it caches, so `.bea-xxxx.tmp`
+#: gets `..bea-xxxx.tmp.picklecache` — two leading dots. Nothing looser will
+#: do: `.bea-rules.yaml` is the user's file, not ours.
+_SWEEPABLE_NAME = re.compile(
+    rf"{_CANDIDATE_NAME.pattern}|{_STAGING_NAME.pattern}|\.{_CANDIDATE_NAME.pattern}\.picklecache"
+)
+
+
+def is_candidate_file(path: Path) -> bool:
+    """Whether `path` is a staged candidate `candidate_file` created."""
+    return _CANDIDATE_NAME.fullmatch(path.name) is not None
+
+
+def pickle_cache_of(candidate: Path) -> Path:
+    """Where Beancount will write the cache sidecar for a staged file.
+
+    Validating a write means loading the staged candidate, and a load slow
+    enough to cross Beancount's one-second threshold writes a pickle cache
+    beside it. That sidecar belongs to a file that is about to be renamed away,
+    so it is always garbage — a full-size copy of the ledger, left in the
+    user's own books directory.
+
+    Both cleanups here used to rebuild the name by hand and both dropped the
+    dot `PICKLE_CACHE_FILENAME` prepends, so neither ever matched a real file
+    and every write to a large ledger leaked one. Asking upstream's own
+    resolver is what stops that from drifting a third time — and it picks up
+    `BEANCOUNT_LOAD_CACHE_FILENAME`, which `loader.initialize` honours and a
+    hand-written template would have ignored.
+    """
+    keep_load_cache_private()
+    from beancount.loader import PICKLE_CACHE_FILENAME, get_cache_filename
+
+    pattern = os.getenv("BEANCOUNT_LOAD_CACHE_FILENAME") or PICKLE_CACHE_FILENAME
+    return Path(get_cache_filename(pattern, str(candidate)))
+
+
+def _private_load_cache(filename: str) -> str:
+    """The load cache of `filename` under the `bea` cache home, in a directory only its owner can enter.
+
+    Keyed by the file's directory and named after the file, which is as much as
+    a `BEANCOUNT_LOAD_CACHE_FILENAME` pattern can say: `cli.engine.launch`
+    hands the same path to `bean-check` and `bean-doctor` that way.
+    """
+    directory = cache_dir() / "load-cache"
+    try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if stat.S_IMODE(directory.stat().st_mode) & 0o077:
+            directory.chmod(0o700)
+    except OSError:
+        # Upstream then finds no cache there and says so if it cannot write one.
+        pass
+    resolved = os.path.realpath(filename)
+    digest = hashlib.sha256(os.fsencode(os.path.dirname(resolved))).hexdigest()[:32]
+    cache = str(directory / f"{digest}.{os.path.basename(filename)}.picklecache")
+    if clear_stray_cache_entry(cache):
+        return cache
+    # Under the null device nothing can be read or created, so the load runs uncached.
+    return os.path.join(os.devnull, os.path.basename(cache))
+
+
+def clear_stray_cache_entry(cache: str) -> bool:
+    """Clear whatever non-regular entry sits at bea's own cache path; whether the path is now usable.
+
+    Beancount opens its cache path unguarded. A directory there raised
+    `IsADirectoryError` out of every read, a FIFO hung it, `--offline`
+    included (w5/591), and a link was read and written through. The path is
+    bea's, in a directory only its owner can enter, so what sits there is
+    cleared: a link (never its target), a FIFO or device, an empty directory.
+    `cli.engine.launch.load_cache_pattern` does the same for `bean-check`.
+    """
+    try:
+        mode = os.lstat(cache).st_mode
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if stat.S_ISREG(mode):
+        return True
+    try:
+        if stat.S_ISDIR(mode):
+            os.rmdir(cache)
+        else:
+            os.unlink(cache)
+    except OSError:
+        return False
+    return True
+
+
+def keep_load_cache_private() -> None:
+    """Move Beancount's default load cache out of the ledger's directory.
+
+    A load that takes a second leaves `.<name>.picklecache` beside the file it
+    read: every directive of the ledger again, created with the process umask
+    — `0644` beside books kept `0600` — through whatever link already sits at
+    that name, and unpickled by the next read before anything is checked
+    (w5/175). The default now resolves under the cache home instead; a
+    location the user chose keeps upstream's meaning.
+    """
+    from beancount import loader
+
+    upstream = loader.get_cache_filename
+    if getattr(upstream, "_bea_private", False):
+        return
+
+    def get_cache_filename(pattern: str, filename: str) -> str:
+        if pattern != loader.PICKLE_CACHE_FILENAME:
+            return str(upstream(pattern, filename))
+        return _private_load_cache(filename)
+
+    get_cache_filename._bea_private = True  # type: ignore[attr-defined]
+    loader.get_cache_filename = get_cache_filename
+    # The loader bound the resolver it had when it was imported.
+    loader.initialize(os.getenv("BEANCOUNT_DISABLE_LOAD_CACHE") is None)
+    logging.getLogger().addFilter(_quiet_cache_logs)
+
+
+#: What Beancount's loader logs about its own cache, through the root logger.
+_CACHE_LOGS = (
+    "Cache file is corrupted:",
+    "Could not remove picklecache file",
+    "Could not write to picklecache file",
+    "Cache disabled; Explicitly overridden cache filename",
+)
+
+
+def _quiet_cache_logs(record: logging.LogRecord) -> bool:
+    """Drop the loader's cache chatter; every other log line, a plugin's included, stays.
+
+    The cache is an optimisation the read never depends on: a write that
+    failed on a full disk printed a raw `WARNING:root:Could not write to
+    picklecache file …` beside a correct answer (w5/411), where a read-only
+    cache directory prints nothing. bea's own guards report the cache paths
+    that matter.
+    """
+    return not (record.module == "loader" and str(record.msg).startswith(_CACHE_LOGS))
+
+
+def _sidecar_of(candidate: Path) -> Path | None:
+    """The cache file that belongs to this staged candidate alone, if any.
+
+    A relocated cache whose name does not vary with the file loaded is the
+    user's shared cache — or, misconfigured, one of the ledger's own files —
+    and is never this candidate's to remove.
+    """
+    cache = pickle_cache_of(candidate)
+    if cache in (candidate, pickle_cache_of(candidate.with_name(f"other-{candidate.name}"))):
+        return None
+    return cache
+
+
+CACHE_ENV = "BEANCOUNT_LOAD_CACHE_FILENAME"
+
+
+def not_a_load_cache(cache: Path) -> str | None:
+    """Why the file at a load-cache path is no Beancount cache, or None.
+
+    Beancount removes a cache it cannot unpickle before it parses the ledger,
+    so a note, a CSV or a mistyped path to anything named as the cache was
+    deleted by the next read, with exit 0 (w5/418); a FIFO hung the load and
+    a device was opened as one. A cache is a regular file that starts with a
+    pickle header. One that cannot be read is upstream's to report.
+    """
+    if not os.path.lexists(cache):
+        return None
+    if not os.path.isfile(cache):
+        return "which is not a regular file, and Beancount would read it and try to delete it as a stale cache"
+    try:
+        with open(cache, "rb") as stream:
+            head = stream.read(1)
+    except OSError:
+        return None
+    if head != b"\x80":
+        return "which is not a Beancount load cache, and Beancount deletes a cache file it cannot read"
+    return None
+
+
+def refuse_cache_over_ledger(loaded: Path, members: Iterable[Path], patterns: Iterable[str] = ()) -> None:
+    """Refuse a relocated pickle cache that is one of the ledger's own files.
+
+    Beancount treats its cache path as disposable: a file there that does not
+    unpickle is removed before the ledger is parsed. So a
+    `BEANCOUNT_LOAD_CACHE_FILENAME` that resolves to the root or an include —
+    by any spelling, a `{filename}` pattern, a symlink or a hard link — made
+    every read delete the books. Checked here, at the one boundary every load
+    crosses, before the loader starts.
+    """
+    pattern = os.getenv(CACHE_ENV)
+    if not pattern:
+        return
+    try:
+        cache = pickle_cache_of(loaded)
+    except (LookupError, ValueError):
+        # A pattern upstream cannot format fails there before anything is removed.
+        return
+    members = tuple(members)
+    for member in members:
+        if same_file(cache, member):
+            raise UsageError(
+                f"{CACHE_ENV} {pattern} names {member}, a file of the ledger being read. Beancount deletes a "
+                "cache file it cannot read, so this would delete the ledger. Choose a cache path outside the "
+                "ledger's own files. Nothing was changed."
+            )
+    refuse_encrypted_destination(cache, members, CACHE_ENV)
+    # A path an include glob claims becomes a member once written: the pickle
+    # then loads as ledger text and every later command fails (w5/497).
+    resolved = cache.resolve()
+    claim = (
+        None
+        if cache.exists()
+        else next((p for p in patterns if _included_new_file(resolved, p, any_spelling=True)), None)
+    )
+    if claim is not None:
+        raise UsageError(
+            f"{CACHE_ENV} {pattern} names {cache}, which the include pattern {claim} would load as part of the "
+            "ledger once the cache is written. Choose a cache path outside the ledger's includes. "
+            "Nothing was changed."
+        )
+    problem = not_a_load_cache(cache)
+    if problem is not None:
+        raise UsageError(
+            f"{CACHE_ENV} {pattern} names {cache}, {problem}. Point {CACHE_ENV} at a new file or an "
+            "existing cache, or unset it. Nothing was changed."
+        )
+
+
+def _member_lines(path: Path, content: bytes) -> list[bytes]:
+    """A member's lines as its entries number them: an encrypted member's decrypted lines (w1/503).
+
+    The loader numbers an encrypted member's entries by its decrypted text,
+    so its ciphertext's line count placed an error there past the file's end:
+    a duplicate close in the encrypted file read as this write's own append.
+    """
+    if is_encrypted_member(path):
+        from bea_engine.ledger.reader import decrypted_text
+
+        text = decrypted_text(str(path))
+        if text is not None:
+            return lexer_lines(text.encode())
+    return lexer_lines(content)
+
+
+def refuse_encrypted_write(target: Path) -> None:
+    """Refuse to write into an encrypted ledger member, naming it (w1/503).
+
+    Beancount decrypts a `.gpg` or armored `.asc` member only to load it, so
+    an append or a rewrite would replace the ciphertext with plaintext, or
+    fail on it with advice to re-save the file as UTF-8.
+    """
+    if is_encrypted_member(target):
+        raise UsageError(
+            f"{target} is encrypted, and bea does not rewrite encrypted files. Decrypt it, make the change, and "
+            "encrypt it again, or write to a plaintext file. Nothing was written."
+        )
+
+
+def refuse_encrypted_destination(destination: Path, members: Iterable[Path], purpose: str) -> None:
+    """Refuse output below an encrypted member whose hidden includes cannot be checked."""
+    lexical = Path(os.path.abspath(expand_path(destination, purpose)))
+    ancestors = {*lexical.parents, *lexical.resolve().parents}
+    for member in dict.fromkeys(members):
+        if is_encrypted_member(member) and any(same_file(member.parent, ancestor) for ancestor in ancestors):
+            raise UsageError(
+                f"{purpose} {destination} is beneath the directory of encrypted ledger member {member}. "
+                "Its include patterns cannot be inspected before decryption, so this destination could join "
+                f"the ledger. Choose a path outside {member.parent.resolve()}. Nothing was changed."
+            )
+
+
+def sweep_abandoned_candidates(directory: Path) -> None:
+    """Remove staging files an interrupted write could not remove itself.
+
+    `candidate_file` drops its own file in a `finally`, and the frontend passes
+    a termination signal on to the engine so that `finally` gets to run. Neither
+    helps against SIGKILL, which no handler can catch, nor against a signal that
+    lands in the moment between creating the file and entering the block that
+    guards it. Each abandoned file is a full copy of the ledger, so they are
+    worth clearing rather than leaving to accumulate beside a user's books.
+
+    A candidate whose writer is alive stays locked (POSIX) or open (Windows)
+    for its whole lifetime, so one the sweep can take is an orphan however
+    young: it goes at once, as USAGE promises. Scratch files that never
+    became candidates, Beancount's pickle-cache sidecars, and candidates on
+    filesystems without `flock` keep the age rule — old enough that no live
+    write could still own them — which is what makes this safe to do while
+    another `bea` may be running in the same directory. Only names
+    `candidate_file` itself generates are considered, so a user's own
+    `.bea-notes.md` is never taken for one.
+    Sweeping is best effort: a file someone else removes first, or one this
+    user may not delete, must not fail the write that was actually asked for.
+    """
+    cutoff = time.time() - _ABANDONED_CANDIDATE_SECONDS
+    try:
+        stale = [path for path in directory.iterdir() if _SWEEPABLE_NAME.fullmatch(path.name)]
+    except OSError:
+        return
+    for path in stale:
+        try:
+            if not path.is_file():
+                continue
+            if is_candidate_file(path):
+                removed = _remove_abandoned_candidate(path)
+                if removed is None:
+                    if path.stat().st_mtime >= cutoff:
+                        continue
+                    path.unlink(missing_ok=True)
+                elif not removed:
+                    continue
+                # Its load cache is kept under the cache home rather than beside it (w5/175).
+                relocated = _sidecar_of(path)
+                if relocated is not None and relocated.parent != directory:
+                    relocated.unlink(missing_ok=True)
+            elif path.stat().st_mtime < cutoff:
+                path.unlink(missing_ok=True)
+        except (OSError, ImportError):
+            continue
+
+
+def _lock_key(file: Path) -> str:
+    """One key per file, however the path that names it is spelled.
+
+    The resolved path string was not enough: macOS's default volumes are
+    case- and normalization-insensitive, `resolve()` keeps the caller's
+    spelling and `normcase` is the identity there, so `~/Books/main.bean` and
+    `~/books/main.bean` took different locks on one file and concurrent adds
+    could lose an entry (w1/075). The directory is identified by device and
+    inode, which every spelling shares; the name is case-folded and
+    normalized, which at worst makes two distinct files on a case-sensitive
+    volume share a lock — slower, never unsafe. The file itself is not keyed
+    by inode: every atomic replace gives it a new one, and a destination may
+    not exist yet.
+    """
+    resolved = file.resolve()
+    try:
+        parent = resolved.parent.stat()
+    except OSError:
+        identity = os.path.normcase(str(resolved))
+    else:
+        name = unicodedata.normalize("NFD", resolved.name).casefold()
+        identity = f"{parent.st_dev}:{parent.st_ino}/{name}"
+    return hashlib.sha256(identity.encode()).hexdigest()
+
+
+#: Descriptors a write needs besides its locks: the standard streams, the
+#: file being read, its staging copy, a directory listing, lazy imports.
+DESCRIPTOR_HEADROOM = 64
+
+
+def descriptors_allow(locks: int) -> bool:
+    """Whether `locks` lock files can be open at once, raising the soft limit when that is all it takes.
+
+    macOS starts a process with a soft limit of 256 descriptors, well under
+    what a directory of ledger files can ask for, and a hard limit far above.
+    """
+    if sys.platform == "win32":
+        return True
+    import resource
+
+    needed = locks + DESCRIPTOR_HEADROOM
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY or needed <= soft:
+        return True
+    if hard != resource.RLIM_INFINITY and needed > hard:
+        return False
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (needed, hard))
+    except (OSError, ValueError):
+        # An "unlimited" hard limit is still capped by the kernel's per-process maximum.
+        return False
+    return True
+
+
+@contextmanager
+def lock_files(files: Iterable[Path], *, deciding: bool = False) -> Iterator[None]:
+    """Lock every file, each once, in one global order so writers queue instead of deadlocking.
+
+    The cache locks only serialize writers that share a cache directory. Two
+    OS users, containers or sandboxes on one ledger each have their own, so
+    each file's directory is locked as well — after every cache lock, so a
+    writer holding a directory never waits on a cache lock (w5/181).
+    """
+    files = list(files)
+    with ExitStack() as stack:
+        for file in lock_order(files):
+            stack.enter_context(lock_file(file, deciding=deciding))
+        stack.enter_context(lock_directories(files))
+        yield
+
+
+#: Times `locked_graph` re-probes a graph whose membership changed mid-locking.
+_GRAPH_LOCK_ATTEMPTS = 3
+
+
+@contextmanager
+def locked_graph(file: Path, target: Path, *, deciding: bool = False) -> Iterator[LedgerSnapshot]:
+    """Hold every lock a write's snapshot needs, taken before the snapshot is read for the write.
+
+    `lock_files` covers only the files named, so a snapshot read under it
+    still races a `bea` write to an include in another directory, whose
+    commit then trips `verify` with exit 4 (w5/718). Probe the graph first,
+    lock root, target, and every file it holds in one global-ordered pass,
+    and re-read under the locks: a membership change in between releases
+    everything and retries, so locks are never stacked out of order and
+    writers queue instead of deadlocking. Must be outermost — a caller
+    already holding locks widened before deciding.
+
+    Whatever committed in the probe window is absorbed into the re-read:
+    under the locks no `bea` writer can commit, so the yielded snapshot is
+    ordered after it. An edit that takes no lock (an editor, a script) is
+    still caught by the final compare-before-replace check.
+    """
+    probe = LedgerSnapshot.capture(file)
+    files = [file, target, *probe.contents]
+    if not descriptors_allow(2 * len(lock_order(files))):
+        # More files than descriptors to hold open: serialize on root and
+        # target as before; a raced include still refuses with exit 4.
+        with lock_files([file, target], deciding=deciding):
+            yield probe
+        return
+    with ExitStack() as stack:
+        for _ in range(_GRAPH_LOCK_ATTEMPTS):
+            probe = LedgerSnapshot.capture(file)
+            stack.enter_context(lock_files([file, target, *probe.contents], deciding=deciding))
+            fresh = LedgerSnapshot.capture(file)
+            if set(fresh.contents) <= set(probe.contents):
+                break
+            # A file joined the graph in the probe window, unlocked: release
+            # everything and retry with the new graph. The stack is reusable
+            # after close, and the with-block closes it again harmlessly.
+            stack.close()
+        else:
+            raise ConflictError("The ledger changed while taking the write locks. Nothing was written; retry.")
+        yield fresh
+
+
+@contextmanager
+def lock_directories(files: Iterable[Path]) -> Iterator[None]:
+    """Lock the directory of every file, each once; taken only after every `lock_file`."""
+    with ExitStack() as stack:
+        for directory in _directory_order(files):
+            stack.enter_context(_lock_directory(directory))
+        yield
+
+
+def _directory_order(files: Iterable[Path]) -> list[Path]:
+    """One path per directory holding a file, in the global order every writer locks them.
+
+    Keyed by device and inode: a second descriptor on a directory this process
+    already locked would wait on itself.
+    """
+    keyed: dict[tuple[int, int], Path] = {}
+    for file in files:
+        directory = file.resolve().parent
+        try:
+            status = directory.stat()
+        except OSError:
+            continue
+        keyed.setdefault((status.st_dev, status.st_ino), directory)
+    return [keyed[key] for key in sorted(keyed)]
+
+
+@contextmanager
+def _lock_directory(directory: Path) -> Iterator[None]:
+    """Hold an advisory lock on the directory itself, which every cache shares and adds no file to.
+
+    Best effort: Windows cannot open a directory to lock it, and a directory
+    this user may not read or a filesystem without `flock` leaves the cache
+    lock and the compare-before-replace check, as before.
+    """
+    if sys.platform == "win32":
+        yield
+        return
+    import fcntl
+
+    try:
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except OSError:
+        yield
+        return
+    try:
+        status = os.fstat(fd)
+        key = (status.st_dev, status.st_ino)
+        if key in _HELD_DIRECTORIES:
+            # Kept, like a lock file this process already holds: `append` asks again (w5/183).
+            yield
+            return
+        wait = _LockWait(directory)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                wait.pause()
+                continue
+            except OSError:
+                pass
+            break
+        _HELD_DIRECTORIES.add(key)
+        try:
+            yield
+        finally:
+            _HELD_DIRECTORIES.discard(key)
+    finally:
+        # Closing the descriptor releases the lock.
+        os.close(fd)
+
+
+def lock_order(files: Iterable[Path]) -> list[Path]:
+    """One file per lock, in the global order every writer takes them."""
+    keyed = {_lock_key(file): file for file in files}
+    return [keyed[key] for key in sorted(keyed)]
+
+
+_HELD_LOCKS: set[str] = set()
+_HELD_DIRECTORIES: set[tuple[int, int]] = set()
+# Appends this process committed; a deciding lock compares it to learn whether anything was written.
+_COMMITS = [0]
+
+
+def _open_lock(path: Path) -> tuple[int, bool]:
+    """The lock file's descriptor, and whether this call created the file."""
+    try:
+        return os.open(path, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600), True
+    except FileExistsError:
+        return os.open(path, os.O_RDWR | os.O_CREAT, 0o600), False
+
+
+def _not_a_lock_file(mode: int) -> str | None:
+    """What sits at a lock path instead of a regular file, or None when it is one."""
+    if stat.S_ISREG(mode):
+        return None
+    if stat.S_ISDIR(mode):
+        return "a directory"
+    if stat.S_ISFIFO(mode):
+        return "a named pipe"
+    if stat.S_ISSOCK(mode):
+        return "a socket"
+    if stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
+        return "a device"
+    return "something other than a file"
+
+
+def _lock_obstructed(path: Path, what: str) -> str:
+    """The refusal for a lock path something else occupies (w5/593).
+
+    Not replaced: an entry removed on a stale look could be the lock file
+    another writer has just created and holds.
+    """
+    return f"Cannot take the write lock: {path} is {what}, not a lock file. Remove it, then retry. Nothing was written."
+
+
+#: How long a writer queues behind another `bea` write before it gives up, and
+#: the variable that overrides it. Long enough for a large import to finish.
+LOCK_TIMEOUT_SECONDS = Decimal(60)
+LOCK_TIMEOUT_VARIABLE = "BEA_LOCK_TIMEOUT"
+_LOCK_NOTICE_SECONDS = 1.0
+_LOCK_POLL_SECONDS = 0.05
+
+
+def _lock_timeout() -> Decimal:
+    raw = os.environ.get(LOCK_TIMEOUT_VARIABLE, "").strip()
+    if not raw:
+        return LOCK_TIMEOUT_SECONDS
+    try:
+        seconds = Decimal(raw)
+    except InvalidOperation:
+        seconds = Decimal(-1)
+    if not seconds.is_finite() or seconds < 0:
+        raise UsageError(
+            f"{LOCK_TIMEOUT_VARIABLE} must be a number of seconds, zero or more, not {single_line(raw)!r}. "
+            "Correct it or unset it. Nothing was written."
+        )
+    return seconds
+
+
+class _LockWait:
+    """One writer's wait for a lock another `bea` write holds: a notice, then a limit.
+
+    Polled rather than blocking: a holder that never finishes (a hung plugin,
+    a stalled filesystem) must not hang every later writer behind it without a
+    word (w5/182).
+    """
+
+    def __init__(self, target: Path) -> None:
+        self._target = single_line(str(target))
+        self._timeout = _lock_timeout()
+        self._started = time.monotonic()
+        self._announced = False
+
+    def pause(self) -> None:
+        """After a refused attempt: sleep before the next one, or give up."""
+        waited = time.monotonic() - self._started
+        if self._timeout <= waited:
+            raise ConflictError(
+                f"Timed out after {self._timeout:g} seconds waiting for another bea write to release "
+                f"{self._target}. Nothing was written. Retry once that write has finished, or set "
+                f"{LOCK_TIMEOUT_VARIABLE} to a number of seconds to wait longer."
+            )
+        if not self._announced and waited >= _LOCK_NOTICE_SECONDS:
+            self._announced = True
+            notice(f"Waiting up to {self._timeout:g} seconds for another bea write on {self._target} ...")
+        time.sleep(_LOCK_POLL_SECONDS)
+
+
+@contextmanager
+def lock_file(file: Path, *, deciding: bool = False) -> Iterator[None]:
+    """Serialize CLI writers across atomic replacements of the ledger inode.
+
+    The cached lock stays in place after a write, so waiting writers keep
+    coordinating through the same file.
+
+    A command that reads the ledger to decide what to write takes the lock
+    before that read (`deciding`) and keeps it through `append`, which asks
+    for it again; a second `flock` on a new descriptor would wait on this
+    process forever, so a lock this process already holds is simply kept
+    (w5/183). Such a command may decide to write nothing — a duplicate, a
+    refusal — and must then leave nothing behind either, so it removes a lock
+    file it created itself, while still holding it. That is why every locker
+    checks, once it holds the lock, that the path still names the file it
+    locked, and opens it again otherwise: a writer that queued on a removed
+    file must not run beside one that locked its replacement.
+    """
+    directory = cache_dir() / "locks"
+    key = _lock_key(file)
+    if key in _HELD_LOCKS:
+        yield
+        return
+    path = directory / f"{key}.lock"
+    created = False
+    wait = _LockWait(file)
+    with ExitStack() as stack:
+        while True:
+            try:
+                directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+                fd, made = _open_lock(path)
+            except OSError as exc:
+                if exc.errno == errno.EROFS:
+                    # A read-only cache home (`docker run --read-only`), where
+                    # neither chmod nor removing the lock file can work (w1/532).
+                    raise AuthError(
+                        f"Cannot take the write lock: the lock directory {directory} is on a read-only file "
+                        "system. Set XDG_CACHE_HOME to a directory on a writable disk, or remount the volume "
+                        "read-write, then retry. Nothing was written."
+                    ) from exc
+                try:
+                    found: int | None = os.stat(path).st_mode
+                except OSError:
+                    found = None
+                in_the_way = None if found is None else _not_a_lock_file(found)
+                if in_the_way is not None:
+                    raise AuthError(_lock_obstructed(path, in_the_way)) from exc
+                if found is not None:
+                    # The lock file is there and will not open — mode 000, or
+                    # root's after a `sudo bea` — which the directory message
+                    # blamed on a directory that was fine (w5/820).
+                    raise AuthError(
+                        f"Cannot take the write lock: the lock file {path} cannot be opened "
+                        f"({exc.strerror or exc}). Remove it, then retry. Nothing was written."
+                    ) from exc
+                # The filesystem refusing, not a broken ledger: exit 3 like the staging
+                # refusal below, whether the cache is read-only or a file is in the way.
+                raise AuthError(
+                    f"Cannot take the write lock: the lock directory {directory} cannot be created or is not "
+                    f"writable ({exc.strerror or exc}). Make it a writable directory or set XDG_CACHE_HOME to one "
+                    "before retrying. Nothing was written."
+                ) from exc
+            created = created or made
+            # A FIFO opens, then failed as `UnsupportedOperation: File or stream
+            # is not seekable` (exit 1), naming nothing and leaking the descriptor (w5/593).
+            in_the_way = _not_a_lock_file(os.fstat(fd).st_mode)
+            if in_the_way is not None:
+                os.close(fd)
+                raise AuthError(_lock_obstructed(path, in_the_way))
+            stream = os.fdopen(fd, "r+b")
+            if sys.platform == "win32":
+                import msvcrt
+
+                if not os.fstat(stream.fileno()).st_size:
+                    stream.write(b"\0")
+                    stream.flush()
+            else:
+                import fcntl
+            while True:
+                try:
+                    if sys.platform == "win32":
+                        stream.seek(0)
+                        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if sys.platform != "win32" and not isinstance(exc, BlockingIOError):
+                        stream.close()
+                        raise
+                try:
+                    wait.pause()
+                except BaseException:
+                    stream.close()
+                    raise
+            try:
+                current = os.path.samestat(os.fstat(stream.fileno()), os.stat(path))
+            except OSError:
+                current = False
+            if current:
+                stack.enter_context(stream)
+                break
+            stream.close()
+        _HELD_LOCKS.add(key)
+        commits = _COMMITS[0]
+        try:
+            yield
+        finally:
+            _HELD_LOCKS.discard(key)
+            if deciding and created and _COMMITS[0] == commits:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            if sys.platform == "win32":
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+
+
+#: `flock` failures that mean locks do not exist here, not that locking failed.
+_NO_FLOCK = frozenset(code for name in ("ENOTSUP", "EOPNOTSUPP", "ENOSYS") if (code := getattr(errno, name, None)))
+
+
+def _hold_candidate(fd: int) -> None:
+    """Lock a staged candidate for its lifetime, so the sweep can tell it from an orphan.
+
+    The descriptor stays open (and locked) until the candidate is discarded;
+    a killed writer's copies release their locks with its death. Windows
+    needs no call: the open descriptor itself blocks deletion, which is the
+    sweep's liveness check there. Where `flock` does not exist the candidate
+    stays unlocked and the sweep keeps the age rule for it, as before.
+    """
+    if sys.platform == "win32":
+        return
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError as exc:
+        if exc.errno not in _NO_FLOCK:
+            raise
+
+
+def _remove_abandoned_candidate(path: Path) -> bool | None:
+    """Unlink a candidate no live write can still own.
+
+    True when it unlinked one (or found it already gone); False when the
+    candidate is locked or open and stays; None where liveness cannot be
+    told (POSIX without `flock`), in which case the caller keeps the age
+    rule.
+    """
+    if sys.platform == "win32":
+        # No handle API: deletion itself is the liveness check — it fails
+        # while the writer's descriptor is open.
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        return True
+    import fcntl
+
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        except OSError:
+            return None
+        try:
+            same = os.path.samestat(os.fstat(fd), path.stat())
+        except OSError:
+            return False
+        if not same:
+            return False
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        return True
+    finally:
+        os.close(fd)
+
+
+class _RenameDenied(Exception):
+    """Renaming is forbidden here (a directory that denies deletion)."""
+
+
+def _publish_candidate(scratch: Path, candidate: Path, file: Path) -> bool:
+    """Give a filled, locked scratch file its sweepable name.
+
+    A rename, not a replace: the destination must not exist, so on systems
+    where renaming refuses an existing name a token collision retries
+    instead of clobbering. False asks the caller to retry with fresh names.
+    """
+    try:
+        os.rename(scratch, candidate)
+    except FileExistsError:
+        return False
+    except PermissionError:
+        raise _RenameDenied from None
+    except OSError as exc:
+        raise _stage_failed(file, exc) from exc
+    return True
+
+
+def _fill_candidate(fd: int, content: str, file: Path) -> None:
+    """Write and sync candidate content through a duplicate descriptor."""
+    try:
+        # Binary over a duplicate: text mode would translate newlines on
+        # Windows, turning CRLF into CRCRLF, and the original stays open for
+        # the candidate's lifetime.
+        with os.fdopen(os.dup(fd), "wb") as stream:
+            stream.write(content.encode("utf-8"))
+            stream.flush()
+            os.fsync(stream.fileno())
+    except OSError as exc:
+        raise _stage_failed(file, exc) from exc
+
+
+@contextmanager
+def candidate_file(file: Path, content: str, *, mode: int = 0o600, _direct: bool = False) -> Iterator[Path]:
+    """Stage beside the original, privately unless an export requests a mode.
+
+    Exclusive creation lets the OS apply the umask without changing the
+    process-wide mask, which would also affect other threads' file writes.
+
+    The sweepable name appears only when the file is complete and held for
+    its lifetime: the copy is filled under a scratch name first and then
+    renamed, so the sweep never sees a candidate no lock yet protects, and a
+    killed writer's copies are recognizable at once (w5/719). Where renaming
+    is forbidden the candidate is created in place instead, and the sweep
+    may catch it between creation and locking — the existence check turns
+    that into a retryable failure rather than a confusing one.
+    """
+    while True:
+        scratch = file.parent / f".bea-{secrets.token_hex(8)}.staging"
+        candidate = file.parent / f".bea-{secrets.token_hex(8)}.tmp"
+        # Registered before it exists, so a termination signal at any point
+        # from creation on removes it at once — even while a parse it cannot
+        # interrupt is still running (w1/074).
+        with stopping.staged(scratch):
+            try:
+                fd = os.open(candidate if _direct else scratch, os.O_RDWR | os.O_CREAT | os.O_EXCL, mode)
+            except FileExistsError:
+                continue
+            except PermissionError as exc:
+                # A raw Errno 13 read as a validation failure (w1/073); this is
+                # the filesystem refusing, which callers treat as exit 3.
+                raise AuthError(
+                    f"Cannot stage a copy of {file.name} in {file.parent}: the directory is not writable. "
+                    "bea validates a write on a staged copy beside each changed file; make the directory "
+                    "writable before retrying. Nothing was written."
+                ) from exc
+            except OSError as exc:
+                raise _stage_failed(file, exc) from exc
+            fallback = False
+            try:
+                _fill_candidate(fd, content, file)
+                if _direct:
+                    try:
+                        _hold_candidate(fd)
+                    except OSError as exc:
+                        raise _stage_failed(file, exc) from exc
+                    if not candidate.exists():
+                        raise _stage_failed(file, FileNotFoundError("removed by a concurrent sweep"))
+                elif sys.platform == "win32":
+                    # An open handle blocks renaming there, so the descriptor
+                    # is closed and reopened around it; the sweep deletes,
+                    # which an open handle blocks, so no flock call is needed.
+                    # A sweep winning the nanosecond gap fails the reopen,
+                    # which surfaces as a retryable staging failure.
+                    os.close(fd)
+                    try:
+                        if not _publish_candidate(scratch, candidate, file):
+                            continue
+                    except _RenameDenied:
+                        fallback = True
+                    else:
+                        try:
+                            fd = os.open(candidate, os.O_RDWR)
+                        except OSError as exc:
+                            raise _stage_failed(file, exc) from exc
+                else:
+                    try:
+                        _hold_candidate(fd)
+                    except OSError as exc:
+                        raise _stage_failed(file, exc) from exc
+                    if candidate.exists():
+                        # A 64-bit token collision; the finally below cleans the scratch.
+                        continue
+                    try:
+                        if not _publish_candidate(scratch, candidate, file):
+                            continue
+                    except _RenameDenied:
+                        fallback = True
+                if not fallback:
+                    sidecar: Path | None = None
+                    try:
+                        # The sidecar's name may import Beancount, so it is registered second.
+                        sidecar = _sidecar_of(candidate)
+                        with stopping.staged(candidate, fd):
+                            with stopping.staged(sidecar) if sidecar else nullcontext():
+                                yield candidate
+                    finally:
+                        if sidecar:
+                            # In an unreachable load-cache directory there is no
+                            # sidecar to remove; the load ran uncached (w5/312).
+                            with suppress(OSError):
+                                sidecar.unlink(missing_ok=True)
+            finally:
+                # Closed first: Windows cannot remove a file with an open handle.
+                if not stopping.take_released(candidate):
+                    with suppress(OSError):
+                        os.close(fd)
+                _discard_candidate(candidate)
+                _discard_candidate(scratch)
+            if fallback:
+                # Directories that deny deletion forbid renaming: create the
+                # candidate in place instead, once — the direct call never
+                # falls back again (w5/719).
+                with candidate_file(file, content, mode=mode, _direct=True) as placed:
+                    yield placed
+            return
+
+
+def _stage_failed(file: Path, exc: OSError) -> EngineError:
+    """A staged copy the filesystem would not take (a full disk, a size limit), in bea's words.
+
+    Only a permission refusal had a sentence: the rest surfaced as `OSError:
+    [Errno 27] File too large`, with nothing saying the file was untouched (w5/410).
+    A read-only file system is the filesystem refusing, not a full disk: it
+    exits 3 with the same sentence `require_writable` gives (w1/529).
+    """
+    if exc.errno == errno.EROFS:
+        return read_only_refusal(file)
+    return StagingFailed(
+        f"Cannot write a staged copy of {file.name} in {file.parent} "
+        f"({exc.strerror or type(exc).__name__}); nothing was written."
+    )
+
+
+def on_read_only_file_system(path: Path) -> bool:
+    """Whether `path` is on a volume mounted read-only: a `:ro` container mount, a mounted backup or image.
+
+    Its mode bits still say writable, and no chmod can change that, so it is
+    told apart before the mode check. Windows has no `statvfs`.
+    """
+    if not hasattr(os, "statvfs"):
+        return False
+    try:
+        return bool(os.statvfs(path).f_flag & os.ST_RDONLY)
+    except OSError:
+        return False
+
+
+def read_only_refusal(file: Path) -> AuthError:
+    """The one refusal for a write to a read-only file system, from the pre-check or the staged copy (w1/529).
+
+    `add` and `update transaction` told the user to change permissions, which
+    a read-only mount refuses too, while the batch writes and `format -i`
+    called it a failed staged copy with the validation exit status.
+    """
+    return AuthError(
+        f"Cannot write {file}: it is on a read-only file system. Nothing was written; use a writable disk "
+        "or remount the volume read-write, then retry."
+    )
+
+
+#: What `link` answers on a filesystem without hard links: macOS's exFAT and
+#: FAT say ENOTSUP, Linux's vfat EPERM.
+_NO_HARD_LINKS = frozenset(
+    code
+    for name in ("ENOTSUP", "EOPNOTSUPP", "EPERM", "EXDEV", "ENOSYS", "EMLINK")
+    if (code := getattr(errno, name, None))
+)
+
+
+def release_candidate(candidate: Path) -> None:
+    """Let go of the candidate's open handle before renaming it into place.
+
+    The commit installs the staged copy by `os.replace`, a rename, and Windows
+    refuses to rename a file that has an open handle: every write into an
+    existing ledger there ended "the filesystem refused to replace" the file,
+    with nothing written, though the directory and the ledger were writable. A
+    new file is installed by hard link, which an open handle does not block.
+    Elsewhere the descriptor stays open, and its lock keeps marking the copy live.
+    """
+    if sys.platform == "win32":
+        stopping.release_handle(candidate)
+
+
+def claim_new_file(candidate: Path, target: Path) -> None:
+    """Give a validated candidate the name `target`, which must not exist yet.
+
+    A hard link claims the name atomically and refuses an existing file. FAT
+    and exFAT, the filesystems of USB sticks and SD cards, have no hard links,
+    so `bea init` and every write into a new file failed there with a raw
+    `OSError: [Errno 45]` naming the staging file (w5/605). There the name is
+    claimed by exclusive creation instead, and the candidate replaces that
+    empty placeholder. `FileExistsError` and `PermissionError` reach the
+    caller as they are; anything else is said in bea's words.
+    """
+    try:
+        with stopping.committing():
+            os.link(candidate, target)
+        return
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        if exc.errno not in _NO_HARD_LINKS:
+            raise LedgerError(_create_failed(target, exc)) from exc
+    # Inside the commit section, so no stop can leave the empty placeholder behind.
+    placeholder: os.stat_result | None = None
+    try:
+        with stopping.committing():
+            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                placeholder = os.fstat(fd)
+            finally:
+                os.close(fd)
+            release_candidate(candidate)
+            os.replace(candidate, target)
+    except BaseException as exc:
+        # Only the empty placeholder this call made is removed, never a file
+        # that took its place.
+        if placeholder is not None:
+            with suppress(OSError):
+                if os.path.samestat(placeholder, os.stat(target)):
+                    os.unlink(target)
+        if isinstance(exc, OSError) and not isinstance(exc, (FileExistsError, PermissionError)):
+            raise LedgerError(_create_failed(target, exc)) from exc
+        raise
+
+
+def _create_failed(target: Path, exc: OSError) -> str:
+    return f"Cannot create {target} ({exc.strerror or type(exc).__name__}); nothing was written."
+
+
+def _discard_candidate(candidate: Path) -> None:
+    """Remove a staged copy, even one carrying the ledger's own deny-delete ACL.
+
+    `keep_file_metadata` gives the copy the ledger's ACL before the rename, so
+    when that ACL is what refused the rename it refuses this unlink too
+    (w5/257): the copy stayed behind and its `Errno 13` replaced the refusal
+    being reported. The copy is bea's own, so its ACL and flags are dropped
+    and the unlink retried; a cleanup that still fails never masks the error
+    that is already on its way out.
+
+    A new file is installed by hard-linking the copy, so from then on the
+    copy's name is a second name for the ledger itself, and an ACL the
+    directory made both inherit must stay: only a copy nothing else links to
+    is still bea's own to strip.
+    """
+    try:
+        candidate.unlink(missing_ok=True)
+        return
+    except OSError:
+        pass
+    try:
+        if candidate.lstat().st_nlink != 1:
+            return
+    except OSError:
+        return
+    if sys.platform == "darwin":
+        _clear_acl_darwin(candidate)
+    if hasattr(os, "chflags"):
+        with suppress(OSError):
+            os.chflags(candidate, 0)
+    with suppress(OSError):
+        candidate.unlink(missing_ok=True)
+
+
+# How to date and reconcile an assertion being written, so not advice for one
+# a write merely finds failing in books that were already broken (w5/396).
+_BALANCE_DATE_HINT = (
+    "Balance assertions run at the start of the day, before that day's transactions. "
+    "For a statement closing balance, use the following day's date. "
+    "Review missing or duplicate transactions and record known fees as transactions before adjusting."
+)
+
+
+def book_units(entries: list[Any], account: str, currency: str, date: datetime.date) -> Decimal:
+    """Units of `currency` in `account` and its children when a `date` assertion runs.
+
+    Assertions run at the start of the day, so only earlier postings count —
+    including the padding Beancount already inserted for earlier pads.
+    """
+    from beancount.core.data import Transaction
+
+    prefix = f"{account}:"
+    total: Decimal | None = None
+    for entry in entries:
+        if not isinstance(entry, Transaction) or entry.date >= date:
+            continue
+        for posting in entry.postings:
+            if (
+                (posting.account == account or posting.account.startswith(prefix))
+                and posting.units is not None
+                and posting.units.currency == currency
+                and posting.units.number is not None
+            ):
+                number = posting.units.number
+                # The first amount as booked: `0 + x` rounded a 29-digit token
+                # receipt before the return that leaves its residue (w5/1075).
+                if total is None or not total:
+                    total = number
+                elif number:
+                    total += number
+    return total if total is not None else Decimal(0)
+
+
+def credit_root(account: str, options: dict[str, Any]) -> str | None:
+    """The root of a credit-normal account (liabilities, equity, income), whose balances are negative, or None."""
+    from bea_engine.ledger.text import ledger_roots
+
+    root = account.split(":", 1)[0]
+    return root if root in ledger_roots(options)[1:4] else None
+
+
+def negated_credit_hint(
+    account: str, number: Decimal, held: Decimal, currency: str, options: dict[str, Any]
+) -> str | None:
+    """The sign hint for a credit-normal account asserted at exactly its balance negated, or None.
+
+    A card statement prints the balance owed as positive, and Beancount holds
+    it negative: `77.04 USD` against a book of `-77.04 USD` failed with advice
+    about missing transactions, and with `--pad-from` was padded by 154.08 USD
+    with exit 0 (w5/611).
+    """
+    root = credit_root(account, options)
+    if root is None or held == 0 or number != -held:
+        return None
+    return (
+        f"{account} holds {held:f} {currency}: {root} balances are negative in Beancount, so a statement's "
+        f"{abs(held):f} owed is {held:f} {currency}. Did you mean {held:f} {currency}?"
+    )
+
+
+def _balance_recovery_hints(
+    balance: Any,
+    source: Path,
+    root: Path,
+    entries: list[Any],
+    options: dict[str, Any],
+    snapshot: LedgerSnapshot | None,
+    line_counts: dict[Path, int],
+    filenames: dict[Path, Path] | None = None,
+) -> list[str]:
+    held = book_units(entries, balance.account, balance.amount.currency, balance.date)
+    sign = negated_credit_hint(balance.account, balance.amount.number, held, balance.amount.currency, options)
+    steps = _balance_recovery_steps(balance, source, root, entries, options, snapshot, line_counts, filenames)
+    return [sign, *steps] if sign else steps
+
+
+def _assertion_key(balance: Any) -> tuple[Any, ...]:
+    """A balance assertion's identity across the loads before and after a write, which can move its line."""
+    return (balance.date, balance.account, balance.amount.number, balance.amount.currency)
+
+
+def _rewritten_in_place(original_lines: dict[Path, list[bytes]], written: dict[Path, list[bytes]]) -> set[Path]:
+    """The files a write rewrites in place (an update): their original lines no longer stand at their start."""
+    rewritten = set()
+    for path, lines in written.items():
+        kept = original_lines.get(path, [])
+        if lines[: len(kept)] != kept:
+            rewritten.add(path)
+    return rewritten
+
+
+def _write_transactions(
+    entries: list[Any],
+    before_entries: list[Any],
+    filenames: dict[Path, Path],
+    original_lines: dict[Path, list[bytes]],
+    written: dict[Path, list[bytes]],
+) -> list[tuple[Any, bool, Any]]:
+    """The transactions a write adds or rewrites, each with whether it is appended and what it replaces.
+
+    In a file the write only appends to, a transaction past the original lines
+    is the write's own, a pad's padding included: it carries the pad's line.
+    A file whose original lines do not stand unchanged at its start was
+    rewritten in place (an update), which can move the lines after the edit,
+    so there a transaction is the write's when no transaction the file held
+    before reads the same. An update edits entries in place and never adds,
+    drops or reorders one, so in line order each rewritten transaction
+    replaces the next one of its file that no longer reads the same: what a
+    hint subtracts to report the change rather than the whole entry (w1/464).
+    Appended transactions, and any file where the two counts differ, replace
+    nothing (None).
+    """
+    from beancount.core.data import Transaction
+    from beancount.core.flags import FLAG_PADDING
+
+    def content(entry: Any) -> tuple[Any, ...]:
+        legs = sorted((posting.account, str(posting.units)) for posting in entry.postings)
+        return (entry.date, entry.flag, entry.payee, entry.narration, tuple(legs))
+
+    def original(entry: Any) -> Path:
+        path = Path(entry.meta.get("filename", ""))
+        return filenames.get(path, path).resolve()
+
+    rewritten = _rewritten_in_place(original_lines, written)
+
+    def in_place(load: list[Any]) -> list[Any]:
+        return [
+            entry
+            for entry in load
+            if isinstance(entry, Transaction) and entry.flag != FLAG_PADDING and original(entry) in rewritten
+        ]
+
+    def unmatched(load: list[Any], other: list[Any]) -> list[Any]:
+        # The transactions of `load` no transaction of `other` reads the same as, in load order.
+        left = Counter(content(entry) for entry in other)
+        missing = []
+        for entry in load:
+            if left[key := content(entry)]:
+                left[key] -= 1
+            else:
+                missing.append(entry)
+        return missing
+
+    after, before = in_place(entries), in_place(before_entries)
+    news, olds = unmatched(after, before), unmatched(before, after)
+    replaced: dict[int, Any] = {}
+    for path in rewritten:
+        new, old = (
+            sorted((entry for entry in load if original(entry) == path), key=lambda entry: entry.meta.get("lineno", 0))
+            for load in (news, olds)
+        )
+        if len(new) == len(old):
+            replaced.update(zip(map(id, new), old, strict=True))
+    changed = {id(entry) for entry in news}
+    found: list[tuple[Any, bool, Any]] = []
+    for entry in entries:
+        if not isinstance(entry, Transaction):
+            continue
+        if original(entry) not in rewritten:
+            if _proposed_entry(entry, filenames, original_lines):
+                found.append((entry, True, None))
+        elif id(entry) in changed:
+            found.append((entry, False, replaced.get(id(entry))))
+    return found
+
+
+def _broken_assertion_hint(
+    balance: Any, location: str, changes: list[tuple[Any, bool, Any]], filenames: dict[Path, Path]
+) -> str | None:
+    """What moves an assertion that held before the write, from the write's own `changes`, or None.
+
+    Advice for writing an assertion ("use the following day's date", "edit
+    that assertion; adding another balance would duplicate it") sent an agent
+    to edit a reconciled statement balance to make room for an entry more
+    likely duplicated or misdated (w1/456). None where a pad of the asserted
+    account itself moves it: an `add balance --pad-from` that disagrees with
+    the assertion is answered by the advice it was written for.
+
+    A rewritten entry moves the account by what the edit changes there: the
+    legs it posted before were already counted by the assertion. Its whole
+    posting read "+3000.00 USD" under a "500.00 too much" error, and its
+    remedy said to re-date an entry `bea update` cannot re-date, which would
+    have moved those counted legs too (w1/464).
+    """
+    from beancount.core.flags import FLAG_PADDING
+
+    subaccount = f"{balance.account}:"
+    currency = balance.amount.currency
+
+    def legs(entry: Any) -> list[Decimal]:
+        # The entry's postings to the asserted subtree and currency before the assertion's day.
+        if entry.date >= balance.date:
+            return []
+        return [
+            posting.units.number
+            for posting in entry.postings
+            if (posting.account == balance.account or posting.account.startswith(subaccount))
+            and posting.units is not None
+            and posting.units.currency == currency
+            and posting.units.number is not None
+        ]
+
+    def total(numbers: list[Decimal]) -> Decimal | None:
+        # The first amount as written: `0 + x` rounds a 29-digit one (w5/1075).
+        net: Decimal | None = None
+        for number in numbers:
+            net = number if net is None else net + number
+        return net
+
+    moves: list[tuple[Any, bool, Decimal]] = []
+    # Whether a rewrite brings a leg into the subtree, which it can then retarget elsewhere.
+    onto = False
+    for entry, appended, replaced in changes:
+        posted = legs(entry)
+        net = total(posted)
+        counted = legs(replaced) if replaced is not None else []
+        if (was := total(counted)) is not None:
+            net = was.copy_negate() if net is None else net - was
+        if not net:
+            continue
+        if entry.flag == FLAG_PADDING and entry.postings[0].account == balance.account:
+            return None
+        onto = onto or (not appended and len(posted) > len(counted))
+        moves.append((entry, appended, net))
+    held = f"The existing assertion at {location} held at {balance.amount.number:f} {currency} before this write"
+    if not moves:
+        return (
+            f"{held}; the write changes what {balance.account} holds before {balance.date}. "
+            "Review what it changes there rather than editing that assertion."
+        )
+
+    def described(entry: Any, appended: bool) -> str:
+        if entry.flag == FLAG_PADDING:
+            pad = entry.postings
+            return f"the proposed pad of {pad[0].account} from {pad[1].account} dated {entry.date}"
+        title = "".join(f' "{text}"' for text in (entry.payee, entry.narration) if text)
+        kind = "the proposed transaction" if appended else f"the transaction rewritten at {_location(entry, filenames)}"
+        return f"{kind}{title} dated {entry.date}"
+
+    many = len(moves) > 1
+    if not many:
+        entry, appended, net = moves[0]
+        cause = f"{described(entry, appended)} moves {balance.account} by {net:+f} {currency} before it"
+    else:
+        shown = "; ".join(f"{described(entry, appended)} ({net:+f} {currency})" for entry, appended, net in moves[:5])
+        more = f"; and {len(moves) - 5} more" if len(moves) > 5 else ""
+        moved = sum((net for _, _, net in moves), Decimal(0))
+        cause = (
+            f"{len(moves)} entries this write adds or changes move {balance.account} by {moved:+f} {currency} "
+            f"before it: {shown}{more}"
+        )
+    if not all(appended for _, appended, _ in moves):
+        remedy = "Leave the changes out" if many else "Leave the change out"
+        if onto:
+            legs_to = "the legs to accounts" if many else "the leg to an account"
+            remedy += f", or retarget {legs_to} outside {balance.account}"
+        return f"{held}; {cause}. {remedy}."
+    pronoun, verb, target = ("they", "are", "them") if many else ("it", "is", "it")
+    return (
+        f"{held}; {cause}. If {pronoun} {verb} already recorded, leave {target} out; "
+        f"if {pronoun} happened after that statement, date {target} {balance.date} or later."
+    )
+
+
+def _balance_recovery_steps(
+    balance: Any,
+    source: Path,
+    root: Path,
+    entries: list[Any],
+    options: dict[str, Any],
+    snapshot: LedgerSnapshot | None,
+    line_counts: dict[Path, int],
+    filenames: dict[Path, Path] | None = None,
+) -> list[str]:
+    import datetime
+
+    from beancount.core.data import Close, Open, Transaction
+
+    # A currency the account's open excludes: no missing transaction or pad
+    # can put it there, so that advice would only mislead (w5/350).
+    opened = next((e for e in entries if isinstance(e, Open) and e.account == balance.account), None)
+    if opened is not None and opened.currencies and balance.amount.currency not in opened.currencies:
+        allowed = ", ".join(opened.currencies)
+        return [
+            f"{balance.account}'s open allows {allowed} only, so a {balance.amount.currency} balance cannot hold "
+            f"there; assert it in {allowed}, or add {balance.amount.currency} to that open."
+        ]
+    date_hint = _BALANCE_DATE_HINT
+    # Counted once per file (w5/124): a ledger failing thousands of existing
+    # assertions otherwise re-splits the whole source for each of them.
+    if source not in line_counts:
+        line_counts[source] = len(_member_lines(source, snapshot.contents.get(source, b""))) if snapshot else 0
+    if balance.meta.get("lineno", 0) <= line_counts[source]:
+        return [
+            date_hint,
+            f"Review transactions against the existing assertion at {source}:{balance.meta['lineno']}. "
+            "Correct missing transactions or edit that assertion; adding another balance would duplicate it.",
+        ]
+    # A balance assertion covers the account's subaccounts too, so activity
+    # there is activity here: an opening adjustment on the parent would paper
+    # over a discrepancy in the child.
+    subaccount = f"{balance.account}:"
+    if any(
+        isinstance(entry, Transaction)
+        and entry.date <= balance.date
+        and any(
+            posting.account == balance.account or posting.account.startswith(subaccount) for posting in entry.postings
+        )
+        for entry in entries
+    ):
+        return [date_hint]
+    if balance.date == datetime.date.min:
+        return ["Review the assertion date: an opening adjustment needs an earlier pad date."]
+    pad_date = balance.date - datetime.timedelta(days=1)
+    active: dict[str, list[str] | None] = {}
+    for entry in entries:
+        if entry.date > pad_date:
+            break
+        if isinstance(entry, Open):
+            active[entry.account] = entry.currencies
+        elif isinstance(entry, Close):
+            active.pop(entry.account, None)
+    if balance.account not in active:
+        # Already opened, only too late: `bea add open` could only be refused
+        # as a duplicate, so name the open to move instead (w5/345).
+        opened = next((e for e in entries if isinstance(e, Open) and e.account == balance.account), None)
+        if opened is not None and opened.date > pad_date:
+            return [
+                f"Review the assertion date: {balance.account} opens {opened.date} at "
+                f"{_location(opened, filenames or {})}, not before this {balance.date} assertion. "
+                "Move that open earlier, or use a later --date. Balance assertions run at the start of the day."
+            ]
+        return [
+            f"Review the assertion date: {balance.account} must be open on an earlier day "
+            "before this balance assertion (bea add open, or a later --date). "
+            "Balance assertions run at the start of the day."
+        ]
+    source_account = f"{options['name_equity']}:OpeningBalances"
+    allowed_currencies = active.get(source_account)
+    if (
+        source_account not in active
+        or source_account == balance.account
+        or (allowed_currencies and balance.amount.currency not in allowed_currencies)
+    ):
+        source_account = "SOURCE_ACCOUNT"
+    tolerance = f" ~ {balance.tolerance:f}" if balance.tolerance is not None else ""
+    amount = f"{balance.amount.number:f}{tolerance} {balance.amount.currency}"
+    command = [
+        "bea",
+        "--file",
+        str(root),
+        "add",
+        "balance",
+        "--date",
+        balance.date.isoformat(),
+        "--account",
+        balance.account,
+        "--amount",
+        amount,
+        "--pad-from",
+        source_account,
+    ]
+    if source.resolve() != root.resolve():
+        command.extend(["--into", os.path.relpath(source, root.parent)])
+    hints = [
+        date_hint,
+        "Review missing transactions first. The following command creates an intentional opening adjustment.",
+    ]
+    owed = credit_root(balance.account, options)
+    if owed is not None and balance.amount.number > 0:
+        # Run verbatim, the positive command added a loan to net worth (w5/611).
+        negated = [*command]
+        negated[negated.index("--amount") + 1] = f"{-balance.amount.number:f}{tolerance} {balance.amount.currency}"
+        hints.append(
+            f"{owed} balances are negative in Beancount, so an amount owed of {amount} is asserted as "
+            f"{-balance.amount.number:f}{tolerance} {balance.amount.currency}. Opening adjustment command for that: "
+            + shlex.join(negated)
+        )
+        hints.append("Opening adjustment command as asserted: " + shlex.join(command))
+    else:
+        hints.append("Opening adjustment command: " + shlex.join(command))
+    if source_account == "SOURCE_ACCOUNT":
+        hints.append(
+            f"Replace SOURCE_ACCOUNT with the intended adjustment source, active on {pad_date} "
+            f"and allowing {balance.amount.currency}."
+        )
+    return hints
+
+
+class CandidateRejected(LedgerError):
+    """A refused candidate, with the file and line of each error behind the refusal.
+
+    The locations let a batch writer tell which of its appended rows failed
+    from the one load it already paid for, instead of reloading per row.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        details: list[str],
+        locations: list[tuple[Path, int | None]],
+        records: list[_ErrorRecord],
+        ledger_errors: list[str] | None = None,
+        preexisting_only: bool = False,
+    ) -> None:
+        super().__init__(message, details=details, ledger_errors=ledger_errors)
+        self.locations = locations
+        self._records = records
+        # True when the write adds nothing wrong and the books were already
+        # broken: no row is the cause, so `--partial` cannot help (w5/725).
+        self.preexisting_only = preexisting_only
+
+    def details_at(self, positions: Iterable[int]) -> list[str]:
+        """The detail lines for the errors at these positions in `locations` alone."""
+        return _collapse_repeats([self._records[position] for position in positions])
+
+
+def _exit_refusal(exc: PluginExited, filenames: Mapping[Path, Path]) -> CandidateRejected:
+    """A candidate whose plugin ended the load, refused as the plugin's raised exception is (w1/526).
+
+    The plugin may exit only on what the write adds, so its lines name the
+    files the staged copies stand for, under the headline any other new
+    error gets. The ledger as it stands is not loaded again to tell an exit
+    the write caused from one it already had: that runs the plugin a second
+    time, and neither one is a write `--allow-errors` can pass (w5/674).
+    """
+    records = []
+    for error, line in zip(exc.errors, exc.details, strict=True):
+        for staged, original in filenames.items():
+            line = line.replace(str(staged), str(original))
+        source = getattr(error, "source", None) or {}
+        lineno = source.get("lineno")
+        records.append(
+            _ErrorRecord(
+                getattr(error, "message", str(error)),
+                line,
+                lineno if isinstance(lineno, int) else None,
+                [],
+                Path(str(source.get("filename", "<load>"))),
+            )
+        )
+    return CandidateRejected(
+        "The change would leave the ledger invalid; nothing was written.",
+        details=_collapse_repeats(records),
+        locations=[(record.source, record.lineno) for record in records],
+        records=records,
+    )
+
+
+@dataclass(frozen=True)
+class _ErrorRecord:
+    """One loader error, kept separable so identical problems can be merged."""
+
+    kind: str
+    message: str
+    lineno: int | None
+    hints: list[str]
+    source: Path
+
+
+@dataclass(frozen=True)
+class SelfCost:
+    """A new posting booked at a cost in its own commodity: `self_rate_tail`'s words for it, and where it is."""
+
+    account: str
+    tail: str
+    number: int  # 1-based, in the transaction's posting order
+    source: Path
+    lineno: int
+
+
+class SelfCostRejected(CandidateRejected):
+    """New postings that booked at a cost in their own commodity, which a write refuses (w1/355).
+
+    `self_rate_tail` judges a parsed posting, where `{}`, `{2026-01-10}` and
+    `{"lbl"}` name no currency yet. Booking then takes it from the other legs,
+    and on a deposit or a card charge that is the units' own: the account
+    held a USD lot at 1 USD beside its cash, which `report holdings` listed as
+    an investment and no later plain posting reduced. The locations place each
+    posting for a batch writer; `refused` lets a single write word it as it
+    words the typed `{USD}`.
+    """
+
+    def __init__(self, refused: list[SelfCost]) -> None:
+        records = [
+            _ErrorRecord(
+                item.tail, f"Proposed append (not written): {item.account} {item.tail}", item.lineno, [], item.source
+            )
+            for item in refused
+        ]
+        super().__init__(
+            "A new posting would be held at a cost in its own commodity; nothing was written.",
+            details=_collapse_repeats(records),
+            locations=[(item.source, item.lineno) for item in refused],
+            records=records,
+        )
+        self.refused = refused
+
+
+def _booked_self_costs(entries: list[Any], filenames: dict[Path, Path], target: Path, lines: int) -> list[SelfCost]:
+    """The postings appended past `target`'s first `lines` lines that booked at a cost in their own commodity."""
+    from beancount.core.data import Transaction
+    from beancount.core.position import Cost
+
+    from bea_engine import managed_load
+
+    refused: list[SelfCost] = []
+    for entry in entries:
+        path = Path(entry.meta.get("filename", ""))
+        source = filenames.get(path, path)
+        line = entry.meta.get("lineno")
+        if not isinstance(entry, Transaction) or not isinstance(line, int) or line <= lines:
+            continue
+        if source.resolve() != target:
+            continue
+        # Booking may regroup the postings by currency; their lines keep the order they were written in.
+        order = sorted({at for posting in entry.postings if isinstance(at := (posting.meta or {}).get("lineno"), int)})
+        for posting in entry.postings:
+            at = (posting.meta or {}).get("lineno")
+            if isinstance(posting.cost, Cost) and isinstance(at, int):
+                tail = managed_load.self_rate_tail(posting)
+                if tail is not None:
+                    refused.append(SelfCost(posting.account, tail, order.index(at) + 1, source, at))
+    return refused
+
+
+@dataclass(frozen=True)
+class EarlySale:
+    """A new sale that books ahead of a same-day purchase of its lot, where it finds too little to sell (w1/402)."""
+
+    account: str
+    currency: str
+    date: datetime.date
+    source: Path
+    lineno: int
+    purchase: Path
+    purchase_line: int
+
+
+class EarlySaleRejected(CandidateRejected):
+    """New sales that would book before a same-day purchase in another file, which a write refuses (w1/402).
+
+    Beancount orders one day's transactions by line number alone, whatever
+    file holds them, so a sale appended at line 5 of a short root books before
+    a purchase at line 5 or later of an include. A full sale then opened a
+    short that the purchase covered: exit 0, a passing check, and a
+    capital-gains report that listed no sale and asked for a price on the
+    purchase. A partial sale broke the purchase instead, and `{}` failed with
+    a bare "Too many missing numbers". `--into` the purchase's file appends
+    after it, which is the remedy; the destination is never picked silently.
+    """
+
+    def __init__(self, early: list[EarlySale], root: Path) -> None:
+        records = []
+        for item in early:
+            into = os.path.relpath(item.purchase, root.parent)
+            records.append(
+                _ErrorRecord(
+                    "early sale",
+                    f"Proposed append (not written): {item.source}:{item.lineno} sells {item.currency} from "
+                    f"{item.account} on {item.date} ahead of that day's purchase at "
+                    f"{item.purchase}:{item.purchase_line}. Beancount books one day's transactions by line "
+                    "number, whichever file holds them, so the sale finds too little of the lot to sell there.",
+                    item.lineno,
+                    [f"Append it after that purchase: rerun with --into {shlex.quote(into)}."],
+                    item.source,
+                )
+            )
+        super().__init__(
+            "A sale would book before a purchase made the same day in another file; nothing was written.",
+            details=_collapse_repeats(records),
+            locations=[(item.source, item.lineno) for item in early],
+            records=records,
+        )
+
+
+def _early_sales(
+    entries: list[Any],
+    errors: list[Any],
+    filenames: Mapping[Path, Path],
+    candidate: Path,
+    target: Path,
+    lines: int,
+) -> list[EarlySale]:
+    """The sales appended past `target`'s first `lines` lines that book ahead of a same-day purchase of their lot.
+
+    One is refused when a transaction of the same date in another file sorts
+    after it, buying into the account and commodity it sells at a cost its own
+    can match, and the matching lots held before it come to less than it
+    sells: a sale the earlier holdings cover books the same wherever it lands
+    (w5/730), and a purchase of another lot could not fill it. Booking drops a
+    posting group it could not book, so each side is read as written: the
+    appended transactions from `candidate`'s new lines, an existing one from
+    the entry a load error names, when there is one.
+    """
+    from beancount.core.data import Transaction
+    from beancount.parser import parser
+
+    appended: dict[int, Any] = {}
+    tail = b"\n".join(lexer_lines(candidate.read_bytes())[lines:]).decode("utf-8", errors="replace")
+    for entry in parser.parse_string(tail)[0]:
+        if isinstance(entry, Transaction):
+            appended[lines + int(entry.meta["lineno"])] = entry
+    if not appended:
+        return []
+    resolved: dict[str, Path] = {}
+
+    def source(entry: Any) -> Path:
+        name = str(entry.meta.get("filename", ""))
+        if name not in resolved:
+            path = Path(name)
+            resolved[name] = filenames.get(path, path).resolve()
+        return resolved[name]
+
+    def key(entry: Any) -> tuple[str, Any]:
+        return str(entry.meta.get("filename", "")), entry.meta.get("lineno")
+
+    written: dict[tuple[str, Any], Any] = {}
+    for error in errors:
+        named = getattr(error, "entry", None)
+        if isinstance(named, Transaction):
+            written.setdefault(key(named), named)
+
+    def own(entry: Any) -> bool:
+        return entry.meta.get("lineno") in appended and source(entry) == target
+
+    def at_cost(entry: Any, negative: bool) -> list[Any]:
+        # The entry's postings at cost that sell (negative) or buy, as written.
+        as_written = appended[entry.meta["lineno"]] if own(entry) else written.get(key(entry), entry)
+        return [
+            posting
+            for posting in as_written.postings
+            if posting.cost is not None
+            and isinstance(number := getattr(posting.units, "number", None), Decimal)
+            and number
+            and (number < 0) == negative
+        ]
+
+    transactions = [entry for entry in entries if isinstance(entry, Transaction)]
+    sales = [
+        (at, entry, sold) for at, entry in enumerate(transactions) if own(entry) and (sold := at_cost(entry, True))
+    ]
+    if not sales:
+        return []
+    dates = {entry.date for _, entry, _ in sales}
+    # Same-day transactions in load order, then any an error alone still holds.
+    position: dict[tuple[str, Any], int] = {}
+    same_day: dict[tuple[str, Any], Any] = {}
+    for at, entry in enumerate(transactions):
+        if entry.date in dates:
+            position[key(entry)] = at
+            same_day[key(entry)] = entry
+    for found, entry in written.items():
+        if entry.date in dates:
+            same_day.setdefault(found, entry)
+
+    def sorts_after(other: Any, at: int, sale: Any) -> bool:
+        placed = position.get(key(other))
+        if placed is not None:
+            return placed > at
+        return int(other.meta.get("lineno") or 0) > int(sale.meta["lineno"])
+
+    def buys(other: Any, sold: Any, wanted: tuple[Any, ...]) -> bool:
+        return any(
+            bought.account == sold.account
+            and bought.units.currency == sold.units.currency
+            and _lot_matches(wanted, _cost_terms(bought.cost, bought.units, other.date))
+            for bought in at_cost(other, False)
+        )
+
+    # Each sold posting a same-day purchase of its lot sorts after, with the
+    # last such purchase: appending after it books the sale after them all.
+    pending: list[tuple[int, Any, Any, tuple[Any, ...], Any]] = []
+    for at, sale, sold in sales:
+        later = [
+            other
+            for other in same_day.values()
+            if other.date == sale.date and not own(other) and sorts_after(other, at, sale)
+        ]
+        for posting in sold:
+            wanted = _cost_terms(posting.cost, posting.units)
+            buyers = [other for other in later if buys(other, posting, wanted)]
+            if buyers:
+                last = max(buyers, key=lambda other: (position.get(key(other), -1), int(other.meta.get("lineno") or 0)))
+                pending.append((at, sale, posting, wanted, last))
+    if not pending:
+        return []
+    # The booked lots ahead of the last such sale, in the accounts and commodities sold.
+    watched = {(posting.account, posting.units.currency) for _, _, posting, _, _ in pending}
+    history: dict[tuple[str, str], list[tuple[int, Any, datetime.date]]] = {}
+    for at, entry in enumerate(transactions[: max(at for at, *_ in pending)]):
+        for posting in entry.postings:
+            lot = (posting.account, getattr(posting.units, "currency", ""))
+            if (
+                posting.cost is not None
+                and lot in watched
+                and isinstance(getattr(posting.units, "number", None), Decimal)
+            ):
+                history.setdefault(lot, []).append((at, posting, entry.date))
+    early: list[EarlySale] = []
+    for at, sale, posting, wanted, purchase in pending:
+        held = sum(
+            (
+                lot.units.number
+                for placed, lot, day in history.get((posting.account, posting.units.currency), [])
+                if placed < at and _lot_matches(wanted, _cost_terms(lot.cost, lot.units, day))
+            ),
+            Decimal(0),
+        )
+        if held < -posting.units.number:
+            early.append(
+                EarlySale(
+                    posting.account,
+                    posting.units.currency,
+                    sale.date,
+                    source(sale),
+                    int(sale.meta["lineno"]),
+                    source(purchase),
+                    int(purchase.meta["lineno"]),
+                )
+            )
+    return early
+
+
+# A position no lot matches, as `query._booking_message` words it, with the inventory held.
+_NO_POSITION = re.compile(
+    r"No position matches \S+ (?P<currency>\S+)(?: \{.*?\})? in (?P<account>[^\s;]+); it holds \((?P<held>[^)]*)\)"
+)
+# Why a priced leg with no cost is refused where its account holds lots:
+# a sale that names no lot (w1/437), a purchase that names no cost (w1/440).
+_UNCOSTED_SALE = (
+    "sells {currency} that {account} holds at cost for a price alone, which Beancount books as a new "
+    "{currency} short beside the lot: the lot stays whole and no gain is booked."
+)
+_UNCOSTED_PURCHASE = (
+    "buys {currency} that {account} holds at cost for a price alone, which Beancount books as {currency} "
+    "with no cost basis beside the lot: a sale at cost cannot reduce those units and no gain is booked on them."
+)
+# A leg with neither a cost nor a price that Beancount balanced by filling a
+# leg written without an amount with its units (w1/457).
+_FILLED_SALE = (
+    "sells {currency} that {account} holds at cost with neither a lot nor a price, and Beancount balanced it by "
+    "filling {filled}, which was given no amount, with {units}: the lot stays whole and no gain is booked."
+)
+_FILLED_PURCHASE = (
+    "buys {currency} that {account} holds at cost with neither a cost nor a price, and Beancount balanced it by "
+    "filling {filled}, which was given no amount, with {units}: the units have no cost basis beside the lot and "
+    "a sale at cost cannot reduce them."
+)
+# A `{}` sale under NONE booking whose cost the other legs filled, which
+# booking dates the sale's day and books beside the lots (w1/473).
+_EMPTY_COST_SHORT = (
+    "sells {currency} that {account} holds at cost with a {{}} the other legs fill, which Beancount books as a "
+    "new {currency} short dated {date} instead of reducing a held lot."
+)
+# A reduction the lots it matches cannot cover, as Beancount words it.
+_NOT_ENOUGH_LOTS = re.compile(r'Not enough lots to reduce "-?[\d.,]+ (?P<currency>[^\s{"]+)')
+# A `{}` reduction strict booking cannot place among several lots, as Beancount words it.
+_AMBIGUOUS_EMPTY_COST = re.compile(r'Ambiguous matches for "(?P<number>-[\d.,]+) (?P<currency>[^\s{"]+) \{\}"')
+
+
+@dataclass(frozen=True)
+class UncostedLeg:
+    """A new leg with no cost in an account holding its commodity at cost (w1/437, w1/440, w1/457).
+
+    Or a new `{}` sale under NONE booking that the other legs filled the cost of (w1/473).
+    """
+
+    leg: str  # as written, `Assets:Broker -5 HOOL @ 120 USD`
+    tail: str  # what it does, after the leg
+    hint: str  # the sale form that reduces the lot, or the purchase form that records the cost
+    number: int  # 1-based, in the transaction's posting order
+    source: Path
+    lineno: int
+    sale: bool  # takes units away; a purchase adds them
+    priced: bool = True  # a price alone; else neither a cost nor a price, balanced by a filled leg, or `{}`
+
+
+class UncostedLegRejected(CandidateRejected):
+    """New legs priced with no cost where their account holds that commodity at cost, which a write refuses.
+
+    Beancount books a leg with a price and no cost as a position of its
+    own, beside the lots. `-5 HOOL @ 120 USD` beside a `10 HOOL {100 USD}`
+    lot opened a 5 HOOL short with no cost: exit 0, a passing check, `report
+    capital-gains` with no sale, and the next purchase at cost refused for a
+    position nothing named (w1/437). `5 HOOL @ 120 USD` added 5 HOOL with no
+    cost basis, which `report holdings` left out of the basis and a `{}` sale
+    of the whole position was refused "Not enough lots" for (w1/440). Each
+    carries the form that books against the lot, its price kept. A leg with
+    neither a cost nor a price that a leg written without an amount balanced
+    does the same, and leaves that leg holding the commodity (w1/457). So
+    does a `{}` sale under NONE booking whose other legs state every amount:
+    booking fills its cost from them and dates it the sale's day (w1/473).
+    """
+
+    def __init__(self, legs: list[UncostedLeg]) -> None:
+        records = [
+            _ErrorRecord(
+                "uncosted sale" if item.sale else "uncosted purchase",
+                f"Proposed append (not written): {shlex.quote(item.leg)} {item.tail}",
+                item.lineno,
+                [item.hint],
+                item.source,
+            )
+            for item in legs
+        ]
+        sales = sum(item.sale for item in legs)
+        priced = all(item.priced for item in legs)
+        if sales == len(legs):
+            summary = "A sale names a price but not the lot it sells" if priced else "A sale does not name its lot"
+        elif not sales:
+            summary = "A purchase names a price but not its cost" if priced else "A purchase does not name its cost"
+        elif priced:
+            summary = "A sale names a price but not its lot, and a purchase not its cost"
+        else:
+            summary = "A sale does not name its lot, nor a purchase its cost"
+        super().__init__(
+            f"{summary}; nothing was written.",
+            details=_collapse_repeats(records),
+            locations=[(item.source, item.lineno) for item in legs],
+            records=records,
+        )
+        self.legs = legs
+
+
+def _filled_with(entry: Any, posting: Any) -> Any:
+    """The leg Beancount filled with `posting`'s commodity, one written without an amount; None if none (w1/457)."""
+    currency = posting.units.currency
+    return next(
+        (
+            other
+            for other in entry.postings
+            if (other.meta or {}).get("__automatic__")
+            and other.cost is None
+            and other.price is None
+            and getattr(other.units, "currency", None) == currency
+        ),
+        None,
+    )
+
+
+def _uncosted_legs(
+    entries: list[Any],
+    own: Callable[[Any], bool],
+    booking_method: Any,
+    assets: str | None = None,
+    *,
+    filled: bool = False,
+) -> list[tuple[Any, Any]]:
+    """The legs of `own` transactions priced with no cost where their account holds that commodity at cost.
+
+    A sale takes units away (negative, priced, with no cost) in an account
+    whose booking matches lots (anything but NONE) and that holds positive
+    lots of that commodity at cost before the leg's transaction, more than
+    the units it holds with no cost can cover (w1/437). With `assets`, the
+    assets root, a purchase counts too: units added the same way to an
+    account under that root, which books them beside the lots with no cost
+    basis (w1/440). A price-only leg in a commodity the account holds no lots
+    of stays: a currency exchange, an uncosted holding, a deliberate short,
+    a foreign-currency expense.
+
+    With `filled`, the legs are those written with neither a cost nor a
+    price that Beancount balanced by filling a leg written without an amount
+    with their commodity (`_filled_with`): a gains leg took the shares sold
+    beside the cash, or a cash leg took the shares bought (w1/457). A leg so
+    filled whose account takes that commodity stays: one holding some before
+    the transaction is the other side of an in-kind transfer, and one whose
+    open names currencies either takes it or is refused by the load itself.
+    """
+    from beancount.core.data import Booking, Open, Transaction
+    from beancount.core.inventory import Inventory
+    from beancount.core.position import Cost
+
+    def leg(entry: Any, posting: Any) -> Any:
+        # `posting` when it is one of the legs, or with `filled` the leg
+        # Beancount filled with its commodity; None when it is not one.
+        number = getattr(posting.units, "number", None)
+        if (
+            posting.cost is not None
+            or (posting.price is not None if filled else posting.price is None)
+            or not isinstance(number, Decimal)
+            or (posting.meta or {}).get("__automatic__")
+            or not (number < 0 or (assets is not None and number > 0 and posting.account.split(":", 1)[0] == assets))
+        ):
+            return None
+        return _filled_with(entry, posting) if filled else posting
+
+    transactions: list[Any] = [entry for entry in entries if isinstance(entry, Transaction)]
+    watched: set[tuple[str, str]] = set()
+    for entry in transactions:
+        if own(entry):
+            for posting in entry.postings:
+                if (other := leg(entry, posting)) is not None:
+                    watched |= {(posting.account, posting.units.currency), (other.account, posting.units.currency)}
+    if not watched:
+        return []
+    bookings: dict[str, Any] = {}
+    currencies: dict[str, Any] = {}
+    lots: dict[tuple[str, str], Inventory] = {}
+    uncosted: dict[tuple[str, str], Decimal] = {}
+    found: list[tuple[Any, Any]] = []
+    for entry in entries:
+        if isinstance(entry, Open):
+            bookings[entry.account] = entry.booking
+            currencies[entry.account] = entry.currencies
+        if not isinstance(entry, Transaction):
+            continue
+        postings: list[Any] = entry.postings
+        if own(entry):
+            for posting in postings:
+                other = leg(entry, posting)
+                if other is None or (bookings.get(posting.account) or booking_method) is Booking.NONE:
+                    continue
+                key = (posting.account, posting.units.currency)
+                if filled and (
+                    currencies.get(other.account)
+                    or any(lot.units.number for lot in lots.get((other.account, key[1]), ()))
+                    or uncosted.get((other.account, key[1]))
+                ):
+                    continue
+                held = any(lot.units.number > 0 for lot in lots.get(key, ()))
+                bought = posting.units.number > 0
+                if held and (bought or uncosted.get(key, Decimal(0)) + posting.units.number < 0):
+                    found.append((entry, posting))
+        for posting in postings:
+            key = (posting.account, getattr(posting.units, "currency", ""))
+            if key not in watched or not isinstance(getattr(posting.units, "number", None), Decimal):
+                continue
+            if isinstance(posting.cost, Cost):
+                lots.setdefault(key, Inventory()).add_amount(posting.units, posting.cost)
+            elif posting.cost is None:
+                uncosted[key] = uncosted.get(key, Decimal(0)) + posting.units.number
+    return found
+
+
+def _exact_quotient(dividend: Decimal, divisor: Decimal) -> Decimal | None:
+    """`dividend / divisor` when it terminates, else None.
+
+    Multiplying back cannot tell: `1561 / 12` rounds to 28 digits, and that
+    times 12 rounds back to 1561 (w1/441).
+    """
+    with localcontext() as context:
+        context.clear_flags()
+        quotient = dividend / divisor
+        return None if context.flags[Inexact] else quotient
+
+
+def _priced_purchase_hint(bought: str, units: Decimal, total: bool, number: Decimal, currency: str) -> str:
+    """The purchase form for units bought at a price: that price as their cost (w1/440).
+
+    `bought` is the leg without its price (`Assets:Broker 5 HOOL`). A `@@`
+    total is the cost per unit when it divides exactly, and a `{{...}}` total
+    cost otherwise, which a rounded per-unit cost would not balance.
+    """
+    if total:
+        per_unit = _exact_quotient(number, units)
+        if per_unit is None:
+            cost = "{{" + f"{format(number, 'f')} {currency}" + "}}"
+            return f"For a purchase, record the total cost: {shlex.quote(f'{bought} {cost}')}."
+        number = per_unit
+    cost = "{" + f"{format(number, 'f')} {currency}" + "}"
+    return f"For a purchase, record the cost per unit: {shlex.quote(f'{bought} {cost}')}."
+
+
+def _cost_terms(cost: Any, units: Any, date: datetime.date | None = None) -> tuple[Any, ...]:
+    """A cost's per-unit number, currency, date and label, each None where it leaves that part open.
+
+    A total is spread over the units as booking does, and a lot without a
+    date takes `date`, its transaction's, as booking dates a new lot.
+    """
+    number = getattr(cost, "number", getattr(cost, "number_per", None))
+    total = getattr(cost, "number_total", None)
+    count = getattr(units, "number", None)
+    if isinstance(total, Decimal) and isinstance(count, Decimal) and count:
+        number = ((number if isinstance(number, Decimal) else Decimal(0)) * abs(count) + total) / abs(count)
+    terms = (number, getattr(cost, "currency", None), getattr(cost, "date", None) or date, getattr(cost, "label", None))
+    return tuple(term if isinstance(term, Decimal | str | datetime.date) and term != "" else None for term in terms)
+
+
+def _lot_matches(wanted: tuple[Any, ...], held: tuple[Any, ...]) -> bool:
+    """Whether a lot can be the one a sale's cost names: every part both name agrees."""
+    return all(part is None or other is None or part == other for part, other in zip(wanted, held, strict=True))
+
+
+def _collapse_repeats(records: list[_ErrorRecord]) -> list[str]:
+    """One line per distinct problem, naming the other lines it occurs on.
+
+    A single unopened account referenced by forty imported rows is one thing to
+    fix, and forty identical paragraphs bury the hint that says how.
+
+    Upstream can also report one problem twice for the same line (an unknown
+    account on a balance, an inactive pad source), sometimes with different
+    hints attached. Those are one record, line or no line, carrying every hint
+    either had — otherwise the output names the line as "1 more line" of
+    itself, or prints the same paragraph twice.
+
+    The repeats can sit in other included files. A bare number reads as a line
+    of the file the message names, so an occurrence elsewhere carries its own
+    file (w5/146).
+
+    Only records that say the same thing past their location are one problem:
+    a note and a transaction naming one inactive account are told to correct
+    different directives, and folding one into the other's paragraph printed
+    the first one's remedy for both (w1/281).
+    """
+    distinct: dict[tuple[str, str, int | None, Path], _ErrorRecord] = {}
+    for record in records:
+        same = distinct.get((record.kind, record.message, record.lineno, record.source))
+        if same is None:
+            distinct[(record.kind, record.message, record.lineno, record.source)] = _ErrorRecord(
+                record.kind, record.message, record.lineno, list(record.hints), record.source
+            )
+        else:
+            same.hints.extend(hint for hint in record.hints if hint not in same.hints)
+    order: list[tuple[str, str, tuple[str, ...]]] = []
+    grouped: dict[tuple[str, str, tuple[str, ...]], list[_ErrorRecord]] = {}
+    for record in distinct.values():
+        key = (record.kind, _unlocated(record), tuple(record.hints))
+        if key not in grouped:
+            grouped[key] = []
+            order.append(key)
+        grouped[key].append(record)
+    messages = []
+    for key in order:
+        occurrences = grouped[key]
+        message = occurrences[0].message
+        first = occurrences[0].source
+        others = [
+            str(record.lineno) if record.source == first else f"{record.source}:{record.lineno}"
+            for record in occurrences[1:]
+            if record.lineno is not None
+        ]
+        if len(others) == len(occurrences) - 1 and others:
+            plural = "" if len(others) == 1 else "s"
+            message += f" Same problem on {len(others)} more line{plural}: {', '.join(others)}."
+        messages.append(message)
+        messages.extend(occurrences[0].hints)
+    return [escape_format_characters(message) for message in messages]
+
+
+def _unlocated(record: _ErrorRecord) -> str:
+    """The record's text after the location it starts with: what it says, wherever it is."""
+    for prefix in (f"{record.source}:{record.lineno}: ", "Proposed append (not written): "):
+        if record.message.startswith(prefix):
+            return record.message[len(prefix) :]
+    return record.message
+
+
+def _in_line_order(errors: list[Any]) -> list[Any]:
+    """The errors, each run reported at one line sorted by its message.
+
+    Upstream reports one entry's inactive accounts by iterating a set, so
+    those errors arrive in an order the hash seed picks, and with them which
+    pad error carries the pad hint. Identical runs printed different refusals
+    (w1/281). Errors on different lines keep their order.
+    """
+
+    def line(error: Any) -> tuple[Any, Any]:
+        source = getattr(error, "source", None) or {}
+        return source.get("filename"), source.get("lineno")
+
+    ordered: list[Any] = []
+    for _, run in itertools.groupby(errors, key=line):
+        ordered.extend(sorted(run, key=lambda error: str(getattr(error, "message", error))))
+    return ordered
+
+
+#: How far `including_roots` looks: the leaf's directory and this many above it.
+_INCLUDER_LEVELS = 4
+#: Distinct qualifying closures inspected during one root-resolution request.
+_INCLUDER_CANDIDATES = 64
+_INCLUDER_MAX_BYTES = 16 * 1024 * 1024
+_INCLUDER_WORK = 8192
+_INCLUDER_READS = 128
+_INCLUDER_TOTAL_BYTES = 64 * 1024 * 1024
+
+
+class IncompleteRootSearch(UsageError):
+    """Discovery stopped before it could prove the ledger's validation scope."""
+
+
+@dataclass
+class _IncluderBudget:
+    target: Path
+    work: int = 0
+    bytes_read: int = 0
+    contents: dict[Path, bytes] = field(default_factory=dict)
+    stats: dict[Path, os.stat_result] = field(default_factory=dict)
+    listings: dict[Path, tuple[Path, ...]] = field(default_factory=dict)
+    snapshots: dict[Path, LedgerSnapshot] = field(default_factory=dict)
+    candidates: set[Path] = field(default_factory=set)
+    probes: set[Path] = field(default_factory=set)
+    own: set[tuple[int, int]] | None = None
+
+    def incomplete(self, reason: str) -> IncompleteRootSearch:
+        return IncompleteRootSearch(
+            f"Automatic root discovery for {self.target} is incomplete: {reason}. Nothing was written. "
+            "Select the governing root explicitly and the destination with --into: "
+            f"bea --file ROOT <command> --into {shlex.quote(str(self.target))}."
+        )
+
+    def spend(self) -> None:
+        self.work += 1
+        if self.work > _INCLUDER_WORK:
+            raise self.incomplete(f"the {_INCLUDER_WORK}-operation filesystem search budget was exhausted")
+
+    def glob_work(self) -> None:
+        # Native glob repeats the preflight's walk. Reserve both passes on
+        # the checked tree; this is a work bound, not a filesystem I/O timeout.
+        self.spend()
+        self.spend()
+
+    def glob_cycle(self) -> None:
+        # check_glob stops ancestor cycles, while native recursive glob does
+        # not. Discovery cannot safely run that unbounded second traversal.
+        raise self.incomplete("a recursive include glob follows a directory cycle")
+
+    def stat(self, path: Path) -> os.stat_result:
+        if path not in self.stats:
+            self.spend()
+            self.stats[path] = path.stat()
+        return self.stats[path]
+
+    def entries(self, directory: Path) -> tuple[Path, ...]:
+        if directory not in self.listings:
+            self.spend()
+            found = []
+            with os.scandir(directory) as scanned:
+                for entry in scanned:
+                    self.spend()
+                    found.append(Path(entry.path))
+            self.listings[directory] = tuple(sorted(found))
+        return self.listings[directory]
+
+    def read(self, path: Path, *, probe: bool = False) -> bytes:
+        """A file's bytes, read once; `probe` counts it against the nearby-file read budget.
+
+        Only a probe — opening a nearby file to see whether it includes the
+        target — counts: a candidate's closure is bounded by the work and byte
+        budgets. With the closure counted too, a write named on one month file
+        of a root holding more than 128 of them was refused (w1/424).
+        """
+        if path not in self.contents:
+            status = self.stat(path)
+            remaining = min(_INCLUDER_MAX_BYTES, _INCLUDER_TOTAL_BYTES - self.bytes_read)
+            if (
+                probe and path not in self.probes and len(self.probes) >= _INCLUDER_READS
+            ) or status.st_size > remaining:
+                raise self.incomplete("the ledger-file read/byte search budget was exhausted")
+            if probe:
+                self.probes.add(path)
+            self.spend()
+            with path.open("rb") as stream:
+                content = stream.read(remaining + 1)
+            if len(content) > remaining:
+                raise self.incomplete("a ledger grew beyond the file/byte search budget")
+            self.contents[path] = content
+            self.bytes_read += len(content)
+        return self.contents[path]
+
+    def capture(self, path: Path) -> LedgerSnapshot:
+        path = Path(os.path.abspath(path))
+        if path not in self.snapshots:
+            self.snapshots[path] = LedgerSnapshot.capture(path, discovery=self)
+        return self.snapshots[path]
+
+    def own_closure(self) -> set[tuple[int, int]]:
+        """The files the target loads itself, by identity: none of them can be its includer.
+
+        One that included the target back would be a `Duplicate include`. Read
+        as nearby candidates, a root's own month files spent the read budget:
+        once more than 128 sat beside it, every plain write was refused, and a
+        read's errors were replaced by that refusal (w1/424). The closure is
+        the ledger the command loads anyway, so it is read outside the budget,
+        and its bytes serve the candidates that include it.
+        """
+        if self.own is None:
+            self.own = set()
+            try:
+                snapshot = LedgerSnapshot.capture(self.target)
+            except (OSError, UsageError, ValueError):
+                # The command's own load reports it; nothing is skipped.
+                return self.own
+            self.snapshots.setdefault(snapshot.root, snapshot)
+            for path, status in snapshot.stats.items():
+                if status is not None:
+                    self.stats.setdefault(path, status)
+                    self.own.add((status.st_dev, status.st_ino))
+            for path, content in snapshot.contents.items():
+                self.contents.setdefault(path, content)
+        return self.own
+
+    def candidate(self, path: Path) -> None:
+        if path not in self.candidates:
+            if len(self.candidates) >= _INCLUDER_CANDIDATES:
+                raise self.incomplete(f"the {_INCLUDER_CANDIDATES}-candidate search budget was exhausted")
+            self.candidates.add(path)
+
+    def same_file(self, left: Path, right: Path) -> bool:
+        try:
+            a, b = self.stat(left), self.stat(right)
+        except OSError:
+            return False
+        return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+_INCLUDER_SEARCH: ContextVar[_IncluderBudget | None] = ContextVar("includer_search", default=None)
+
+
+@contextmanager
+def _includer_search(file: Path) -> Iterator[_IncluderBudget]:
+    current = _INCLUDER_SEARCH.get()
+    if current is not None:
+        yield current
+        return
+    budget = _IncluderBudget(file.resolve())
+    token = _INCLUDER_SEARCH.set(budget)
+    try:
+        yield budget
+    finally:
+        _INCLUDER_SEARCH.reset(token)
+
+
+def including_roots(file: Path) -> Iterator[Path]:
+    """Every nearby ledger that includes `file`, nearest directory first.
+
+    The leaf's directory and a few above it are searched, with their immediate
+    subdirectories for a `../shared/x.bean` include. Candidate closures and all
+    preparatory filesystem work share bounded discovery budgets; exhaustion
+    cannot establish that the file has no including root.
+    """
+    return _scan_includers(file)
+
+
+def _scan_includers(file: Path) -> Iterator[Path]:
+    """Yield each nearby includer, refusing when the search is incomplete."""
+    with _includer_search(file) as budget:
+        target = file.resolve()
+        directories: list[Path] = []
+        for level, directory in enumerate([target.parent, *target.parent.parents]):
+            if level >= _INCLUDER_LEVELS:
+                break
+            directories.append(directory)
+            budget.spend()
+            if (directory / ".git").exists():
+                break
+        near: list[Path] = []
+        for directory in directories:
+            near.append(directory)
+            try:
+                near.extend(
+                    child
+                    for child in budget.entries(directory)
+                    if not child.name.startswith(".") and stat.S_ISDIR(budget.stat(child).st_mode)
+                )
+            except OSError:
+                continue
+        name = target.name.casefold().encode()
+        own = budget.own_closure() if target == budget.target else set()
+        for directory in dict.fromkeys(near):
+            try:
+                entries = budget.entries(directory)
+            except OSError:
+                continue
+            # Retain native suffix ordering and case-insensitive recognition.
+            files = [path for suffix in (".bean", ".beancount") for path in entries if path.suffix.lower() == suffix]
+            for candidate in files:
+                try:
+                    info = budget.stat(candidate)
+                    # Never open a FIFO or device during discovery.
+                    if (
+                        not stat.S_ISREG(info.st_mode)
+                        or (info.st_dev, info.st_ino) in own
+                        or budget.same_file(candidate, target)
+                    ):
+                        continue
+                    text = budget.read(candidate, probe=True)
+                except OSError:
+                    continue
+                # A glob, or an encrypted member whose own includes only its
+                # plaintext names (w1/512), may reach the file under no name.
+                if b"include" not in text or (
+                    name not in text.lower()
+                    and not any(c in text for c in (b"*", b"?", b"["))
+                    and not any(suffix in text.lower() for suffix in (b".gpg", b".asc"))
+                ):
+                    continue
+                resolved = candidate.resolve()
+                budget.candidate(resolved)
+                try:
+                    included = budget.capture(resolved).contents
+                except IncompleteRootSearch:
+                    raise
+                except (OSError, UsageError, ValueError):
+                    continue
+                if any(budget.same_file(path, target) for path in included if not budget.same_file(path, candidate)):
+                    yield resolved
+
+
+def _same_file(left: Path, right: Path) -> bool:
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        return False
+
+
+def defining_roots(file: Path) -> list[Path]:
+    """The highest includers that define what `file` reads, one per distinct root; empty for a root.
+
+    Each step up must define what the file below it reads, and the first
+    overlay ends the climb: climbing past the nearest includer to the topmost
+    one put a leaf under a working ledger below a forecast overlay through the
+    overlay, whose forecast entries then counted (w5/774). A step that defines
+    nothing is a pass-through intermediate, which the climb continues past to
+    the root above it (w5/346), unless it is an overlay (`_overlays`). A year
+    index adds its other month files, which is not what an overlay adds; judged
+    one, a write on a month was checked against that month alone (w1/375,
+    w1/377). A climb that comes back to a file it already passed (an include
+    cycle) has no other root to name: the hint told the user to run the
+    command they had just run (w5/566).
+
+    Every step branches over all of its nearest includers, not the leaf's
+    alone (w5/775, w5/933). Following only the first includer of a year index
+    that two roots, or a root and a forecast view over it, both include, the
+    file that sorted first judged a write on a month file: a true balance was
+    refused and a false one written with exit 0 (w1/384). A branch that climbs
+    to no defining step adds nothing, so a root stays the answer unless a
+    branch above it reaches a higher one.
+    """
+    with _includer_search(file) as budget:
+        includers: dict[Path, list[Path]] = {}
+
+        def above(current: Path, seen: frozenset[Path]) -> list[Path]:
+            key = current.resolve()
+            if key not in includers:
+                includers[key] = _nearest_includers(current)
+            tops: list[Path] = []
+            for includer in includers[key]:
+                step = includer.resolve()
+                if step in seen:
+                    continue
+                try:
+                    around = budget.capture(includer).contents
+                    own = budget.capture(current).contents
+                except IncompleteRootSearch:
+                    raise
+                except Exception:  # noqa: BLE001 - unreadable here is reported by the load itself
+                    continue
+                if _defines_in(around, own):
+                    found = above(includer, seen | {step}) or [includer]
+                elif _overlays(around, own):
+                    continue
+                else:
+                    found = above(includer, seen | {step})
+                for top in found:
+                    if not any(_same_file(top, known) for known in tops):
+                        tops.append(top)
+            return tops
+
+        return above(file, frozenset({file.resolve()}))
+
+
+#: What the loader reads at the start of a line: a file's UTF-8 BOM, and a date
+#: of any digit count (`2024-1-1`), which may touch its directive (`2024-01-01open`).
+#: Matching only `\d{2}` and a space hid a root's opens from the leaf (w5/934).
+_BOM = rb"^(?:\xef\xbb\xbf)?"
+_DATE = _BOM + rb"\d{4}[-/]\d+[-/]\d+"
+#: An account opened outside the file's own closure: a per-year file reads
+#: the accounts its root opens.
+_OPEN_LINE = re.compile(_DATE + rb"[ \t]*open[ \t]", re.MULTILINE)
+#: Option and plugin names, to tell a repeated setting from a new definition. The string may
+#: touch its keyword (`option"operating_currency""USD"`), as the lexer allows (w5/988).
+_OPTION_NAME = re.compile(_BOM + rb'option[ \t]*"([a-z_]+)"', re.MULTILINE)
+_PLUGIN_NAME = re.compile(_BOM + rb'plugin(?:[ \t]*"([^"]+)"|[ \t]+([A-Za-z_][\w.]*))', re.MULTILINE)
+#: Options that never define what a file reads.
+_REPEATED_OK = {b"title", b"render_commas"}
+#: Accounts the closure opens, and accounts its entries post to. A name may
+#: start with and contain non-ASCII letters (`Áctivos:Cash`).
+_OPEN_ACCOUNT = re.compile(_DATE + rb"[ \t]*open[ \t]+(\S+)", re.MULTILINE)
+_POSTED_ACCOUNT = re.compile(
+    # A posting flag may precede the account: a symbol (`*`, `!`, `&`, `#`, `?`, `%`), glued or spaced, or a
+    # capital letter (`P`) and a space (w5/989).
+    rb"^[ \t]+(?:[*!&#?%][ \t]*|[A-Z][ \t]+)?([A-Z\x80-\xff][A-Za-z0-9_\x80-\xff-]*(?::[^:\s]+)+)(?=[ \t]|$)",
+    re.MULTILINE,
+)
+_DIRECTIVE_ACCOUNT = re.compile(_DATE + rb"[ \t]*(?:balance|note|document|close)[ \t]+(\S+)", re.MULTILINE)
+_PAD_ACCOUNTS = re.compile(_DATE + rb"[ \t]*pad[ \t]+(\S+)[ \t]+(\S+)", re.MULTILINE)
+
+
+def _named_accounts(content: bytes) -> list[bytes]:
+    """The accounts a file's entries post to, or name in a balance, note, document, close or pad."""
+    named = list(_POSTED_ACCOUNT.findall(content))
+    named.extend(_DIRECTIVE_ACCOUNT.findall(content))
+    for first, second in _PAD_ACCOUNTS.findall(content):
+        named.extend((first, second))
+    return named
+
+
+def _opened_accounts(closure: dict[Path, bytes]) -> set[bytes]:
+    return {account for content in closure.values() for account in _OPEN_ACCOUNT.findall(content)}
+
+
+def _posts_unopened(own: dict[Path, bytes]) -> bool:
+    """Whether the closure posts to an account it never opens, needing a plugin's opens."""
+    opened = _opened_accounts(own)
+    return any(account not in opened for content in own.values() for account in _named_accounts(content))
+
+
+def _defines_in(around: dict[Path, bytes], own: dict[Path, bytes]) -> bool:
+    """Whether the files around a closure define what it reads, which makes the closure their leaf.
+
+    A per-year file reads the accounts its root opens. A working ledger that a
+    Fava or forecast overlay includes reads nothing from the overlay, which
+    only adds to it: taken for its root, the overlay's forecast entries
+    counted in validation and dedupe, a wrong balance was written and a real
+    bank row skipped as a duplicate (w5/578). Only what the closure needs
+    counts: an option or plugin it already sets is a repeat, not a
+    definition, and a plugin counts only when it posts to an account it never
+    opens (w5/774).
+    """
+    extra = [content for path, content in around.items() if path not in own]
+    if any(_OPEN_LINE.search(content) for content in extra):
+        return True
+    own_options = {name for content in own.values() for name in _OPTION_NAME.findall(content)}
+    for content in extra:
+        if any(name not in _REPEATED_OK and name not in own_options for name in _OPTION_NAME.findall(content)):
+            return True
+    own_plugins = {quoted or bare for content in own.values() for quoted, bare in _PLUGIN_NAME.findall(content)}
+    for content in extra:
+        fresh = {
+            quoted or bare for quoted, bare in _PLUGIN_NAME.findall(content) if (quoted or bare) not in own_plugins
+        }
+        if fresh and _posts_unopened(own):
+            return True
+    return False
+
+
+def _overlays(around: dict[Path, bytes], own: dict[Path, bytes]) -> bool:
+    """Whether an includer that defines nothing for `own` is an overlay on it, which ends the climb.
+
+    A Fava or forecast overlay is a ledger of its own that adds to the working
+    ledger it includes. It loads without a root above: a closure posting to an
+    account it never opens, with no plugin that could open it, cannot, so a
+    year index whose month files post to the root's accounts is no overlay
+    (w1/375). And what it adds extends the ledger below: a plugin, or an entry
+    naming an account that ledger opens (any account, when a plugin there could
+    open it). A year index adds its other months instead, whose entries name
+    the root's accounts or, for prices, events and commodities, none at all.
+    Counting any dated line, an empty month file beside a sibling of prices
+    took its index for an overlay: a conflicting price landed, and the
+    unknown-account remedy wrote a duplicate open (w1/377).
+    """
+    if _posts_unopened(around) and not any(_PLUGIN_NAME.search(content) for content in around.values()):
+        return False
+    opened = _opened_accounts(own)
+    any_account = any(_PLUGIN_NAME.search(content) for content in own.values())
+    for path, content in around.items():
+        if path in own:
+            continue
+        if _PLUGIN_NAME.search(content):
+            return True
+        named = _named_accounts(content)
+        if any(account in opened for account in named) or (any_account and named):
+            return True
+    return False
+
+
+def root_read_hint(file: Path) -> str | None:
+    """For a read that failed on an included leaf: the root to read instead, or None.
+
+    `check` and the reads refused a per-year file with `Pass --allow-errors`,
+    which answers for part of the ledger, never naming the root that loads
+    the accounts it uses (w5/348). A file that reads nothing from its
+    includer is no leaf (w5/578). Under more than one root it names them
+    all, never one picked by file-name order (w1/384). A search that cannot
+    finish only says so: raised, its refusal replaced the read's own errors
+    and exit code, and told a read that nothing was written (w1/424).
+    """
+    try:
+        roots = defining_roots(file)
+    except IncompleteRootSearch:
+        return (
+            f"The search for a root ledger that includes {file.name} did not finish; if one does, run with "
+            "--file and that root to read the whole ledger."
+        )
+    if not roots:
+        return None
+    if len(roots) > 1:
+        listed = ", ".join(str(root) for root in roots)
+        return (
+            f"{file.name} is included by more than one root ledger: {listed}; on its own it lacks the accounts "
+            f"and options a root provides. Run with --file and the root you mean, such as "
+            f"--file {shlex.quote(str(roots[0]))}, to read the whole ledger."
+        )
+    return (
+        f"{file.name} is included by {roots[0]}; on its own it lacks the accounts and options that root provides. "
+        f"Run with --file {shlex.quote(str(roots[0]))} to read the whole ledger."
+    )
+
+
+def _nearest_includers(file: Path) -> list[Path]:
+    """The ledgers that include `file` and include no other such ledger.
+
+    The scan yields every ancestor in the include closure. A ledger that also
+    includes another includer of the leaf, like a forecast view over the
+    working ledger, is reached by climbing from that includer, where the
+    overlay rule applies. Started on its own, its closure held the working
+    ledger's opens, so it passed for a second defining root and the write was
+    refused as ambiguous (w5/933). Two includers neither of which reaches the
+    other are still two roots.
+    """
+    with _includer_search(file) as budget:
+        found = list(including_roots(file))
+        if len(found) < 2:
+            return found
+        closures: dict[Path, set[Path]] = {}
+        for candidate in found:
+            try:
+                closures[candidate] = {path.resolve() for path in budget.capture(candidate).contents}
+            except IncompleteRootSearch:
+                raise
+            except Exception:  # noqa: BLE001 - unreadable here is reported by the load itself
+                closures[candidate] = set()
+        nearest = [
+            candidate
+            for candidate in found
+            if not any(other != candidate and other.resolve() in closures[candidate] for other in found)
+        ]
+        # An include cycle makes each the other's ancestor: keep them all.
+        return nearest or found
+
+
+def write_through_root(file: Path, into: Path | None) -> tuple[Path, Path | None, str | None]:
+    """The root and `--into` a write aimed at an included leaf is validated through, and the note saying so.
+
+    A write with `--file` on a leaf validated that file alone: every account
+    the root opens looked unknown, a remedy said to `add open` one again, and
+    following it wrote a duplicate `open` with exit 0 that broke the whole
+    ledger; a balance or a close could contradict the root, and import
+    dedupe missed rows booked there (w5/343, w5/346). The write still lands
+    in the leaf, checked against the ledger that loads it — the `--into`
+    recipe, applied rather than printed.
+
+    The note is the caller's to report in its answer: printed here, it
+    reached a person but never `--json` (w5/613).
+    """
+    with _includer_search(file):
+        if into is not None:
+            return file, into, None
+        # The nearest includer may itself be included: a leaf under `sub/extra.bean`
+        # was checked against `extra.bean` alone, and the root's own entries —
+        # what a balance or a close contradicts, what import dedupes against —
+        # stayed out of the check (w5/346). Climb past pass-through intermediates
+        # to the highest defining root, stopping below an overlay (w5/774).
+        tops = defining_roots(file)
+        if len(tops) > 1:
+            # Judged against whichever sorts first, a true balance was refused
+            # and a false one written; the refusal never said which root
+            # judged it. Ask instead (w5/775), whether the roots include the
+            # leaf directly or through a shared year index (w1/384).
+            # Both values are quoted as the read-side hints quote them: a root
+            # under `My Books/` split into two words when copied (w1/387).
+            listed = ", ".join(str(top) for top in tops)
+            into_example = os.path.relpath(file.resolve(), tops[0].parent)
+            raise UsageError(
+                f"{file.name} is included by more than one root ledger: {listed}. Say which ledger "
+                f"to check the write against: bea --file {shlex.quote(str(tops[0]))} <command> "
+                f"--into {shlex.quote(into_example)}."
+            )
+        if not tops:
+            return file, into, None
+        root = tops[0]
+        redirect = (
+            f"{file.name} is included by {root}; the write goes to {file.name} "
+            "and is checked against that whole ledger."
+        )
+        return root, Path(os.path.relpath(file.resolve(), root.parent)), redirect
+
+
+def root_ledger_hints(file: Path) -> list[str]:
+    """The `--into` recipe when the invoked entry file is an included leaf.
+
+    It names the root a write through the leaf is checked against. Judging
+    only the nearest includer, a month file under a year index got no recipe
+    at all (w1/375). Under more than one root it gives the recipe for each,
+    never one root picked by file-name order (w1/384). They annotate a write
+    already refused, so a search that cannot finish adds none instead of
+    replacing that refusal (w1/424).
+    """
+    with _includer_search(file):
+        try:
+            roots = defining_roots(file)
+        except IncompleteRootSearch:
+            return []
+        if not roots:
+            return []
+        recipes = " or ".join(
+            f"bea --file {shlex.quote(str(root))} <command> "
+            f"--into {shlex.quote(os.path.relpath(file.resolve(), root.parent))}"
+            for root in roots
+        )
+        if len(roots) > 1:
+            listed = ", ".join(str(root) for root in roots)
+            return [
+                f"{file.name} is included by more than one root ledger: {listed}; on its own it lacks the "
+                f"accounts and options a root provides. Run against the root you mean and pick the destination "
+                f"with --into: {recipes}."
+            ]
+        return [
+            f"{file.name} is included by {roots[0]}; on its own it lacks the accounts and options that root "
+            f"provides. Run against the root and pick the destination with --into: {recipes}."
+        ]
+
+
+def _normal_form(text: str) -> str:
+    """Name the normalization `text` is in, for a message that has to tell two apart."""
+    for form in ("NFC", "NFD"):
+        if unicodedata.is_normalized(form, text):
+            return form
+    return "a mixed form"
+
+
+def unknown_account_is_normalization(account: str, accounts: Iterable[str]) -> str | None:
+    """Explain an open account that differs from `account` only in normalization.
+
+    `difflib` compares code points, so the NFC and NFD spellings of one name
+    score far above its cutoff and come back as a close match — a suggestion
+    that renders exactly like the name it is suggested for, which tells the
+    reader nothing and sends them looking for a typo that is not there.
+
+    This is not a near miss at all: the account is already open, spelled with
+    different code points. Both the suggestion and the `bea add open` advice
+    are wrong for it — following the latter opens a second account that looks
+    identical to the first — so this replaces them rather than joining them.
+    The two forms are quoted as escapes because that is the only way to show a
+    difference the terminal renders away.
+    """
+    for candidate in accounts:
+        if candidate == account or unicodedata.normalize("NFC", candidate) != unicodedata.normalize("NFC", account):
+            continue
+        return (
+            f" The ledger already opens this account, spelled in a different Unicode normalization: it has "
+            f"{ascii(candidate)} ({_normal_form(candidate)}) where you wrote {ascii(account)} "
+            f"({_normal_form(account)}). Both render identically, so this is not a typo: copy the name from the "
+            f"ledger, or re-open the account in the form you type. Creating it with bea add open would add a "
+            f"second account indistinguishable from the first."
+        )
+    return None
+
+
+_PROSE_RE = re.compile(r'"(?:[^"\\]|\\.)*"|;[^\n]*|^\*[^\n]*', re.MULTILINE)
+"""String literals, `;` comments, and org-mode `*` heading lines: text that names no account."""
+
+
+def _account_tokens(text: str) -> set[str]:
+    """Non-ASCII tokens shaped like an account name, outside strings and comments."""
+    return {token for token in _PROSE_RE.sub(" ", text).split() if ":" in token.strip(":") and not token.isascii()}
+
+
+def respelled_account_notes(texts: Iterable[str], snapshot: LedgerSnapshot) -> list[str]:
+    """Say when new text spells an account in another normalization than the ledger does.
+
+    `bea` reads the NFC and NFD spellings of one name as one account, and the
+    writer emits NFC, so the write is valid here. Stock Beancount compares
+    code points: on a ledger that spells the account NFD, the new NFC line
+    refers to an account nobody opened, and `bean-check` fails on a file it
+    passed before the write (w5/199). Existing bytes are never renormalized
+    as a side effect, so the caller is told instead.
+
+    The snapshot is the ledger before the write, so every such write is
+    reported, not only the first one.
+    """
+    new = {token for text in texts for token in _account_tokens(text)}
+    if not new:
+        return []
+    used: set[str] = set()
+    for content in snapshot.contents.values():
+        if not content.isascii():
+            used |= _account_tokens(content.decode("utf-8", errors="ignore"))
+    notes = []
+    for account in sorted(new):
+        canonical = unicodedata.normalize("NFC", account)
+        other = next(
+            (name for name in sorted(used) if name != account and unicodedata.normalize("NFC", name) == canonical),
+            None,
+        )
+        if other is not None:
+            notes.append(
+                f"The new directive spells {canonical} as {ascii(account)} ({_normal_form(account)}) where the "
+                f"ledger has {ascii(other)} ({_normal_form(other)}). bea reads both as one account, but other "
+                f"Beancount tools such as bean-check read two and report the new line as an unknown account. "
+                f"Re-save the ledger in Unicode NFC to keep it valid for them."
+            )
+    return notes
+
+
+def validate_candidate(
+    candidate: Path,
+    file: Path,
+    *,
+    allow_errors: bool = False,
+    snapshot: LedgerSnapshot | None = None,
+    stages_pad: bool = False,
+    stages_open: bool = False,
+    pad_from: bool = False,
+    pad_date_explicit: bool = False,
+    operating_defaults: dict[int, list[str] | None] | None = None,
+    inspect: Callable[[list[Any], dict[Path, Path]], None] | None = None,
+    also: Mapping[Path, Path] | None = None,
+    appended_costs: bool = False,
+    appended_prices: bool = False,
+    appended_fills: bool = False,
+) -> list[str]:
+    """Refuse a candidate that fails validation, naming what it would break.
+
+    `also` stages other files' candidates beside this one (see `staged`).
+
+    `appended_costs` says the candidate is `file` with text added at its end
+    that holds a cost, so every transaction past its original lines is the
+    write's own, and one of those whose posting booked at a cost in its own
+    commodity is refused (`SelfCostRejected`, w1/355), as is one with a `{}`
+    sale on an account under NONE booking that booked as a new short beside
+    the account's lots (`UncostedLegRejected`, w1/473). A rewrite moves
+    existing entries past those lines and keeps it off; an append with no
+    `{` cannot book a cost and pays for no walk of the entries.
+    `appended_prices` says the same of an append holding an `@`: one of its
+    transactions that sells units its account holds at cost for a price
+    alone, naming no lot, is refused with the sale form that reduces the lot
+    (w1/437), and one that buys more of them that way, naming no cost, with
+    the purchase form that records the price as the cost (w1/440); both are
+    `UncostedLegRejected`. `appended_fills` says the same of an append that
+    leaves a posting's amount for Beancount to fill: a leg it adds with
+    neither a cost nor a price, selling or buying units its account holds at
+    cost, that the filled leg balanced is refused the same way (w1/457).
+
+    `inspect` is handed the candidate's loaded entries, in the order every
+    read sees them, so a caller can judge the write against the ledger as it
+    would stand (which price wins a day) without loading it a second time,
+    with each staged copy's path mapped to the file it stands for.
+
+    `--allow-errors` tolerates errors the ledger already had — a failing
+    balance assertion stays failing — but nothing the write itself introduces:
+    a new unknown account, currency violation, or balance failure refuses the
+    write even with the flag, so an exit-0 write never leaves a ledger `check`
+    rejects for reasons absent before it. Three categories always refuse, flag
+    or no flag: syntax errors, pad references to unknown or inactive accounts,
+    and newly introduced errors. A syntax error is text the lexer or grammar
+    could not read; upstream's `ParserError` is not one — it is what a grammar
+    action says about text that did parse (an invalid option, a duplicate
+    metadata key, an unbalanced pushtag), so an existing one is tolerated like
+    any other and only a new one refuses (w5/200). The one carve-out is a
+    newly staged pad, whose `Unused Pad` the documented two-step
+    pad-then-balance flow needs:
+    `stages_pad` says the request appends nothing but pads, and only an unused
+    pad inside that appended text is exempt. Any other write that leaves a pad
+    unused — its own alongside a balance, or one that was valid before —
+    introduced an error like any other (w5/081). A newly staged `open` on a
+    ledger loading `nounused` is the same first half of a two-step: the plugin
+    reports the account until something uses it, and nothing can use it before
+    it is open. `stages_open` says the request appends nothing but opens, and
+    only an `Unused account` on one of those is exempt (w5/221). `pad_from`
+    says the pad is `add balance --pad-from`'s, not a directive the user wrote.
+    `operating_defaults` names the proposed postings whose currency is a guess
+    from the operating currency, so hints blame the guess instead of advising
+    an exchange never made (w5/804).
+    """
+    from beancount.core import interpolate
+    from beancount.core.data import Balance, Close, Commodity, Document, Open, Pad, Transaction
+    from beancount.core.flags import FLAG_PADDING
+    from beancount.plugins.unique_prices import UniquePricesError
+
+    from bea_engine import managed_load
+    from bea_engine.ledger.text import (
+        ledger_roots,
+        renamed_root_options,
+        reports_unused_accounts,
+        unknown_root_message,
+    )
+
+    # The staged copy has a private name, so the guard inside the load would
+    # name that; a `{filename}` cache pattern is about the ledger file itself.
+    refuse_cache_over_ledger(file, snapshot.contents if snapshot else [file], snapshot.patterns if snapshot else ())
+    # `file` is the write's destination; error locations come from the include
+    # closure and plugin lines of the ledger being loaded, which an `--into`
+    # file below the root cannot see (w1/275).
+    ledger = snapshot.root if snapshot else file
+    filenames = {candidate: file}
+    try:
+        if snapshot is None:
+            entries, errors, options = managed_load.load_file(candidate)
+            # `bea init` validates a candidate before the destination exists; treat
+            # a missing original as zero lines so creation still works.
+            original_lines = {file.resolve(): lexer_lines(file.read_bytes())} if file.exists() else {}
+        else:
+            with snapshot.staged(candidate, file, also) as (root, filenames):
+                try:
+                    entries, errors, options = managed_load.load_file(root)
+                except UsageError:
+                    # An encrypted member gpg cannot decrypt, named with the
+                    # file that includes it rather than its staged copy (w1/504).
+                    snapshot.refuse_undecryptable()
+                    raise
+            errors = [*errors, *snapshot.staged_include_errors(file)]
+            original_lines = {
+                path.resolve(): _member_lines(path, content) for path, content in snapshot.contents.items()
+            }
+    except InvalidOperation as exc:
+        # Booking quantizes an interpolated amount under the 28-digit decimal
+        # context and raises, instead of reporting, when it does not fit (w5/263).
+        raise UsageError(
+            "Beancount cannot load the ledger with this write: it has to calculate an amount wider than the "
+            "28 significant digits its arithmetic keeps, which happens when a posting's amount is left for it "
+            "to infer beside a number that wide. Give every posting an explicit amount, or use a number of at "
+            "most 28 significant digits. Nothing was written."
+        ) from exc
+    except PluginExited as exc:
+        raise _exit_refusal(exc, filenames) from None
+    if inspect is not None:
+        inspect(entries, filenames)
+    target = file.resolve()
+    existing_lines = len(original_lines.get(target, []))
+    if appended_costs:
+        if refused := _booked_self_costs(entries, filenames, target, existing_lines):
+            raise SelfCostRejected(refused)
+        # Judged before the load's errors are read: a sale booked ahead of its
+        # purchase broke the purchase, or failed to infer its own cost, and
+        # upstream's words for that blamed the wrong line (w1/402).
+        if early := _early_sales(entries, errors, filenames, candidate, target, existing_lines):
+            raise EarlySaleRejected(early, ledger)
+    type_errors = managed_load.data_type_errors(entries, options)
+    errors = _in_line_order([*errors, *type_errors])
+    original_line_counts = {path: len(lines) for path, lines in original_lines.items()}
+    # The error set before the write, matched so the same failure after the
+    # append reads as the same error. Appends land at end of file over
+    # verbatim existing bytes, so a pre-existing error keeps its file and
+    # line; anything unmatched in the after set is newly introduced. An
+    # update rewrites lines in place, so the directive it edits is judged as
+    # it would read (`_written_lines`), not as it did (w1/446).
+    tolerated: dict[int, int] = {}
+    before_entries: list[Any] = []
+    before_errors: list[Any] | None = None
+    existing_plugin_errors: dict[int, int] | None = None
+    written_lines: dict[Path, list[bytes]] | None = None
+
+    def _written_lines() -> dict[Path, list[bytes]]:
+        # Every file the write changes, as it would stand, read only when an
+        # error's anchor is about to excuse it.
+        nonlocal written_lines
+        if written_lines is None:
+            written_lines = {
+                path.resolve(): lexer_lines(stand_in.read_bytes())
+                for path, stand_in in {file: candidate, **(also or {})}.items()
+            }
+        return written_lines
+
+    located_lines: dict[Path, list[bytes]] | None = None
+
+    def _located_lines() -> dict[Path, list[bytes]]:
+        # Each file as an entry's line number reads it. An update that
+        # collapses a two-line narration moves every later line up, so a file
+        # it rewrites in place reads as written: read as it stood, the
+        # assertion below the edit sat on another line and was blamed on a
+        # plugin (w1/465). Every other file reads as it stood: an append keeps
+        # those lines where they were, and its own stay past the original end.
+        nonlocal located_lines
+        if located_lines is None:
+            written = _written_lines()
+            located_lines = {
+                **original_lines,
+                **{path: written[path] for path in _rewritten_in_place(original_lines, written)},
+            }
+        return located_lines
+
+    def _own_lifecycle_accounts() -> set[str]:
+        # Accounts this write itself opens or closes, walked only when an
+        # inactive-account error needs classifying: a valid ledger pays for
+        # no extra entries walk (w5/772).
+        return {
+            entry.account
+            for entry in entries
+            if isinstance(entry, Open | Close) and _proposed_entry(entry, filenames, original_lines)
+        }
+
+    if allow_errors:
+        before_entries, before_errors, _ = managed_load.load_file(ledger, snapshot=snapshot, check_types=True)
+        tolerated = _preexisting_errors(
+            errors, before_errors, filenames, original_lines, _own_lifecycle_accounts, _written_lines
+        )
+        existing_plugin_errors = tolerated
+    accounts = [entry.account for entry in entries if isinstance(entry, Open)]
+    on_disk_accounts: list[str] | None = None
+
+    def _accounts_for(on_disk: bool) -> list[str]:
+        # An error on a line already in the ledger is described by the ledger
+        # as it is: "Did you mean" named the refused write's own account, and
+        # "opened at" a line never written (w5/840).
+        nonlocal on_disk_accounts
+        if not on_disk:
+            return accounts
+        if on_disk_accounts is None:
+            on_disk_accounts = [
+                entry.account
+                for entry in entries
+                if isinstance(entry, Open) and not _proposed_entry(entry, filenames, original_lines)
+            ]
+        return on_disk_accounts
+
+    def _before_errors() -> list[Any]:
+        # The ledger as it stands, loaded once and shared by every
+        # new-vs-pre-existing judgment below: two baselines that disagreed
+        # would misclassify an error either way.
+        nonlocal before_entries, before_errors
+        if before_errors is None:
+            root = snapshot.root if snapshot else file
+            before_errors = []
+            if root.exists():
+                before_entries, before_errors, _ = managed_load.load_file(root, snapshot=snapshot, check_types=True)
+        return before_errors
+
+    # The assertions that held before the write, and the transactions the
+    # write adds or rewrites: what an assertion the write itself breaks is
+    # told instead of advice for writing a new one (w1/456).
+    held_assertions: set[tuple[Any, ...]] | None = None
+    changed_transactions: list[tuple[Any, bool, Any]] | None = None
+
+    def _breaks_held(balance: Any, location: str) -> str | None:
+        nonlocal held_assertions, changed_transactions
+        if held_assertions is None:
+            failing = {
+                _assertion_key(error.entry)
+                for error in _before_errors()
+                if isinstance(error.entry, Balance) and "Balance failed" in getattr(error, "message", "")
+            }
+            held_assertions = {_assertion_key(entry) for entry in before_entries if isinstance(entry, Balance)}
+            held_assertions -= failing
+        if _assertion_key(balance) not in held_assertions:
+            return None
+        if changed_transactions is None:
+            changed_transactions = _write_transactions(
+                entries, before_entries, filenames, original_lines, _written_lines()
+            )
+        return _broken_assertion_hint(balance, location, changed_transactions, filenames)
+
+    # What the per-error hints below look up, each built on first use and then
+    # shared (w5/124). One mis-dated `open` makes thousands of errors, and a
+    # pass over the whole ledger for each took a refusal from seconds to
+    # minutes.
+    account_suggestions: dict[str, str] = {}
+    lifecycles: dict[str, list[Any]] | None = None
+    declarations: dict[str, list[Any]] | None = None
+    closes_by_location: dict[tuple[Any, Any, Any], Any] | None = None
+    cost_holders: dict[str, set[int]] | None = None
+    first_inactive_dates: dict[str, Any] | None = None
+    last_inactive_dates: dict[str, Any] | None = None
+    pad_locations: set[tuple[Any, Any]] | None = None
+    source_line_counts: dict[Path, int] = {}
+
+    # Each account's postings at a cost, in load order, and its booking
+    # method: what a sale hint needs to name a lot `{}` cannot (w1/398).
+    lot_postings: dict[tuple[str, str], list[tuple[Any, Any]]] = {}
+    bookings: dict[str, Any] = {}
+
+    def _held_at_cost(entry: Any) -> set[str]:
+        # Commodities an entry other than `entry` holds at cost, so "held
+        # elsewhere" is a lookup over an index built once per load.
+        nonlocal cost_holders
+        if cost_holders is None:
+            cost_holders = {}
+            for prior in entries:
+                if isinstance(prior, Open):
+                    bookings[prior.account] = prior.booking
+                for posting in getattr(prior, "postings", []) or []:
+                    if posting.cost is not None and posting.units is not None:
+                        cost_holders.setdefault(posting.units.currency, set()).add(id(prior))
+                        lot_postings.setdefault((posting.account, posting.units.currency), []).append((prior, posting))
+        return {currency for currency, holders in cost_holders.items() if holders != {id(entry)}}
+
+    def _held_lots(entry: Any, posting: Any, currency: str | None) -> tuple[Any, list[Any], list[str]]:
+        # The sale's account's booking method, the lots of its commodity it
+        # holds at cost before `entry`, oldest first, and the cost currencies
+        # of the lots it holds besides. A sale priced in `currency` reduces
+        # only a lot costed in it: Beancount refuses a cost and a price in
+        # different currencies, and books `{}` at a price as a cost in the
+        # price's currency (w1/458). `entry` may be the write's own
+        # transaction as written, which stands where its booked copy loaded.
+        from beancount.core.inventory import Inventory
+        from beancount.core.position import Cost
+
+        _held_at_cost(entry)  # builds lot_postings and bookings
+        booking = bookings.get(posting.account) or options.get("booking_method")
+        inventory = Inventory()
+        place = (entry.meta.get("filename"), entry.meta.get("lineno"))
+        for prior, held in lot_postings.get((posting.account, posting.units.currency), ()):
+            if (
+                prior is entry
+                or prior.date > entry.date
+                or (prior.date == entry.date and (prior.meta.get("filename"), prior.meta.get("lineno")) == place)
+            ):
+                break
+            if isinstance(held.cost, Cost):
+                inventory.add_amount(held.units, held.cost)
+        lots = [lot for lot in inventory if lot.cost is not None and lot.units.number > 0]
+        others = sorted({lot.cost.currency for lot in lots if currency and lot.cost.currency != currency})
+        lots = [lot for lot in lots if lot.cost.currency not in others]
+        return booking, sorted(lots, key=lambda lot: lot.cost.date or datetime.date.min), others
+
+    def _sale_lots(entry: Any, posting: Any, currency: str | None) -> SaleLots:
+        # The lots a sale example reduces, each with the units it gives up.
+        # `{}` books against the only lot, the whole holding, or the lot
+        # FIFO-like booking picks. STRICT booking finds it ambiguous among
+        # several lots and NONE never accepts it, so those name a held lot, the
+        # oldest that covers the sale (w1/398). Where none covers it, STRICT
+        # refuses one lot asked for more than it holds ("Not enough lots"), so
+        # the sale takes one leg per lot, oldest first, until it is covered
+        # (w1/441). NONE accepts that one lot and opens a short at its cost and
+        # date for the excess, so it takes the same legs (w1/472). A sale
+        # larger than the holding keeps the oldest lot one leg can name: no
+        # split can cover it. Only lots costed in the sale's `currency` count;
+        # where the account holds none, no lot is named, only the currencies
+        # its lots are costed in (w1/458). A spec with no label matches every
+        # lot at its cost and date, labeled or not, so under STRICT an
+        # unlabeled lot that shares them with a labeled lot is named only with
+        # that group, whole, or after its labeled lots are sold (w1/463). NONE
+        # matches nothing by spec: a leg's cost, date and label reduce the one
+        # lot they key, so every lot is named alone.
+        from beancount.core.data import Booking
+        from beancount.utils.misc_utils import escape_string
+
+        def spec(lot: Any) -> str:
+            details = [f"{format(lot.cost.number, 'f')} {lot.cost.currency}"]
+            if lot.cost.date:
+                details.append(lot.cost.date.isoformat())
+            if lot.cost.label:
+                details.append(f'"{escape_string(lot.cost.label)}"')  # type: ignore[no-untyped-call]
+            return "{" + ", ".join(details) + "}"
+
+        sold = -posting.units.number
+        booking, lots, others = _held_lots(entry, posting, currency)
+        if not lots and others:
+            return [], others, False
+        if booking not in (Booking.STRICT, Booking.STRICT_WITH_SIZE, Booking.NONE):
+            return [(sold, "{}")], [], False
+        held = sum(lot.units.number for lot in lots)
+        if not lots or ((len(lots) == 1 or held == sold) and booking is not Booking.NONE):
+            return [(sold, "{}")], [], False
+        # The lots at each cost and date, oldest first, and the unlabeled one
+        # among them when they are several: under STRICT its spec matches them
+        # all. Inventory merges unlabeled lots of one cost, so there is at most one.
+        groups: dict[Any, list[Any]] = {}
+        for lot in lots:
+            groups.setdefault(lot.cost._replace(label=None), []).append(lot)
+        parts = [
+            (
+                group,
+                next((lot for lot in group if not lot.cost.label), None)
+                if len(group) > 1 and booking is not Booking.NONE
+                else None,
+            )
+            for group in groups.values()
+        ]
+        # What one leg can name, and whether it covers the sale: a lot its spec
+        # matches alone, or a group whole, which STRICT reduces only entirely.
+        named = []
+        for group, bare in parts:
+            named += [(lot.units.number >= sold, spec(lot)) for lot in group if lot is not bare]
+            if bare is not None:
+                named.append((sum(lot.units.number for lot in group) == sold, spec(bare)))
+        covering = next((name for covers, name in named if covers), None)
+        if covering is not None or held < sold:
+            return [(sold, covering or named[0][1])], [], False
+        # Whether one lot holds the sale, unlabeled beside a labeled lot.
+        hidden = any(lot.units.number >= sold for lot in lots)
+        legs = []
+        for group, bare in parts:
+            total = sum(lot.units.number for lot in group)
+            if bare is not None and sold >= total:
+                legs.append((total, spec(bare)))
+                sold -= total
+            else:
+                # Labeled lots first: sold whole, they leave the unlabeled lot
+                # the only one its spec matches.
+                for lot in sorted(group, key=lambda lot: lot is bare):
+                    taken = min(lot.units.number, sold)
+                    legs.append((taken, spec(lot)))
+                    sold -= taken
+                    if not sold:
+                        break
+            if not sold:
+                break
+        return legs, [], hidden
+
+    candidate_lines: list[bytes] | None = None
+
+    def _written_price(posting: Any) -> tuple[str, Decimal, str]:
+        # A leg's price as written, `@` or `@@`: a total stays a total, which
+        # its divided unit price, repeating or rounded, would not balance.
+        nonlocal candidate_lines
+        from bea_engine.amounts import split_total_price
+
+        path = Path(str((posting.meta or {}).get("filename", "")))
+        path = filenames.get(path, path).resolve()
+        lineno = (posting.meta or {}).get("lineno")
+        lines = original_lines.get(path, [])
+        if isinstance(lineno, int) and lineno > len(lines) and path == file.resolve():
+            if candidate_lines is None:
+                candidate_lines = lexer_lines(candidate.read_bytes())
+            lines = candidate_lines
+        if isinstance(lineno, int) and 0 < lineno <= len(lines):
+            total = split_total_price(lines[lineno - 1].decode("utf-8", errors="replace"))
+            if total is not None:
+                return "@@", total[0], total[1]
+        return "@", posting.price.number, posting.price.currency
+
+    def _uncosted_sale(entry: Any, posting: Any) -> tuple[str, str]:
+        # A leg selling units held at cost for a price alone, as written, and
+        # the sale form that reduces the lot at that price instead (w1/437).
+        sign, number, currency = _written_price(posting)
+        price = f"{sign} {format(number, 'f')} {currency}"
+        leg = f"{posting.account} {format(posting.units.number, 'f')} {posting.units.currency} {price}"
+        income = options.get("name_income", "Income")
+        return leg, _sale_hint(entry, [posting], partial(_sale_lots, entry), income=income, prices=[price])
+
+    def _uncosted_purchase(posting: Any) -> tuple[str, str]:
+        # A leg buying units held at cost for a price alone, as written, and
+        # the purchase form with that price as the cost instead (w1/440).
+        sign, number, currency = _written_price(posting)
+        bought = f"{posting.account} {format(posting.units.number, 'f')} {posting.units.currency}"
+        leg = f"{bought} {sign} {format(number, 'f')} {currency}"
+        return leg, _priced_purchase_hint(bought, posting.units.number, sign == "@@", number, currency)
+
+    def _filled_leg(entry: Any, posting: Any) -> tuple[str, str, str]:
+        # A leg with neither a cost nor a price whose units Beancount filled
+        # into a leg written without an amount, as written, what that did, and
+        # the sale form worked from the cash or the purchase form (w1/457).
+        from beancount.core.interpolate import compute_residual
+
+        filled = _filled_with(entry, posting)
+        units = posting.units
+        leg = f"{posting.account} {format(units.number, 'f')} {units.currency}"
+        # Booking quantizes what it fills (`3.000 VTI`); the leg's own number says it as written.
+        took = -units.number if filled.units.number == -units.number else filled.units.number
+        tail = (_FILLED_SALE if units.number < 0 else _FILLED_PURCHASE).format(
+            currency=units.currency,
+            account=posting.account,
+            filled=filled.account,
+            units=f"{format(took, 'f')} {units.currency}",
+        )
+        income = options.get("name_income", "Income")
+        currency = next(iter(options.get("operating_currency") or ()), None)
+        if units.number > 0:
+            stated = [other for other in entry.postings if not (other.meta or {}).get("__automatic__")]
+            return leg, tail, _purchase_hint([posting], compute_residual(stated), currency=currency)  # type: ignore[no-untyped-call]
+        # The leg Beancount filled is the gains leg when it is income, and
+        # otherwise the cash, which needs the proceeds written.
+        gains = filled.account.split(":", 1)[0] == income
+        hint = _sale_hint(
+            entry,
+            [posting],
+            partial(_sale_lots, entry),
+            income=income,
+            currency=currency,
+            gains=filled.account if gains else None,
+            cash=None if gains else filled.account,
+        )
+        return leg, tail, hint
+
+    targets: dict[str, bool] = {}
+
+    def _own(entry: Any) -> bool:
+        # Whether a loaded entry is one the write appends to `file`.
+        line = entry.meta.get("lineno")
+        if not isinstance(line, int) or line <= existing_lines:
+            return False
+        name = str(entry.meta.get("filename", ""))
+        if name not in targets:
+            targets[name] = filenames.get(Path(name), Path(name)).resolve() == target
+        return targets[name]
+
+    # The legs the write adds that book beside their account's lots, refused
+    # once every check below has named its own (w1/437, w1/457, w1/473).
+    uncosted: list[UncostedLeg] = []
+    if appended_prices or appended_fills:
+        assets = options.get("name_assets", "Assets")
+        booking_method = options.get("booking_method")
+        unbooked = _uncosted_legs(entries, _own, booking_method, assets) if appended_prices else []
+        priced = bool(unbooked)
+        if not unbooked and appended_fills:
+            unbooked = _uncosted_legs(entries, _own, booking_method, assets, filled=True)
+        if unbooked:
+            for entry, posting in unbooked:
+                # Booking may regroup the postings by currency; their lines keep the order they were written in.
+                order = sorted(
+                    {at for other in entry.postings if isinstance(at := (other.meta or {}).get("lineno"), int)}
+                )
+                sale = posting.units.number < 0
+                if priced:
+                    leg, hint = _uncosted_sale(entry, posting) if sale else _uncosted_purchase(posting)
+                    tail = (_UNCOSTED_SALE if sale else _UNCOSTED_PURCHASE).format(
+                        currency=posting.units.currency, account=posting.account
+                    )
+                else:
+                    leg, tail, hint = _filled_leg(entry, posting)
+                path = Path(str(entry.meta.get("filename", "")))
+                written = posting.meta["lineno"]
+                number = order.index(written) + 1
+                uncosted.append(UncostedLeg(leg, tail, hint, number, filenames.get(path, path), written, sale, priced))
+
+    def _short_origins(entry: Any, message: str) -> list[str]:
+        # A position no lot matches, where the account holds a short with no
+        # cost: name each priced sale that opened it beside a lot, and the
+        # form that would have reduced the lot instead (w1/437).
+        found = _NO_POSITION.search(message)
+        if found is None or not isinstance(entry, Transaction):
+            return []
+        account, currency = found["account"], found["currency"]
+        if not re.search(rf"(?:^|, )-[\d.,]+ {re.escape(currency)}(?=, |$)", found["held"]):
+            return []
+        origins = _uncosted_legs(
+            entries,
+            lambda prior: (
+                prior is not entry
+                and prior.date <= entry.date
+                and any(leg.account == account for leg in prior.postings)
+            ),
+            options.get("booking_method"),
+        )
+        hints = []
+        for prior, posting in origins:
+            if (
+                posting.account == account
+                and posting.units.currency == currency
+                and not _proposed_entry(prior, filenames, original_lines)
+            ):
+                leg, sale = _uncosted_sale(prior, posting)
+                hints.append(
+                    f"The {currency} short with no cost comes from {_location(posting, filenames)}, "
+                    f"{shlex.quote(leg)}: a price alone booked a new short beside the lot instead of reducing it. "
+                    f"Rewrite that leg there, then retry. {sale}"
+                )
+        return hints
+
+    def _empty_cost(posting: Any) -> bool:
+        # Whether a posting as written sells at `{}`: typed Decimal and str,
+        # that spec's number and currency are MISSING.
+        from beancount.core.number import MISSING
+        from beancount.core.position import CostSpec
+
+        cost = posting.cost
+        return (
+            isinstance(cost, CostSpec)
+            and getattr(cost, "number_per", None) is MISSING
+            and getattr(cost, "number_total", None) in (None, MISSING)
+            and getattr(cost, "currency", None) is MISSING
+            and cost.date is None
+            and cost.label is None
+            and isinstance(number := getattr(posting.units, "number", None), Decimal)
+            and number < 0
+        )
+
+    def _empty_cost_sale(entry: Any, posting: Any, gains: str | None = None) -> list[str]:
+        # A `{}` sale booking cannot place: the lot that covers it, or one leg
+        # per lot until it is covered, at the sale's own price (w1/441). STRICT
+        # finds it ambiguous among several lots; NONE never fills it from a
+        # lot at all (w1/472). A sale larger than the holding gets nothing,
+        # since no lot it could name would book. `gains` is a gains leg the
+        # sale states an amount for, which the form leaves without one.
+        from beancount.core.data import Booking
+
+        income = options.get("name_income", "Income")
+        unfilled = [
+            other.account for other in entry.postings if not isinstance(getattr(other.units, "number", None), Decimal)
+        ]
+        prices = []
+        currency = next(iter(options.get("operating_currency") or ()), None)
+        if posting.price is not None:
+            sign, total, currency = _written_price(posting)
+            prices = [f"{sign} {format(total, 'f')} {currency}"]
+        # Upstream matches `{}` only to lots costed in the price's
+        # currency, or with no price the proceeds' (w1/458).
+        costed_in = currency if prices else _sale_proceeds(entry, [posting], income, currency)[0]
+        booking, lots, others = _held_lots(entry, posting, costed_in)
+        if sum(lot.units.number for lot in lots) < -posting.units.number:
+            return []
+        legs = _sale_lots(entry, posting, costed_in)[0]
+        if all(lot == "{}" for _, lot in legs):
+            return []
+        gains = next((account for account in unfilled if account.split(":", 1)[0] == income), gains)
+        cash = next((account for account in unfilled if account.split(":", 1)[0] != income), None)
+        sale = _sale_hint(
+            entry,
+            [posting],
+            partial(_sale_lots, entry),
+            income=income,
+            currency=currency,
+            gains=gains,
+            cash=cash,
+            prices=prices,
+        )
+        held = f"{len(lots)} {posting.units.currency} lot{'' if len(lots) == 1 else 's'}"
+        if others:
+            held += f" at a cost in {costed_in}"
+        if booking is Booking.NONE:
+            return [
+                f"NONE booking never fills {{}} from a held lot, so a sale names the lot it reduces, and "
+                f"{posting.account} holds {held}. {sale}"
+            ]
+        matched = "an account's one lot or its whole holding"
+        if booking is Booking.STRICT_WITH_SIZE:
+            matched = "an account's one lot, its whole holding, or a lot of exactly the units sold"
+        return [f"{booking.name} booking matches {{}} only to {matched}, and {posting.account} holds {held}. {sale}"]
+
+    def _ambiguous_sale(entry: Any, message: str) -> list[str]:
+        # The `{}` sale strict booking found ambiguous, which upstream names
+        # by its units (w1/441).
+        found = _AMBIGUOUS_EMPTY_COST.search(message)
+        if found is None or not isinstance(entry, Transaction):
+            return []
+        number = Decimal(found["number"].replace(",", ""))
+        for posting in entry.postings:
+            if (
+                _empty_cost(posting)
+                and getattr(posting.units, "currency", None) == found["currency"]
+                and getattr(posting.units, "number", None) == number
+            ):
+                return _empty_cost_sale(entry, posting)
+        return []
+
+    # The write's own transactions as written, by their line in `file`,
+    # parsed on first use.
+    appended_transactions: dict[int, Any] | None = None
+
+    def _as_written(name: str) -> dict[int, Any]:
+        # Booking drops a currency group it cannot fill and fills the cost of
+        # one it can, so only the text says a cost was written `{}`. `name` is
+        # the path `file`'s loaded entries carry.
+        nonlocal appended_transactions
+        from beancount.parser import parser
+
+        if appended_transactions is None:
+            appended_transactions = {}
+            tail = b"\n".join(lexer_lines(candidate.read_bytes())[existing_lines:]).decode("utf-8", errors="replace")
+
+            def located(meta: Any) -> dict[str, Any]:
+                return {**(meta or {}), "filename": name, "lineno": existing_lines + int(meta["lineno"])}
+
+            for parsed in parser.parse_string(tail)[0]:
+                if isinstance(parsed, Transaction):
+                    appended_transactions[existing_lines + int(parsed.meta["lineno"])] = parsed._replace(
+                        meta=located(parsed.meta),
+                        postings=[posting._replace(meta=located(posting.meta)) for posting in parsed.postings],
+                    )
+        return appended_transactions
+
+    def _unfilled_sale(metadata: Mapping[str, Any]) -> list[str]:
+        # An appended transaction whose currency group had too many numbers
+        # to fill, where a `{}` sale on an account under NONE booking left its
+        # cost one of them: NONE books every posting at cost as a new lot, so
+        # `{}` never takes the cost of one held (w1/472). Booking drops the
+        # group, and upstream names the posting, not the entry, so the
+        # transaction is read as written.
+        from beancount.core.data import Booking
+
+        name = str(metadata.get("filename", ""))
+        lineno = metadata.get("lineno")
+        if not isinstance(lineno, int) or filenames.get(Path(name), Path(name)).resolve() != target:
+            return []
+        written = _as_written(name)
+        start = max((at for at in written if at <= lineno), default=None)
+        if start is None:
+            return []
+        entry = written[start]
+        _held_at_cost(entry)  # builds bookings
+        for posting in entry.postings:
+            if (
+                _empty_cost(posting)
+                and (bookings.get(posting.account) or options.get("booking_method")) is Booking.NONE
+                and (advice := _empty_cost_sale(entry, posting))
+            ):
+                return advice
+        return []
+
+    if appended_costs:
+        # A `{}` sale the write adds on an account under NONE booking, every
+        # other amount stated: booking fills the cost from the other legs and
+        # dates it the sale's day, so the sale opens a short beside the lots
+        # instead of reducing one. It gets the advice the same sale with its
+        # gains leg left open gets (w1/472), naming that gains leg (w1/473).
+        # One whose filled cost and date key a held lot that covers it did
+        # reduce that lot.
+        from beancount.core.data import Booking
+        from beancount.core.position import Cost
+
+        income = options.get("name_income", "Income")
+        for entry in entries:
+            if not isinstance(entry, Transaction) or not _own(entry):
+                continue
+            name = str(entry.meta["filename"])
+            written = _as_written(name).get(entry.meta["lineno"])
+            if written is None:
+                continue
+            for number, posting in enumerate(written.postings, 1):
+                at = posting.meta["lineno"]
+                booked: Any = next(
+                    (
+                        other
+                        for other in entry.postings
+                        if isinstance(other.cost, Cost) and (other.meta or {}).get("lineno") == at
+                    ),
+                    None,
+                )
+                if booked is None or not _empty_cost(posting):
+                    continue
+                _held_at_cost(entry)  # builds bookings
+                if (bookings.get(posting.account) or options.get("booking_method")) is not Booking.NONE:
+                    continue
+                lots = _held_lots(entry, booked, booked.cost.currency)[1]
+                if any(lot.cost == booked.cost and lot.units.number >= -booked.units.number for lot in lots):
+                    continue
+                gains = next(
+                    (other.account for other in written.postings if other.account.split(":", 1)[0] == income), None
+                )
+                advice = _empty_cost_sale(written, posting, gains)
+                if not advice:
+                    continue
+                leg = f"{posting.account} {format(posting.units.number, 'f')} {posting.units.currency} {{}}"
+                if posting.price is not None:
+                    sign, price, currency = _written_price(posting)
+                    leg += f" {sign} {format(price, 'f')} {currency}"
+                tail = _EMPTY_COST_SHORT.format(
+                    currency=posting.units.currency, account=posting.account, date=entry.date
+                )
+                path = Path(name)
+                uncosted.append(UncostedLeg(leg, tail, advice[0], number, filenames.get(path, path), at, True, False))
+    if uncosted:
+        raise UncostedLegRejected(uncosted)
+
+    # Each account's postings with no cost, in load order: where the units a
+    # sale at cost cannot reduce came from, built on first use (w1/440).
+    uncosted_postings: dict[tuple[str, str], list[tuple[Any, Any]]] | None = None
+
+    def _uncosted_origins(entry: Any, message: str) -> list[str]:
+        # A sale at cost more than its lots hold, where the account also holds
+        # units with no cost basis: name each purchase priced with no cost
+        # that added them, and the cost it should have recorded (w1/440).
+        nonlocal uncosted_postings
+        found = _NOT_ENOUGH_LOTS.search(message)
+        if found is None or not isinstance(entry, Transaction):
+            return []
+        currency = found["currency"]
+        if uncosted_postings is None:
+            uncosted_postings = {}
+            for prior in entries:
+                for posting in getattr(prior, "postings", None) or []:
+                    if posting.cost is None and isinstance(getattr(posting.units, "number", None), Decimal):
+                        key = (posting.account, posting.units.currency)
+                        uncosted_postings.setdefault(key, []).append((prior, posting))
+        postings: list[Any] = entry.postings
+        sellers = [
+            posting.account
+            for posting in postings
+            if posting.cost is not None
+            and getattr(posting.units, "currency", None) == currency
+            and isinstance(getattr(posting.units, "number", None), Decimal)
+            and posting.units.number < 0
+        ]
+        hints = []
+        for account in dict.fromkeys(sellers):
+            held = Decimal(0)
+            bought = []
+            for prior, posting in uncosted_postings.get((account, currency), ()):
+                if prior.date > entry.date:
+                    break
+                if prior is entry:
+                    continue
+                held += posting.units.number
+                if (
+                    posting.units.number > 0
+                    and posting.price is not None
+                    and not (posting.meta or {}).get("__automatic__")
+                    and not _proposed_entry(prior, filenames, original_lines)
+                ):
+                    bought.append(posting)
+            if held <= 0:
+                continue
+            for posting in bought:
+                leg, purchase = _uncosted_purchase(posting)
+                hints.append(
+                    f"The {currency} with no cost basis in {account} comes from {_location(posting, filenames)}, "
+                    f"{shlex.quote(leg)}: a price alone recorded those units beside the lot, where a sale at cost "
+                    f"cannot reduce them. Rewrite that leg there, then retry. {purchase}"
+                )
+        return hints
+
+    roots = ledger_roots(options)
+    records: list[_ErrorRecord] = []
+    # Each record's text as the loader worded it, before any hint joined it,
+    # and where its balance recovery hints sit: what a refusal swaps for the
+    # ledger's own wording (w1/376).
+    worded: list[str] = []
+    recovery_spans: dict[int, tuple[int, int]] = {}
+    locations: list[tuple[Path, int | None]] = []
+    introduced: list[bool] = []
+    invalid_pad_accounts = False
+    # Each pad hint once: two inactive accounts on one pad are two errors (w5/395).
+    pad_hints: set[str] = set()
+    any_appended = False
+    # Currencies check_commodity reported before the write (w5/398).
+    missing_before: set[str] | None = None
+    # Finding an including root lexes every sibling ledger's include closure,
+    # so it is looked up once, on the first unknown account, not per error.
+    root_hints: list[str] | None = None
+    per_file_hinted: set[Path] = set()
+    pad_invalid = any(is_invalid_pad_account(error) for error in errors)
+    duplicate_opens = {
+        error.entry.account
+        for error in errors
+        if isinstance(error.entry, Open) and str(getattr(error, "message", "")).startswith("Duplicate open directive")
+    }
+    conflicting_balances = {
+        (error.entry.date, error.entry.account, error.entry.amount.currency)
+        for error in errors
+        if isinstance(error.entry, Balance)
+        and str(getattr(error, "message", "")).startswith("Duplicate balance assertion")
+    }
+
+    def _unstaged(error: Any) -> Any:
+        # The include walk reads the real files: a file loaded twice is
+        # quoted at its staged path, which the walk never reaches (w1/273).
+        if not is_unlocated_include(error):
+            return error
+        unstaged = error.message
+        for staged, original in filenames.items():
+            unstaged = unstaged.replace(str(staged), str(original))
+        return error._replace(message=unstaged)
+
+    shown = [_unstaged(error) for error in errors]
+    # Identical include errors are told apart once their paths are the real ones (w1/395).
+    occurrences = unlocated_occurrences(shown)
+    for index, error in enumerate(shown):
+        hints = []
+        message = format_error(error, ledger_file=ledger, occurrence=occurrences[index])
+        for staged, original in filenames.items():
+            message = message.replace(str(staged), str(original))
+        worded.append(message)
+        metadata = error.source or {}
+        source = Path(metadata.get("filename", str(candidate)))
+        source = filenames.get(source, source)
+        lineno = metadata.get("lineno")
+        # A staged pad's `Unused Pad` is the documented carve-out — the
+        # two-step pad-then-balance flow cannot start without it. A staged
+        # open's `Unused account` is the other, for the same reason.
+        appended = isinstance(lineno, int) and lineno > original_line_counts.get(source.resolve(), lineno)
+        any_appended = any_appended or appended
+        unused_open = is_unused_open(error)
+        is_new = False
+        if allow_errors and index not in tolerated:
+            exempt = (stages_pad and "Unused Pad" in getattr(error, "message", "")) or (stages_open and unused_open)
+            is_new = not (appended and exempt)
+        introduced.append(is_new)
+        # Candidate validation invents line numbers past EOF when the append
+        # is rejected. Do not send agents to a line that will not exist.
+        if (
+            (not allow_errors or is_new)
+            and isinstance(lineno, int)
+            and lineno > original_line_counts.get(source.resolve(), lineno)
+        ):
+            prefix = f"{source}:{lineno}: "
+            if message.startswith(prefix):
+                message = "Proposed append (not written): " + message[len(prefix) :]
+            else:
+                message = f"Proposed append (not written): {message}"
+        plugin = type(error).__module__
+        if plugin.startswith("beancount.plugins.") and not appended and not _unanchored(error):
+            # A backdated entry can make a plugin fail at an existing line.
+            # Keep that real location, but identify this write as the trigger
+            # only when the error was absent before it (w5/666).
+            if existing_plugin_errors is None:
+                existing_plugin_errors = _preexisting_errors(
+                    errors, _before_errors(), filenames, original_lines, _own_lifecycle_accounts, _written_lines
+                )
+            if index not in existing_plugin_errors:
+                hints.append(f"The proposed append (not written) triggers this error from plugin {plugin}.")
+        if _unanchored(error) and (missing := _MISSING_COMMODITY.search(message)):
+            # check_commodity reports against no line, so the location test
+            # above cannot tell the write's own currency from one the books
+            # already lacked; the ledger before the write can (w5/398).
+            message = message.removeprefix(f"{metadata.get('filename')}:{lineno}: ")
+            if missing_before is None:
+                missing_before = {
+                    found.group(1)
+                    for before in _before_errors()
+                    if _unanchored(before) and (found := _MISSING_COMMODITY.search(getattr(before, "message", "")))
+                }
+            if missing.group(1) not in missing_before:
+                message = f"Proposed append (not written): {message}"
+            hints.append(
+                "Plugin check_commodity requires a commodity directive for every currency the ledger uses. "
+                f"Declare it first: {bea_command(snapshot.root if snapshot else file)} add commodity "
+                f"--date YYYY-MM-DD --currency {missing.group(1)}, then retry."
+            )
+        if "unknown account '" in message:
+            account = message.split("unknown account '", 1)[1].split("'", 1)[0]
+            pool = _accounts_for(not appended)
+            suggestion = account_suggestions.get(f"{appended}:{account}")
+            if suggestion is None:
+                suggestion = unknown_account_is_normalization(account, pool)
+                if suggestion is None:
+                    matches = difflib.get_close_matches(account, pool, n=3, cutoff=0.6)
+                    suggestion = f" Did you mean {', '.join(matches)}?" if matches else ""
+                    # An `open` under a root the ledger does not use can never
+                    # load, so the remedy is the root, not the directive (w5/154).
+                    if (problem := new_account_format_problem(account)) is not None:
+                        suggestion += f" {problem}"
+                    elif account.split(":", 1)[0] in roots:
+                        # Pasted, a bare `bea add open` opened the account in
+                        # whatever ledger cwd discovery found (w5/619).
+                        suggestion += (
+                            f" To create it, use {bea_command(snapshot.root if snapshot else file)} add open "
+                            f"--account {shlex.quote(account)} --date YYYY-MM-DD"
+                        )
+                        # Under `nounused` the plain command is refused: the
+                        # open is an error until this very write uses it.
+                        if reports_unused_accounts(options):
+                            suggestion += (
+                                " --allow-errors, then retry; this ledger's nounused plugin reports the open"
+                                " until the account is used"
+                            )
+                        suggestion += "."
+                    else:
+                        suggestion += f" {unknown_root_message(account, roots)}"
+                account_suggestions[f"{appended}:{account}"] = suggestion
+            message += suggestion
+            if root_hints is None:
+                root_hints = root_ledger_hints(snapshot.root if snapshot else file)
+            hints.extend(root_hints)
+        if (
+            "Invalid account name: " in message
+            and source != (snapshot.root if snapshot else file)
+            and source not in per_file_hinted
+        ):
+            account = message.split("Invalid account name: ", 1)[1].split()[0].rstrip(".")
+            renamed = renamed_root_options(options)
+            if renamed and account.split(":", 1)[0] in roots:
+                per_file_hinted.add(source)
+                # Upstream checks names against the options of the file being
+                # parsed, so an include reads the default roots (w5/462).
+                hints.append(
+                    f'Beancount applies option "name_*" per file, so {source.name} reads the default roots. '
+                    f"Repeat the root's options at the top of {source.name}: {'; '.join(renamed)}."
+                )
+        if "AVERAGE method is not supported" in message:
+            if lifecycles is None:
+                lifecycles = _lifecycles(entries, original_lines)
+            message += _average_booking_suffix(error, options, lifecycles)
+        if "No position matches " in message:
+            hints.extend(_short_origins(getattr(error, "entry", None), message))
+        if "Not enough lots to reduce " in message:
+            hints.extend(_uncosted_origins(getattr(error, "entry", None), message))
+        if appended and "Ambiguous matches for " in message:
+            hints.extend(_ambiguous_sale(getattr(error, "entry", None), message))
+        if appended and "Too many missing numbers for currency group " in message:
+            hints.extend(_unfilled_sale(metadata))
+        if "inactive account '" in message:
+            account = message.split("inactive account '", 1)[1].split("'", 1)[0]
+            if lifecycles is None:
+                lifecycles = _lifecycles(entries, original_lines)
+            # A plugin's open or close is not a line anyone can edit (w5/222).
+            # Left as is, the remedy is for a written open dated after the entry.
+            default_remedy = remedy = "edit that directive"
+            moved_close = None
+            for entry in lifecycles.get(account, []):
+                word, state = ("open", "opened") if isinstance(entry, Open) else ("close", "closed")
+                if isinstance(entry, Open) and _proposed_entry(entry, filenames, original_lines):
+                    if first_inactive_dates is None:
+                        first_inactive_dates, last_inactive_dates = _inactive_bounds(errors)
+                    message += (
+                        f" The proposed open would open {account} on {entry.date}; date it on or before "
+                        f"{first_inactive_dates[account]}."
+                    )
+                    remedy = "correct the proposed open date"
+                    continue
+                if isinstance(entry, Close) and _proposed_entry(entry, filenames, original_lines):
+                    if last_inactive_dates is None:
+                        first_inactive_dates, last_inactive_dates = _inactive_bounds(errors)
+                    message += (
+                        f" The proposed close would close {account} on {entry.date}; date it on or after "
+                        f"{last_inactive_dates[account]}."
+                    )
+                    remedy = "correct the proposed close date"
+                    continue
+                if isinstance(entry, Close) and (
+                    with_ancestor := _proposed_ancestor_close(entry, lifecycles, filenames, _located_lines())
+                ):
+                    # close_tree closes a descendant with the proposed close of
+                    # its ancestor, so that close's date is the one to move (w1/338).
+                    if last_inactive_dates is None:
+                        first_inactive_dates, last_inactive_dates = _inactive_bounds(errors)
+                    ancestor, closer = with_ancestor
+                    message += (
+                        f" The proposed close would close {ancestor.account} on {entry.date}, and {closer} "
+                        f"closes {account} with it; date that close on or after {last_inactive_dates[account]}."
+                    )
+                    remedy = "correct the proposed close date"
+                    continue
+                if isinstance(entry, Close) and (
+                    closing_hint := _plugin_close_hint(entry, lifecycles, filenames, _located_lines())
+                ):
+                    description, remedy = closing_hint
+                    message += f" Account {description}."
+                    continue
+                origin = _plugin_origin(entry, word, filenames, _located_lines())
+                if origin is None:
+                    message += f" Account {state} {entry.date} at {_location(entry, filenames)}."
+                    if isinstance(entry, Close) and error.entry is not None and error.entry.date > entry.date:
+                        # The written close is what makes the entry late, so it
+                        # is the line to move; `bea init --date` only sets an
+                        # opening date and cannot move a close (w1/359).
+                        if last_inactive_dates is None:
+                            first_inactive_dates, last_inactive_dates = _inactive_bounds(errors)
+                        moved_close = (
+                            f"move the close at {_location(entry, filenames)} to on or after "
+                            f"{last_inactive_dates[account]}"
+                        )
+                    continue
+                message += f" Account {state} {entry.date} by {origin}, not by a line in the ledger"
+                remedy = "change the ledger lines that plugin reads"
+                message += "."
+            # Named for the directive that failed: a note or a pad is no transaction (w5/393).
+            # A pad's own padding transaction is the pad the user wrote, and
+            # naming both alike keeps them one paragraph (w1/118).
+            # A `P` flag alone does not make one: any transaction may carry
+            # it, so only the one at a pad's own line is that pad's (w1/283).
+            noun = type(error.entry).__name__.lower() if error.entry is not None else "directive"
+            if isinstance(error.entry, Transaction) and error.entry.flag == FLAG_PADDING:
+                if pad_locations is None:
+                    pad_locations = {_meta_location(entry) for entry in entries if isinstance(entry, Pad)}
+                if _meta_location(error.entry) in pad_locations:
+                    noun = "pad"
+            discovered = _discovered_document(error.entry)
+            if discovered is not None:
+                # No directive to edit: the file was auto-discovered, so name
+                # it and the option, and offer moving it instead of dating it (w5/765).
+                dirs = " ".join(f'"{name}"' for name in options.get("documents") or [])
+                through = f'option "documents" {dirs}'.rstrip()
+                message += (
+                    f" {discovered} is auto-discovered through {through}, so the account must "
+                    "be open on the file's date."
+                )
+                fix = "Move the file out of the documents folder"
+            else:
+                fix = f"Correct the {noun} date"
+            if moved_close is not None:
+                message += f" {fix}, or {moved_close}."
+            elif remedy == default_remedy:
+                message += f" {fix} or {remedy}; for new books use bea init --date YYYY-MM-DD."
+            else:
+                # `bea init --date` sets only a new ledger's opening date: it
+                # cannot move a proposed or plugin-made open or close (w1/405).
+                message += f" {fix} or {remedy}."
+        if isinstance(error.entry, Close) and error.message.endswith(" is being closed"):
+            # Upstream calls the account unopened whether it never was or
+            # opens after the close; say which, as every other directive's
+            # refusal does (w5/394).
+            if lifecycles is None:
+                lifecycles = _lifecycles(entries, original_lines)
+            opened = next(
+                (
+                    e
+                    for e in lifecycles.get(error.entry.account, [])
+                    if isinstance(e, Open) and (appended or not _proposed_entry(e, filenames, original_lines))
+                ),
+                None,
+            )
+            if closing_hint := _plugin_close_hint(error.entry, lifecycles, filenames, _located_lines()):
+                description, _ = closing_hint
+                message = message.removeprefix(f"{metadata.get('filename')}:{lineno}: ")
+                message += (
+                    f". Account {description}. Open {error.entry.account} on or before {error.entry.date}, "
+                    "or open it under another parent."
+                )
+            elif opened is not None:
+                message += (
+                    f". Account opened {opened.date} at {_location(opened, filenames)}; "
+                    f"date the close on or after {opened.date}."
+                )
+            elif matches := difflib.get_close_matches(
+                error.entry.account, _accounts_for(not appended), n=3, cutoff=0.6
+            ):
+                message += f". Did you mean {', '.join(matches)}?"
+            else:
+                message += f". The ledger never opens {error.entry.account}; check the account name."
+        if isinstance(error.entry, Transaction) and (invalid := _POSTING_CURRENCY.fullmatch(error.message)):
+            if lifecycles is None:
+                lifecycles = _lifecycles(entries, original_lines)
+            opened = next((e for e in lifecycles.get(invalid["account"], []) if isinstance(e, Open)), None)
+            if invalid["account"] in duplicate_opens:
+                # Beancount checks postings against the account's last open:
+                # the proposed one, so the existing postings fail (w5/488).
+                hints.append(f"This follows from the duplicate open of {invalid['account']} above.")
+            elif opened is not None and opened.currencies:
+                pad_leg = _pad_leg_currency_hint(
+                    error.entry,
+                    invalid["account"],
+                    invalid["currency"],
+                    opened,
+                    entries,
+                    filenames,
+                    _located_lines(),
+                    pad_from=pad_from,
+                )
+                if pad_leg is not None:
+                    hints.append(pad_leg)
+                else:
+                    purchases = _purchase_legs(error.entry.postings, options)
+                    interpolated = _interpolated_leg_hint(
+                        error.entry,
+                        invalid["account"],
+                        invalid["currency"],
+                        opened,
+                        operating_defaults=operating_defaults if appended else None,
+                        purchases=purchases,
+                        held_at_cost=_held_at_cost(error.entry),
+                        sale_lots=_sale_lots,
+                        income=options.get("name_income", "Income"),
+                    )
+                    hints.append(
+                        interpolated or _currency_widen_hint(invalid["currency"], opened, filenames, _located_lines())
+                    )
+        if isinstance(error.entry, Open) and error.message.startswith("Duplicate open directive for "):
+            if lifecycles is None:
+                lifecycles = _lifecycles(entries, original_lines)
+            opens = [e for e in lifecycles.get(error.entry.account, []) if isinstance(e, Open)]
+            existing = None
+            duplicate = None
+            for opened in opens:
+                path = Path(opened.meta.get("filename", ""))
+                original = filenames.get(path, path).resolve()
+                line = opened.meta.get("lineno")
+                # Beancount blames the later-dated open, which can be the
+                # existing one. Only an entry within the original bytes is
+                # an open the user can edit (w5/658).
+                if isinstance(line, int) and 1 <= line <= original_line_counts.get(original, 0):
+                    if existing is None:
+                        existing = opened
+                elif duplicate is None or opened is error.entry:
+                    duplicate = opened
+            # With pre-existing duplicates, merge the newly proposed open's
+            # currencies, rather than those of another persisted open.
+            if duplicate is None:
+                duplicate = next((e for e in opens if e is not existing), None)
+            if existing is not None and duplicate is not None:
+                closed = next(
+                    (
+                        entry
+                        for entry in lifecycles.get(error.entry.account, [])
+                        if isinstance(entry, Close) and _within_original(entry, filenames, original_line_counts)
+                    ),
+                    None,
+                )
+                hints.append(_duplicate_open_hint(existing, duplicate, filenames, closed))
+        if isinstance(error.entry, Close) and error.message.startswith("Duplicate close directive for "):
+            if lifecycles is None:
+                lifecycles = _lifecycles(entries, original_lines)
+            closes = [e for e in lifecycles.get(error.entry.account, []) if isinstance(e, Close)]
+            existing_close = None
+            duplicate_close = None
+            for closed in closes:
+                # As with opens, Beancount blames the later-dated close, which
+                # can be the existing one (w5/658).
+                if _within_original(closed, filenames, original_line_counts):
+                    if existing_close is None:
+                        existing_close = closed
+                elif duplicate_close is None or closed is error.entry:
+                    duplicate_close = closed
+            if (
+                existing_close is not None
+                and duplicate_close is not None
+                and _proposed_entry(duplicate_close, filenames, original_lines)
+            ):
+                hints.append(_duplicate_close_hint(existing_close, duplicate_close, filenames))
+        if isinstance(error.entry, Commodity) and error.message.startswith("Duplicate commodity directives for "):
+            if declarations is None:
+                declarations = {}
+                for entry in entries:
+                    if isinstance(entry, Commodity):
+                        declarations.setdefault(entry.currency, []).append(entry)
+            declared = declarations.get(error.entry.currency, [])
+            # As with opens, Beancount blames the later-dated declaration,
+            # which can be the existing one (w5/658).
+            existing = next((e for e in declared if _within_original(e, filenames, original_line_counts)), None)
+            proposed = next((e for e in declared if _proposed_entry(e, filenames, original_lines)), None)
+            if existing is not None and proposed is not None:
+                hints.append(_duplicate_commodity_hint(existing, proposed, filenames))
+        if isinstance(error, UniquePricesError):
+            hints.append(_unique_prices_hint(error.entry, filenames, _located_lines()))
+        if is_invalid_pad_account(error):
+            invalid_pad_accounts = True
+            # Worded by how the pad arrived: `add balance --pad-from` wrote no
+            # pad directive, and the flag is news only to who passed it (w5/395).
+            if pad_from and f"'{error.entry.source_account}'" in error.message:
+                pad_hint = f"The --pad-from account must be open on the pad date, {error.entry.date}" + (
+                    ", even with --allow-errors." if allow_errors else "."
+                )
+            elif pad_from and (opened_on := _opened_after(error.entry.account, error.entry.date, entries)):
+                if pad_date_explicit:
+                    # Moving the balance cannot move a pad date the caller
+                    # supplied. Change that date too, keeping it before the
+                    # assertion (w5/688).
+                    pad_hint = (
+                        f"The pad date {error.entry.date} is before {error.entry.account} opens ({opened_on}); "
+                        f"pass --pad-date {opened_on} or later, with a balance --date later than the pad date."
+                    )
+                else:
+                    # The pad date was derived, the day before the balance;
+                    # moving the balance moves both dates (w5/513).
+                    pad_hint = (
+                        f"{error.entry.account} opens {opened_on}, after the pad date {error.entry.date}: --pad-from "
+                        "pads the day before the balance. Date the balance after the open, for example --date "
+                        f"{opened_on + datetime.timedelta(days=1)}."
+                    )
+            elif allow_errors:
+                pad_hint = "Pad accounts must be active, even with --allow-errors."
+            else:
+                pad_hint = f"Pad accounts must be open on the pad date, {error.entry.date}."
+            if pad_hint not in pad_hints:
+                pad_hints.add(pad_hint)
+                hints.append(pad_hint)
+        if isinstance(error.entry, Transaction) and "does not balance" in error.message:
+            residual = interpolate.compute_residual(error.entry.postings)  # type: ignore[no-untyped-call]
+            if len(residual.currencies()) > 1:
+                redirect = (
+                    _operating_default_balance_hint(error.entry, residual, operating_defaults)
+                    if appended and operating_defaults
+                    else None
+                )
+                if redirect is not None:
+                    hints.append(redirect)
+                else:
+                    held_with_cost = _held_at_cost(error.entry)
+                    # Only a leg taking units away reduces a lot: a bare leg
+                    # adding them is a purchase, whose cost the hint names
+                    # instead of a sale example (w1/396). A price alone books
+                    # a sale as a new uncosted short beside the lot, so the
+                    # sale form names the lot and a gains leg (w1/398).
+                    sales = [
+                        posting
+                        for posting in _bare_reductions(error.entry.postings)
+                        if posting.units.currency in held_with_cost
+                    ]
+                    purchases = _purchase_legs(error.entry.postings, options)
+                    exchange = (
+                        "For a currency exchange, use a price annotation with the actual exchange rate: "
+                        "for example, '100 EUR @ 1.08 USD' balances against '-108 USD'."
+                    )
+                    if sales:
+                        hints.append(
+                            _sale_hint(
+                                error.entry,
+                                sales,
+                                partial(_sale_lots, error.entry),
+                                income=options.get("name_income", "Income"),
+                                currency=next(iter(options.get("operating_currency") or ()), None),
+                            )
+                        )
+                    elif purchases:
+                        hints.append(_purchase_hint(purchases, residual))
+                        # A first purchase reads exactly like an exchange; more
+                        # of a commodity already held at cost does not.
+                        if not all(posting.units.currency in held_with_cost for posting in purchases):
+                            hints.append(exchange)
+                    else:
+                        hints.append(exchange)
+        if isinstance(error.entry, Document) and "File does not exist" in error.message:
+            hints.append(
+                f"Relative document paths resolve from {source.parent}, the directory containing {source.name}."
+            )
+        if unused_open:
+            if not appended:
+                hints.append(
+                    "The account is open but nothing uses it yet, which this ledger's nounused plugin reports."
+                    " Add its first transaction."
+                )
+            elif not allow_errors:
+                hints.append(
+                    "This ledger's nounused plugin reports an account until something uses it."
+                    " Stage the open with --allow-errors, then add the account's first transaction."
+                )
+            elif not is_new:
+                hints.append("Staged: add the account's first transaction to clear this.")
+        if "Unused Pad" in message and not (pad_from and appended and pad_invalid):
+            # A `--pad-from` pad on a date its account is not open is unused
+            # because of that: the hint's "the assertion at line N already
+            # holds" cited the proposed append, past the end of the file (w5/513).
+            pad_entry = error.entry if isinstance(error.entry, Pad) else None
+            # Beancount's "Unused Pad entry" has no full stop; every hint starts with a space.
+            message = (
+                message.rstrip(".")
+                + "."
+                + _unused_pad_hint(
+                    pad_entry,
+                    entries,
+                    errors,
+                    filenames,
+                    appended=appended,
+                    staged=not appended or (allow_errors and not is_new),
+                    command=bea_command(ledger),
+                    into=None if same_file(file, ledger) else os.path.relpath(file, ledger.parent),
+                    proposed=lambda entry: _proposed_entry(entry, filenames, original_lines),
+                )
+            )
+        elif isinstance(error.entry, Balance) and "Balance failed" in error.message:
+            if not allow_errors and closes_by_location is None:
+                closes_by_location = {
+                    (entry.account, entry.meta.get("filename"), entry.meta.get("lineno")): entry
+                    for entry in entries
+                    if isinstance(entry, Close)
+                }
+            closing = (closes_by_location or {}).get(
+                (error.entry.account, error.entry.meta.get("filename"), error.entry.meta.get("lineno"))
+            )
+            if allow_errors:
+                hints.append(
+                    "Review this assertion and missing transactions before further writes; it still fails validation."
+                )
+            elif closing is not None:
+                # check_drained can inherit a close_tree close's pseudo-file;
+                # the assertion still comes from check_drained (w5/666).
+                hints.append(_drained_close_hint(error.entry, closing, error.message, options, entries))
+            elif origin := _plugin_origin(error.entry, "balance", filenames, _located_lines()):
+                # Nothing at that location is an assertion to edit (w5/222).
+                hints.append(
+                    f"This assertion is generated by {origin}; it is not a balance written in the ledger. "
+                    f"Review the transactions on {error.entry.account} before {error.entry.date}, "
+                    "or the ledger line the plugin reads."
+                )
+            elif (error.entry.date, error.entry.account, error.entry.amount.currency) in conflicting_balances:
+                hints.append(
+                    f"The {error.entry.date} assertions for {error.entry.account} in "
+                    f"{error.entry.amount.currency} disagree. Remove or correct the conflicting assertion; "
+                    "an opening adjustment cannot resolve conflicting same-day assertions."
+                )
+            elif broken := _breaks_held(error.entry, f"{source}:{error.entry.meta.get('lineno')}"):
+                hints.append(broken)
+            else:
+                start = len(hints)
+                hints.extend(
+                    _balance_recovery_hints(
+                        error.entry,
+                        source,
+                        snapshot.root if snapshot else file,
+                        entries,
+                        options,
+                        snapshot,
+                        source_line_counts,
+                        filenames,
+                    )
+                )
+                recovery_spans[index] = (start, len(hints))
+        records.append(_ErrorRecord(getattr(error, "message", str(error)), message, lineno, hints, source))
+        locations.append((source, lineno if isinstance(lineno, int) else None))
+    messages = _collapse_repeats(records)
+    syntax_errors = [err for err in errors if is_syntax_error(err)]
+
+    def _on_disk(pairs: dict[int, int]) -> list[_ErrorRecord]:
+        # A refusal of errors the ledger already had quotes them as it holds
+        # them: read from the proposal, a failing assertion the refused row
+        # moved said 95.00 USD where the books hold 100.00 (w1/376). Where
+        # the write moves an assertion, a hint labelled as the proposal's
+        # says by how much. The other hints stay, except an assertion's
+        # recovery advice, which weighed the proposal's balance and is taken
+        # again from the books.
+        before = _before_errors()
+        described = list(records)
+        for index, position in pairs.items():
+            current, record = before[position], records[index]
+            # An include error is already worded from the files on disk, and
+            # identical ones pair last to first, so its own wording stands (w1/395).
+            if is_unlocated_include(current):
+                continue
+            text = format_error(current, ledger_file=ledger)
+            if text == worded[index] or worded[index] not in record.message:
+                continue
+            failing = isinstance(current.entry, Balance) and "Balance failed" in current.message
+            hints = record.hints
+            if index in recovery_spans:
+                start, end = recovery_spans[index]
+                recovery = []
+                if failing:
+                    recovery = _balance_recovery_hints(
+                        current.entry,
+                        record.source,
+                        ledger,
+                        before_entries,
+                        options,
+                        snapshot,
+                        source_line_counts,
+                        filenames,
+                    )
+                hints = [*hints[:start], *recovery, *hints[end:]]
+            if failing and "Balance failed" in record.kind:
+                moved = record.kind.split("': ", 1)[-1]
+                hints = [f"With the proposed write (not written), it would read: {moved}.", *hints]
+            source = (current.source or {}).get("filename")
+            described[index] = replace(
+                record,
+                kind=getattr(current, "message", str(current)),
+                message=record.message.replace(worded[index], text, 1),
+                lineno=(current.source or {}).get("lineno"),
+                hints=hints,
+                source=Path(source) if source else record.source,
+            )
+        return described
+
+    new_records = [record for record, is_new in zip(records, introduced, strict=True) if is_new]
+    if errors and (not allow_errors or syntax_errors or invalid_pad_accounts or new_records):
+        if not allow_errors and type_errors and not (syntax_errors or invalid_pad_accounts):
+            if _preexisting_errors(
+                type_errors, _before_errors(), filenames, original_lines, _own_lifecycle_accounts, _written_lines
+            ):
+                described = _on_disk(
+                    _preexisting_errors(
+                        errors, _before_errors(), filenames, original_lines, _own_lifecycle_accounts, _written_lines
+                    )
+                )
+                raise CandidateRejected(
+                    f"The ledger already has {len(_before_errors())} error(s); nothing was written. "
+                    "Pass --allow-errors to tolerate existing errors; new errors are still refused.",
+                    details=_collapse_repeats(described),
+                    locations=locations,
+                    records=described,
+                    preexisting_only=True,
+                )
+        # An error on an appended line is the write's own; only books whose
+        # every error sits elsewhere are worth a load of the version before.
+        if not allow_errors and not any_appended:
+            pairs = _preexisting_errors(
+                errors, _before_errors(), filenames, original_lines, _own_lifecycle_accounts, _written_lines
+            )
+            if len(pairs) == len(errors):
+                # The write adds nothing wrong; the books were already broken,
+                # which is the case --allow-errors exists for, unless a syntax
+                # error or an inactive pad is among them (w1/282). The repair
+                # hints for those errors stand; advice on dating a new
+                # assertion does not (w5/396).
+                plain = [
+                    replace(record, hints=[hint for hint in record.hints if hint != _BALANCE_DATE_HINT])
+                    for record in _on_disk(pairs)
+                ]
+                raise CandidateRejected(
+                    _preexisting_headline(errors, len(errors)),
+                    details=_collapse_repeats(plain),
+                    locations=locations,
+                    records=plain,
+                    preexisting_only=True,
+                )
+        if not allow_errors:
+            raise CandidateRejected(
+                "The change would leave the ledger invalid; nothing was written.",
+                details=messages,
+                locations=locations,
+                records=records,
+            )
+        # A refused `--allow-errors` write names what forced the refusal —
+        # the introduced errors, any syntax failure, any invalid pad — and
+        # not the pre-existing errors the flag tolerates.
+        blocking = [
+            index
+            for index, (error, is_new) in enumerate(zip(errors, introduced, strict=True))
+            if is_new or is_syntax_error(error) or is_invalid_pad_account(error)
+        ]
+        if new_records:
+            message = f"The change would introduce {len(new_records)} new ledger error(s); nothing was written."
+        else:
+            # Nothing the write adds is wrong: every blocking error is a syntax
+            # error or an inactive pad the flag tolerated as already there, and
+            # no flag writes past either (w1/282).
+            message = _preexisting_headline([errors[index] for index in blocking], len(tolerated))
+        # The errors the flag tolerated travel with the refusal, so a `--json`
+        # caller still learns the ledger was already broken (w5/461). Nothing
+        # was written, so they are the ledger's as it stands: read from the
+        # proposal, an assertion the rejected row would have moved said 92
+        # where the books hold 100, or vanished (w5/1058).
+        standing = _in_line_order(before_errors or [])
+        current = [
+            _ErrorRecord(
+                getattr(error, "message", str(error)),
+                format_error(error, ledger_file=ledger, occurrence=occurrence),
+                (error.source or {}).get("lineno"),
+                [],
+                Path((error.source or {}).get("filename", str(file))),
+            )
+            for error, occurrence in zip(standing, unlocated_occurrences(standing), strict=True)
+        ]
+        raise CandidateRejected(
+            message,
+            details=_collapse_repeats([records[index] for index in blocking]),
+            locations=[locations[index] for index in blocking],
+            records=[records[index] for index in blocking],
+            ledger_errors=_collapse_repeats(current),
+            preexisting_only=not new_records,
+        )
+    messages = [
+        *messages,
+        *_average_inheritance_warnings(entries, options, filenames, original_lines),
+        *_held_back_warnings(options, filenames, original_lines),
+    ]
+    return messages
+
+
+def is_syntax_error(error: Any) -> bool:
+    """Whether Beancount could not read ledger text, rather than reporting a semantic parser error."""
+    from beancount.parser.grammar import ParserSyntaxError
+    from beancount.parser.lexer import LexerError
+
+    return isinstance(error, ParserSyntaxError | LexerError)
+
+
+def _preexisting_headline(errors: list[Any], count: int) -> str:
+    """The refusal of a write that adds nothing wrong to a ledger with `count` errors.
+
+    Syntax errors and pads with inactive accounts cannot be tolerated by the
+    shared validation, so advising `--allow-errors` for either sends the user
+    round in a loop (w5/508, w5/682).
+    """
+    if any(is_syntax_error(error) for error in errors):
+        return (
+            f"The ledger already has {count} error(s), including a syntax error; nothing was written. "
+            "Fix the syntax error first: --allow-errors never writes past one."
+        )
+    if any(is_invalid_pad_account(error) for error in errors):
+        return (
+            f"The ledger already has {count} error(s), including an invalid pad account; "
+            "nothing was written. Open missing accounts or correct the pad account/date first: "
+            "--allow-errors cannot bypass an inactive pad account."
+        )
+    return f"The ledger already has {count} error(s); nothing was written. Pass --allow-errors to write anyway."
+
+
+def preexisting_refusal(errors: list[Any], ledger_errors: list[str]) -> LedgerError:
+    """The strict pre-check's refusal of a ledger that already has errors."""
+    details = ledger_errors
+    if not any(is_syntax_error(error) for error in errors):
+        pads = sorted(
+            {
+                (error.entry.date, error.entry.account, error.entry.source_account)
+                for error in errors
+                if is_invalid_pad_account(error)
+            }
+        )
+        details = [
+            *ledger_errors,
+            *(
+                f"Pad dated {date}: {account} and {source} must both be active on that date."
+                for date, account, source in pads
+            ),
+        ]
+    return LedgerError(_preexisting_headline(errors, len(ledger_errors)), details=details)
+
+
+def is_invalid_pad_account(error: Any) -> bool:
+    """Whether a pad names an unopened or inactive account, which no write may tolerate."""
+    from beancount.core.data import Pad
+
+    return isinstance(getattr(error, "entry", None), Pad) and str(getattr(error, "message", "")).startswith(
+        "Invalid reference to "
+    )
+
+
+def is_unused_open(error: Any) -> bool:
+    """Whether a loader error is `nounused` reporting an `open` nothing uses yet."""
+    from beancount.core.data import Open
+
+    return isinstance(error.entry, Open) and str(getattr(error, "message", "")).startswith("Unused account '")
+
+
+def _opened_after(account: str, date: Any, entries: list[Any]) -> Any:
+    """The date `account` opens, when that is after `date`; otherwise None."""
+    from beancount.core.data import Open
+
+    opened = next((entry.date for entry in entries if isinstance(entry, Open) and entry.account == account), None)
+    return opened if opened is not None and opened > date else None
+
+
+def _unused_pad_hint(
+    pad: Any,
+    entries: list[Any],
+    errors: list[Any],
+    filenames: dict[Path, Path],
+    *,
+    appended: bool = True,
+    staged: bool = False,
+    command: str = "bea",
+    into: str | None = None,
+    proposed: Callable[[Any], bool],
+) -> str:
+    """Why Beancount found nothing for this pad to fill, as a next step.
+
+    Beancount applies a pad to the first assertion in each currency that
+    follows it on the account (or a subaccount), until the next pad there. So
+    a pad is unused because nothing follows it, because a later pad took its
+    assertions over, or because every assertion it reached already held — and
+    only that last case means the book balance already matches. An earlier
+    assertion that holds still consumes the pad, leaving a later failing one
+    unpadded; claiming "already matches" there contradicted the failure
+    printed beside it. `staged` says the pad is already in the books with its
+    balance still missing — the warning on a staged pad, or a refusal detail
+    while one waits — where the atomic hint would send the user to a
+    `--pad-from` the staged pad itself blocks (w5/799).
+
+    `command` is the `bea` prefix that reaches the ledger from the working
+    directory and `into` the refused pad's file when it is not the root: the
+    atomic remedy is printed to be pasted, so it names that ledger and the
+    pad's own account, source and date. With placeholders and no `--file`,
+    the paste wrote the pair into whatever ledger cwd discovery found, and the
+    default `--pad-date` moved the pad (w1/371). `proposed` tells an entry of
+    this write's unwritten append.
+    """
+    from beancount.core.data import Balance, Open, Pad
+
+    if pad is None:
+        atomic = (
+            f" Add both directives atomically with {command} add balance --pad-from ACCOUNT"
+            " --date YYYY-MM-DD --amount 'NUMBER CURRENCY' --account ACCOUNT."
+        )
+    else:
+        allowed = next(
+            (entry.currencies for entry in entries if isinstance(entry, Open) and entry.account == pad.account), None
+        )
+        currency = allowed[0] if allowed and len(allowed) == 1 else "CURRENCY"
+        remedy = [
+            *("add", "balance", "--account", pad.account, "--pad-from", pad.source_account),
+            *("--pad-date", pad.date.isoformat(), "--date", "YYYY-MM-DD", "--amount", f"NUMBER {currency}"),
+            *(("--into", into) if into else ()),
+        ]
+        atomic = (
+            f" Add both directives atomically, with a balance --date after {pad.date}: {command} {shlex.join(remedy)}."
+        )
+    position = next((index for index, entry in enumerate(entries) if entry is pad), None)
+    if pad is None or position is None:
+        return atomic
+    prefix = f"{pad.account}:"
+    reached: list[Any] = []
+    superseded_by = None
+    for entry in entries[position + 1 :]:
+        if isinstance(entry, Pad) and entry.account == pad.account:
+            superseded_by = entry
+            break
+        if isinstance(entry, Balance) and (entry.account == pad.account or entry.account.startswith(prefix)):
+            reached.append(entry)
+    if not reached:
+        if superseded_by is not None:
+            # The proposed pad is not in the file: its line number lies past
+            # the end, so it is named as the refusals name a proposed append
+            # (w1/430).
+            later = (
+                "The proposed pad (not written) would take over"
+                if proposed(superseded_by)
+                else f"The later pad at {_location(superseded_by, filenames)} takes over"
+            )
+            return f" {later} the assertions after it, leaving this pad nothing to fill; keep one of the two pads."
+        if staged:
+            return " Staged: add its balance with bea add balance (without --pad-from), or remove the pad."
+        return atomic
+    # Keyed by source line: the balance check replaces a failing entry with a
+    # copy carrying its difference, so identity does not survive.
+    failed = {
+        (error.entry.meta.get("filename"), error.entry.meta.get("lineno"))
+        for error in errors
+        if isinstance(error.entry, Balance) and "Balance failed" in getattr(error, "message", "")
+    }
+    first_by_currency: dict[str, Any] = {}
+    for balance in reached:
+        first = first_by_currency.setdefault(balance.amount.currency, balance)
+        if first is not balance and (balance.meta.get("filename"), balance.meta.get("lineno")) in failed:
+            if first.date == balance.date:
+                # "Date the pad after" that same day cannot be done: the day
+                # already holds an assertion, which is the conflict (w5/487).
+                return (
+                    f" The {first.date} assertion at {_location(first, filenames)} already asserts this "
+                    "account on that day and consumes the pad; two different assertions for one account and "
+                    "currency on one day cannot both hold, so remove one of the two."
+                )
+            return (
+                f" A pad fills only the first later assertion in each currency; the {first.date} assertion at "
+                f"{_location(first, filenames)} already holds and consumes it, so the {balance.date} assertion "
+                f"stays unpadded. Date the pad after {first.date}."
+            )
+    if not appended:
+        # A pad already in the books, orphaned by this write: no option of the
+        # command at hand put it there, so `--pad-from` advice does not apply.
+        first = reached[0]
+        return (
+            f" With this change the book balance already matches the {first.date} assertion at "
+            f"{_location(first, filenames)}, so this existing pad would have nothing to fill. "
+            "Remove that pad first, or leave the balance to it."
+        )
+    # `add balance --pad-from` drops a pad the matching balance does not need
+    # before validating, so only `add pad` gets here; it has no `--pad-from`
+    # to omit (w5/299).
+    first = reached[0]
+    return (
+        f" The {first.date} assertion at {_location(first, filenames)} already holds, "
+        "so this pad would have nothing to fill; it need not be added."
+    )
+
+
+_MISSING_COMMODITY = re.compile(r"Missing Commodity directive for '([^']+)'")
+_ACCUMULATED = re.compile(r"accumulated (?P<amount>-?[\d.,]+ \S+)")
+
+
+def _subtree_holders(entries: list[Any], account: str, currency: str, date: datetime.date) -> list[tuple[str, Decimal]]:
+    """Nonzero per-account holdings in `account`'s subtree when a `date` assertion runs.
+
+    The sibling `book_units` sums the subtree; this names who holds it, so a
+    `check_drained` refusal can say the money sits in a subaccount. Same-day
+    postings count: a drain dated on the close date clears the assertion.
+    """
+    from beancount.core.data import Transaction
+
+    prefix = f"{account}:"
+    totals: dict[str, Decimal] = {}
+    for entry in entries:
+        if not (isinstance(entry, Transaction) and entry.date <= date):
+            continue
+        for posting in entry.postings:
+            units = posting.units
+            if units is None or units.number is None or units.currency != currency:
+                continue
+            if posting.account == account or posting.account.startswith(prefix):
+                totals[posting.account] = totals.get(posting.account, Decimal(0)) + units.number
+    return [(name, total) for name, total in sorted(totals.items()) if total != 0]
+
+
+def _drained_close_hint(balance: Any, closing: Any, message: str, options: dict[str, Any], entries: list[Any]) -> str:
+    """What the account still holds at its close, and how to get it to zero."""
+    plugins = [str(name) for name, _ in options.get("plugin") or ()]
+    plugin = "check_drained" if any(name.endswith("check_drained") for name in plugins) else "a plugin"
+    held = _ACCUMULATED.search(message)
+    holding = f"still holds {held.group('amount')}" if held else "is not empty"
+    holders = _subtree_holders(entries, balance.account, balance.amount.currency, closing.date)
+    subs = [name for name, _ in holders if name != balance.account]
+    if subs:
+        # Upstream's accumulated amount includes the subtree: telling the
+        # user to move it "out of" the parent posts a negative balance to a
+        # closed parent while the child keeps the money (w5/771).
+        breakdown = ", ".join(f"{name} {total} {balance.amount.currency}" for name, total in holders)
+        scope = "its subaccounts" if len(holders) == len(subs) else "the account and its subaccounts"
+        drain = f"Drain or close {' and '.join(subs)} first"
+        if len(holders) != len(subs):
+            drain = f"Drain {balance.account} and drain or close {' and '.join(subs)} first"
+        return (
+            f"This zero assertion is added by {plugin} for the close of {balance.account} on {closing.date}: "
+            f"the balance sits in {scope} ({breakdown}), which balance assertions include. {drain} "
+            f"(a drain posts on or before {closing.date}), then close {balance.account}."
+        )
+    return (
+        f"This zero assertion is added by {plugin} for the close of {balance.account} on {closing.date}: the "
+        f"account {holding} then. Move that balance out of {balance.account} with a transaction dated on or "
+        f"before {closing.date}, then close it."
+    )
+
+
+def _average_booking_suffix(error: Any, options: Any, lifecycles: dict[str, list[Any]]) -> str:
+    """The remedy for a reduction Beancount's unimplemented AVERAGE booking refused.
+
+    An account opened with an explicit `AVERAGE` booking is told to change
+    it; one inheriting it from `option "booking_method"` is told where it
+    comes from, since its open has no booking keyword to edit (w5/764). The
+    failing account is the reduction's: the first posting that names a cost
+    lot, else the first bare reduction.
+    """
+    from beancount.core.data import Booking, Open, Transaction
+
+    explicit = (
+        '. Beancount cannot reduce a position in an account opened with "AVERAGE" booking;'
+        " edit that account's open directive to use FIFO, LIFO, HIFO, STRICT or NONE."
+    )
+    entry = getattr(error, "entry", None)
+    postings = list(entry.postings) if isinstance(entry, Transaction) else []
+
+    def reduces(posting: Any) -> bool:
+        # An interpolated leg holds MISSING, not an amount.
+        number = getattr(posting.units, "number", None)
+        return number is not None and number < 0
+
+    candidates = [posting for posting in postings if reduces(posting) and posting.cost is not None]
+    candidates = candidates or [posting for posting in postings if reduces(posting)]
+    for posting in candidates:
+        opened = next((e for e in lifecycles.get(posting.account, []) if isinstance(e, Open)), None)
+        if opened is not None and opened.booking is None and options.get("booking_method") == Booking.AVERAGE:
+            return (
+                f'. Beancount cannot reduce a position in {posting.account}, which inherits "AVERAGE" '
+                'booking from option "booking_method"; add an explicit booking '
+                "(FIFO, LIFO, HIFO, STRICT or NONE) to that account's open directive, or change the option."
+            )
+    return explicit
+
+
+def _average_inheritance_warnings(
+    entries: list[Any], options: Any, filenames: dict[Path, Path], original_lines: dict[Path, list[bytes]]
+) -> list[str]:
+    """Warn for each staged open that inherits an unusable AVERAGE booking (w5/764).
+
+    An explicit `--booking AVERAGE` is refused up front; an open that merely
+    inherits the option's AVERAGE may never hold lots, so it warns instead.
+    """
+    from beancount.core.data import Booking, Open
+
+    if options.get("booking_method") != Booking.AVERAGE:
+        return []
+    inherited: list[str] = []
+    for entry in entries:
+        if (
+            isinstance(entry, Open)
+            and entry.booking is None
+            and _proposed_entry(entry, filenames, original_lines)
+            and entry.account not in inherited
+        ):
+            inherited.append(entry.account)
+    return [
+        f'{account} inherits booking method AVERAGE from option "booking_method"; Beancount cannot '
+        "reduce a position booked that way, so add an explicit booking (FIFO, LIFO, HIFO, STRICT or "
+        "NONE) to its open if it will ever hold lots."
+        for account in inherited
+    ]
+
+
+def _held_back_warnings(
+    options: Any, filenames: dict[Path, Path], original_lines: dict[Path, list[bytes]]
+) -> list[str]:
+    """Warn for each directive the write adds that a plugin consumed (w1/479).
+
+    The write is valid and lands, but no read of the loaded ledger shows it: a
+    `fava.plugins.amortize_over` entry dated after today, the close of a
+    parent `close_tree` never saw opened. Without a word, the read that checks
+    the write finds nothing, and the obvious next step is to add it again.
+    """
+    from bea_engine.managed_load import HELD_BACK_KEY
+
+    if not options.get(HELD_BACK_KEY):
+        # Nothing held back: no import of the reader's models, which `init`
+        # never loaded (pydantic's plugin loader resolves the working directory).
+        return []
+    from bea_engine.ledger.reader import held_back, held_back_reason
+
+    notes: list[str] = []
+    for plugin, entry in held_back(options):
+        if not _proposed_entry(entry, filenames, original_lines):
+            continue
+        staged = Path(entry.meta["filename"])
+        where = f"{filenames.get(staged, staged)}:{entry.meta['lineno']}"
+        kind = type(entry).__name__.lower()
+        notes.append(
+            f"The {kind} written at {where} is held back: {held_back_reason(plugin, entry)}, so `bea list`, "
+            f"`bea query` and reports do not show it; `bea list {kind} --on-disk` does. It is written: do not add "
+            "it again."
+        )
+    return notes
+
+
+def _inactive_bounds(errors: list[Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """First and last failing-entry dates per account named in inactive-account errors."""
+    first: dict[str, Any] = {}
+    last: dict[str, Any] = {}
+    for inactive in errors:
+        if "inactive account '" in inactive.message and inactive.entry is not None:
+            name = inactive.message.split("inactive account '", 1)[1].split("'", 1)[0]
+            first[name] = min(first.get(name, inactive.entry.date), inactive.entry.date)
+            last[name] = max(last.get(name, inactive.entry.date), inactive.entry.date)
+    return first, last
+
+
+def _proposed_entry(entry: Any, filenames: dict[Path, Path], original_lines: dict[Path, list[bytes]]) -> bool:
+    """Whether the entry points into this write's unpersisted append."""
+    path = Path(entry.meta.get("filename", ""))
+    original = filenames.get(path, path).resolve()
+    line = entry.meta.get("lineno")
+    return original in original_lines and isinstance(line, int) and line > len(original_lines[original])
+
+
+def _proposed_ancestor_close(
+    closed: Any,
+    lifecycles: dict[str, list[Any]],
+    filenames: dict[Path, Path],
+    located_lines: dict[Path, list[bytes]],
+) -> tuple[Any, str] | None:
+    """The proposed ancestor close a plugin's same-day close of `closed.account` follows, and that plugin."""
+    from beancount.core.data import Close
+
+    origin = _plugin_origin(closed, "close", filenames, located_lines)
+    if origin is None:
+        return None
+    ancestor = closed.account
+    while ":" in ancestor:
+        ancestor = ancestor.rsplit(":", 1)[0]
+        for entry in lifecycles.get(ancestor, []):
+            if (
+                isinstance(entry, Close)
+                and entry.date == closed.date
+                and _proposed_entry(entry, filenames, located_lines)
+            ):
+                return entry, origin
+    return None
+
+
+def _plugin_close_hint(
+    closed: Any,
+    lifecycles: dict[str, list[Any]],
+    filenames: dict[Path, Path],
+    located_lines: dict[Path, list[bytes]],
+) -> tuple[str, str] | None:
+    """Describe a generated close and the written ancestor close to correct."""
+    from beancount.core.data import Close
+
+    origin = _plugin_origin(closed, "close", filenames, located_lines)
+    if origin is None:
+        return None
+    description = f"closed {closed.date} by {origin}, not by a line in the ledger"
+    remedy = "change the ledger lines that plugin reads"
+    ancestor = closed.account
+    while ":" in ancestor:
+        ancestor = ancestor.rsplit(":", 1)[0]
+        parent = next(
+            (
+                entry
+                for entry in lifecycles.get(ancestor, [])
+                if isinstance(entry, Close)
+                and entry.date == closed.date
+                and not _proposed_entry(entry, filenames, located_lines)
+                and _plugin_origin(entry, "close", filenames, located_lines) is None
+            ),
+            None,
+        )
+        if parent is not None:
+            description += f"; {parent.account} is closed that day at {_location(parent, filenames)}"
+            remedy = f"edit the close of {parent.account}"
+            break
+    return description, remedy
+
+
+def _discovered_document(entry: Any) -> str | None:
+    """The file behind a `Document` the `documents` option auto-discovered, else None.
+
+    A written `document` directive always carries its own line; a discovered
+    file points at the root with line 0 and names the file itself (w5/765).
+    """
+    from beancount.core.data import Document
+
+    if not isinstance(entry, Document) or (entry.meta or {}).get("lineno") != 0:
+        return None
+    found = getattr(entry, "filename", None)
+    return str(found) if found else None
+
+
+def _plugin_origin(
+    entry: Any, directive_type: str, filenames: dict[Path, Path], located_lines: dict[Path, list[bytes]]
+) -> str | None:
+    """Name the plugin behind a synthesized entry; None when the ledger declares it.
+
+    A plugin's entry points either at no file (`<beancount.plugins.close_tree>:0`)
+    or at a real line that declares something else (`check_drained` stamps its
+    balance with the `close` it checks). Neither is a directive to edit. Text
+    this write appends is past the original end of file and is never a plugin's.
+
+    The line is read from `located_lines`, each file as the entry's line
+    number reads it: the staged copy is gone by now, and a file an update
+    rewrites in place no longer holds the original's lines at the same
+    numbers (w1/465).
+    """
+    from bea_engine.ledger.reader import line_declares
+
+    filename = str(entry.meta.get("filename", ""))
+    if filename.startswith("<") and filename.endswith(">"):
+        return f"plugin {filename[1:-1]}"
+    source = filenames.get(Path(filename), Path(filename))
+    lines = located_lines.get(source.resolve())
+    lineno = entry.meta.get("lineno")
+    if lines is None or not isinstance(lineno, int) or not 1 <= lineno <= len(lines):
+        return None
+    # The reader drops a byte order mark glued to the first line.
+    line = lines[lineno - 1].decode("utf-8", errors="replace")
+    if line_declares(line.removeprefix("\ufeff") if lineno == 1 else line, entry.date, directive_type):
+        return None
+    words = lines[lineno - 1].split()
+    kind = words[1].decode() if len(words) > 1 and words[1].isalpha() else "line"
+    return f"a plugin reading the {kind} at {source}:{lineno}"
+
+
+# Beancount's posting check names neither the open nor a remedy, and `bea add
+# open` cannot widen an account that is already open (w5/363).
+_POSTING_CURRENCY = re.compile(r"Invalid currency (?P<currency>\S+) for account '(?P<account>[^']+)'")
+
+
+def _currency_widen_hint(
+    currency: str, opened: Any, filenames: dict[Path, Path], located_lines: dict[Path, list[bytes]]
+) -> str:
+    """Where the open that refuses `currency` is, and the two ways past it."""
+    allowed = ", ".join(opened.currencies)
+    origin = _plugin_origin(opened, "open", filenames, located_lines)
+    where = f"by {origin}" if origin else f"at {_location(opened, filenames)}"
+    return (
+        f"{opened.account} is opened {where} for {allowed} only. To post {currency} there, edit that open to "
+        f"'{_open_line(opened, [*opened.currencies, currency])}' (bea add open cannot change an existing open); "
+        f"otherwise record this posting in {allowed}, converted at the rate paid."
+    )
+
+
+def _pad_leg_currency_hint(
+    entry: Any,
+    account: str,
+    currency: str,
+    opened: Any,
+    entries: list[Any],
+    filenames: dict[Path, Path],
+    located_lines: dict[Path, list[bytes]],
+    *,
+    pad_from: bool,
+) -> str | None:
+    """Advice for a pad-synthesized leg in a currency its account does not take.
+
+    A pad leg is generated from the pad, so the generic widen hint's "record
+    this posting in ..." never applies: only the pad's source can change
+    (w5/799). None unless the failing leg is the pad's source leg; the padded
+    account's own leg keeps the generic advice.
+    """
+    from beancount.core.data import Pad
+    from beancount.core.flags import FLAG_PADDING
+
+    if entry.flag != FLAG_PADDING:
+        return None
+    pad = None
+    atomic = False
+    if pad_from:
+        pad = next(
+            (
+                candidate
+                for candidate in entries
+                if isinstance(candidate, Pad) and _proposed_entry(candidate, filenames, located_lines)
+            ),
+            None,
+        )
+        if pad is not None and pad.source_account == account:
+            atomic = True
+        else:
+            pad = None
+    if pad is None:
+        # A pad already in the books: the padding transaction carries its
+        # pad's own location.
+        pad = next(
+            (
+                candidate
+                for candidate in entries
+                if isinstance(candidate, Pad) and _meta_location(candidate) == _meta_location(entry)
+            ),
+            None,
+        )
+    if pad is None or pad.source_account != account:
+        return None
+    allowed = ", ".join(opened.currencies)
+    origin = _plugin_origin(opened, "open", filenames, located_lines)
+    where = f"by {origin}" if origin else f"at {_location(opened, filenames)}"
+    edit = _open_line(opened, [*opened.currencies, currency])
+    if atomic:
+        return (
+            f"{account} is opened {where} for {allowed} only, and a pad leg cannot be written in another "
+            f"currency. Choose a --pad-from account that allows {currency}, or edit that open to '{edit}'."
+        )
+    return (
+        f"That {currency} leg is synthesized from the pad at {_location(pad, filenames)}, whose source {account} "
+        f"is opened {where} for {allowed} only. Remove that pad and pad from an account that allows {currency}, "
+        f"or edit that open to '{edit}'."
+    )
+
+
+def _open_line(opened: Any, currencies: list[str]) -> str:
+    """`opened` as one line with `currencies`, keeping its booking method.
+
+    Without it the suggested edit turned `"FIFO"` lot matching back into the
+    default one (w5/488). Metadata stays where it is, below the line.
+    """
+    booking = getattr(opened.booking, "value", opened.booking)
+    return f"{opened.date} open {opened.account} {','.join(currencies)}" + (f' "{booking}"' if booking else "")
+
+
+def _unique_prices_hint(prices: list[Any], filenames: dict[Path, Path], located_lines: dict[Path, list[bytes]]) -> str:
+    """Explain conflicting explicit and transaction-implied quotes (w5/665)."""
+    from bea_engine.managed_price_cache import managed_source_for_path
+
+    quotes = []
+    for price in prices:
+        path = Path(price.meta.get("filename", ""))
+        source = filenames.get(path, path)
+        line = price.meta.get("lineno")
+        lines = located_lines.get(source.resolve())
+        proposed = isinstance(line, int) and lines is not None and line > len(lines)
+        if price.meta.get("__implicit_prices__"):
+            origin = (
+                "implied by the proposed transaction (not written)"
+                if proposed
+                else (f"implied by the transaction at {_location(price, filenames)}")
+            )
+        elif proposed:
+            origin = "proposed price (not written)"
+        elif feed := managed_source_for_path(source):
+            origin = f"managed price from {feed}"
+        elif plugin := _plugin_origin(price, "price", filenames, located_lines):
+            origin = f"generated by {plugin}"
+        elif lines is None:
+            origin = f"existing quote at {_location(price, filenames)}"
+        else:
+            origin = f"written price at {_location(price, filenames)}"
+        quotes.append(f"{price.amount.number:f} {price.amount.currency} per {price.currency} on {price.date}, {origin}")
+    return (
+        "The unique_prices plugin permits one rate per date and currency pair. Conflicting quotes: "
+        + "; ".join(quotes)
+        + ". Review these rates and the plugin's one-price-per-day policy; --force cannot bypass this validation."
+    )
+
+
+def _within_original(entry: Any, filenames: dict[Path, Path], original_line_counts: dict[Path, int]) -> bool:
+    """Whether the entry sits within the ledger's original bytes, so the user can edit it."""
+    path = Path(entry.meta.get("filename", ""))
+    original = filenames.get(path, path).resolve()
+    line = entry.meta.get("lineno")
+    return isinstance(line, int) and 1 <= line <= original_line_counts.get(original, 0)
+
+
+def _duplicate_open_hint(existing: Any, duplicate: Any, filenames: dict[Path, Path], closed: Any | None = None) -> str:
+    """One remedy for a second `open`: the account opens once, so edit the first (w5/488)."""
+    where = _location(existing, filenames)
+    # A second open on a closed account fails twice over: the widen advice
+    # alone would leave the account closed (w5/773).
+    shut = (
+        f" It is closed {closed.date} at {_location(closed, filenames)}; remove that close or date it later."
+        if closed is not None
+        else ""
+    )
+    # Declaring a key such as `cash-flow-role` is the usual reason to open an
+    # account again (w1/320); it belongs under the existing open. A role the
+    # cash-flow report ignores is named as such, never offered as the edit
+    # (w1/329).
+    from bea_engine.report import _CASH_FLOW_ROLE_KEY, cash_flow_role_refusal
+
+    proposed_meta = duplicate.meta or {}
+    unread = ""
+    if _CASH_FLOW_ROLE_KEY in proposed_meta and (refusal := cash_flow_role_refusal(proposed_meta[_CASH_FLOW_ROLE_KEY])):
+        unread = f" {refusal}"
+        duplicate = duplicate._replace(
+            meta={key: value for key, value in proposed_meta.items() if key != _CASH_FLOW_ROLE_KEY}
+        )
+    meta = _metadata_edit(existing, duplicate)
+    remedy = f" To {meta}, edit that open's metadata (bea add open cannot change an existing open)." if meta else ""
+    if not existing.currencies:
+        return (
+            f"{existing.account} is already opened at {where} for any currency; an account opens once."
+            f"{remedy}{unread}{shut}"
+        )
+    added = [currency for currency in duplicate.currencies or [] if currency not in existing.currencies]
+    if not added:
+        return f"{existing.account} is already opened at {where}; an account opens once.{remedy}{unread}{shut}"
+    widened = _open_line(existing, [*existing.currencies, *added])
+    widen = f"To allow {', '.join(added)} too, edit that open to '{widened}'"
+    if meta:
+        widen += f" and {meta} under it"
+    return (
+        f"{existing.account} is already opened at {where} for {', '.join(existing.currencies)}; an account opens "
+        f"once. {widen} (bea add open cannot change an existing open).{unread}{shut}"
+    )
+
+
+def _duplicate_close_hint(existing: Any, duplicate: Any, filenames: dict[Path, Path]) -> str:
+    """One remedy for a second `close`: the account closes once, so keep one of the two dates (w5/773).
+
+    "Edit that close's date" never said which date to end with; a close on the
+    same date is no second close but a repeat, which `bea add close` answers as
+    already recorded (w1/430).
+    """
+    where = _location(existing, filenames)
+    return (
+        f"The proposed close would close {existing.account} on {duplicate.date}, but it is already closed "
+        f"{existing.date} at {where}; an account closes once, so keep one of the two dates: leave that close "
+        f"to keep {existing.date}, or change its date to {duplicate.date} (bea add close cannot change an "
+        "existing close)."
+    )
+
+
+def _duplicate_commodity_hint(existing: Any, proposed: Any, filenames: dict[Path, Path]) -> str:
+    """One remedy for a second `commodity`: a symbol is declared once, so edit the first (w1/286).
+
+    The usual reason to declare a symbol again is to give it metadata, which
+    belongs under the existing declaration.
+    """
+    hint = f"{existing.currency} is already declared at {_location(existing, filenames)}; a commodity is declared once."
+    meta = _metadata_edit(existing, proposed)
+    if not meta:
+        return hint
+    return f"{hint} To {meta}, edit that directive's metadata (bea add commodity cannot change an existing commodity)."
+
+
+def _metadata_edit(existing: Any, proposed: Any) -> str:
+    """The metadata lines a refused second declaration carries that the first lacks, as `add k: v`.
+
+    Empty when the proposal adds nothing; `set` when it changes a key the
+    existing directive already has.
+    """
+    from bea_engine.ledger.writer import format_entry
+
+    changed = {
+        key: value
+        for key, value in proposed.meta.items()
+        if key not in ("filename", "lineno")
+        and not key.startswith("__")
+        and (key not in existing.meta or existing.meta[key] != value)
+    }
+    if not changed:
+        return ""
+    rendered = format_entry(proposed._replace(meta={"filename": "", "lineno": 0, **changed}))
+    lines = [line.strip() for line in rendered.splitlines()[1:] if line.strip()]
+    verb = "set" if any(key in existing.meta for key in changed) else "add"
+    return f"{verb} {', '.join(lines)}"
+
+
+def _operating_default_balance_hint(
+    entry: Any, residual: Any, operating_defaults: dict[int, list[str] | None] | None
+) -> str | None:
+    """Redirect a balance failure caused by an operating-currency default (w5/804).
+
+    `Expenses:Food 10` beside `-10 EUR` reads as `10 USD`, and the stock hint
+    advises a currency exchange the user never made. When exactly one posting
+    was defaulted, every leg is plain, and rewriting it in the residual's
+    other currency zeroes the residual — the account must allow it — the fix
+    is spelling that currency out. None otherwise — the existing hints stand.
+    """
+    from beancount.core.number import MISSING
+
+    if not operating_defaults or len(operating_defaults) != 1:
+        return None
+    ((number, allowed),) = operating_defaults.items()
+    if number < 1 or number > len(entry.postings):
+        return None
+    if not all(posting.cost is None and posting.price is None for posting in entry.postings):
+        return None
+    leg = entry.postings[number - 1]
+    if leg.units is None or leg.units.number is MISSING:
+        return None
+    others = set(residual.currencies()) - {leg.units.currency}
+    if len(others) != 1:
+        return None
+    (suggest,) = others
+    if allowed is not None and suggest not in allowed:
+        return None
+    have = residual.get_currency_units(leg.units.currency)
+    want = residual.get_currency_units(suggest)
+    if have is None or want is None or have.number != leg.units.number or want.number != -leg.units.number:
+        return None
+    bare = f"{leg.account} {format(leg.units.number, 'f')}"
+    read = f"{format(leg.units.number, 'f')} {leg.units.currency}"
+    return (
+        f"{bare} was read as {read} (the operating currency). If that posting "
+        f"was meant in {suggest}, write '{bare} {suggest}' instead."
+    )
+
+
+def _purchase_legs(postings: Iterable[Any], options: Mapping[str, Any]) -> list[Any]:
+    """Legs that read as a purchase written without its cost (w1/396).
+
+    A purchase adds units of a commodity to an asset account with neither a
+    cost nor a price. A foreign-currency expense is not one, and neither is a
+    leg in an operating currency, which is cash.
+    """
+    operating = set(options.get("operating_currency") or ())
+    assets = options.get("name_assets", "Assets")
+    return [
+        posting
+        for posting in postings
+        if posting.units is not None
+        and isinstance(posting.units.number, Decimal)
+        and posting.units.number > 0
+        and posting.cost is None
+        and posting.price is None
+        and not (posting.meta or {}).get("__automatic__")
+        and posting.units.currency not in operating
+        and posting.account.split(":", 1)[0] == assets
+    ]
+
+
+def _purchase_hint(purchases: Sequence[Any], residual: Any, *, currency: str | None = None) -> str:
+    """Name the cost a purchase should carry, worked out from the cash when it can be.
+
+    A price alone leaves shares with no cost basis, so a later sale of them
+    cannot reduce a lot (w1/396). One purchase against one cash currency gets
+    the cash stated divided by its units, when that divides exactly. Anything
+    else gets a placeholder: a rounded cost would not balance either. With no
+    cash stated, the cost is in `currency` when given (w1/457).
+    """
+    bought = {posting.units.currency for posting in purchases}
+    paid = {
+        name: -number
+        for name in residual.currencies()
+        if name not in bought and (number := residual.get_currency_units(name).number) < 0
+    }
+    cash = next(iter(paid)) if len(paid) == 1 else (currency if currency and not paid else "CURRENCY")
+    legs = [f"{posting.account} {format(posting.units.number, 'f')} {posting.units.currency}" for posting in purchases]
+    costs = [f"COST {cash}"] * len(legs)
+    if len(purchases) == 1 and len(paid) == 1 and len(residual.currencies()) == 2:
+        units = purchases[0].units
+        per_unit = _exact_quotient(paid[cash], units.number)
+        if residual.get_currency_units(units.currency).number == units.number and per_unit is not None:
+            costs = [f"{format(per_unit, 'f')} {cash}"]
+    examples = " and ".join(shlex.quote(f"{leg} {{{cost}}}") for leg, cost in zip(legs, costs, strict=True))
+    return f"For a purchase, record the cost per unit: {examples}."
+
+
+def _bare_reductions(postings: Iterable[Any]) -> list[Any]:
+    """Legs the user wrote that take units away with neither a cost nor a price (w1/398)."""
+    return [
+        posting
+        for posting in postings
+        if posting.units is not None
+        and isinstance(posting.units.number, Decimal)
+        and posting.units.number < 0
+        and posting.cost is None
+        and posting.price is None
+        and not (posting.meta or {}).get("__automatic__")
+    ]
+
+
+# The legs a sale takes from its lots, each the units it gives up and the
+# lot's cost spec; where the account holds no lot costed in the sale's
+# currency, the currencies its lots are costed in instead (w1/458); and
+# whether the legs split a sale one lot holds, since a spec with no label
+# names that lot only with the labeled lots at its cost and date (w1/463).
+SaleLots = tuple[list[tuple[Decimal, str]], list[str], bool]
+
+
+def _sale_proceeds(
+    entry: Any, sales: Sequence[Any], income: str, currency: str | None
+) -> tuple[str | None, Decimal | None]:
+    """The currency a sale's proceeds come in and, when it is the only one the other legs receive, their total.
+
+    The legs counted are those other than the sales and the gains leg that
+    state an amount. Where they receive no one currency, `currency` (the
+    operating currency, or None) stands in, with no total (w1/398).
+    """
+    from beancount.core.convert import get_weight
+
+    sold = {posting.units.currency for posting in sales}
+    received: dict[str, Decimal] = {}
+    for posting in entry.postings:
+        if (
+            any(posting is sale for sale in sales)
+            or (posting.meta or {}).get("__automatic__")
+            or not isinstance(getattr(posting.units, "number", None), Decimal)
+            or posting.account.split(":", 1)[0] == income
+        ):
+            continue
+        weight = get_weight(posting)  # type: ignore[no-untyped-call]
+        if weight.currency not in sold:
+            received[weight.currency] = received.get(weight.currency, Decimal(0)) + weight.number
+    paid = [name for name, number in received.items() if number > 0]
+    if len(paid) == 1:
+        return paid[0], received[paid[0]]
+    return currency, None
+
+
+def _sale_hint(
+    entry: Any,
+    sales: Sequence[Any],
+    lots: Callable[[Any, str | None], SaleLots],
+    *,
+    income: str,
+    currency: str | None = None,
+    gains: str | None = None,
+    cash: str | None = None,
+    prices: Sequence[str] = (),
+) -> str:
+    """Name the sale form the guides use: the lot, the sale price, and a gains leg with no amount (w1/398).
+
+    A price alone (`-4 HOOL @ 120 USD`) books a new uncosted short beside the
+    lot, so the sale reduces nothing and its gain is never booked.
+    `lots(sale, currency)` gives each sale its lots, the units it takes from
+    each and the lot's cost spec, one leg per lot: strict booking refuses one
+    lot asked for more than it holds (w1/441). The currency is the sale's
+    price's, or the proceeds', since a lot is reduced only at a price in its
+    cost currency; a sale whose account holds no lot costed in it is told to
+    price the sale in the lots' currency instead (w1/458). One sale against
+    one proceeds currency gets the proceeds stated divided by its units, when
+    that divides exactly; anything else gets a placeholder, in `currency`
+    when no leg states the proceeds. `gains` is a gains leg already written
+    without an amount; `cash` is a leg Beancount filled in, which needs the
+    proceeds written so the gains leg can take the rest. `prices` are the
+    sales' own prices as written (`@ 120 USD`, `@@ 480 USD`), kept in place of
+    any worked out (w1/437). A total cannot be split across legs, so a sale
+    split across lots takes it as a unit price when it divides exactly and a
+    placeholder otherwise.
+    """
+    paid_in, stated = _sale_proceeds(entry, sales, income, currency)
+    proceeds = paid_in or "CURRENCY"
+    worked = [f"@ PRICE {proceeds}"] * len(sales)
+    if len(sales) == 1 and stated is not None:
+        per_unit = _exact_quotient(stated, -sales[0].units.number)
+        if per_unit is not None:
+            worked = [f"@ {format(per_unit, 'f')} {proceeds}"]
+    legs = []
+    split = False
+    hidden = False
+    elsewhere = []
+    for sale, price in zip(sales, prices or worked, strict=True):
+        costed_in = price.split()[-1] if prices else paid_in
+        sale_lots, others, shared = lots(sale, costed_in)
+        if others:
+            held = " or ".join(others)
+            elsewhere.append(
+                f"For a sale of shares held at cost, price it in its lot's currency: {sale.account} holds "
+                f"{sale.units.currency} only at a cost in {held}, and Beancount reduces a lot only at a price in its "
+                f"cost currency, not at one in {costed_in}. Price the sale in {held}, and the {costed_in} proceeds at "
+                f"their {held} rate, with a gains leg to balance."
+            )
+            continue
+        split |= len(sale_lots) > 1
+        hidden |= shared
+        if len(sale_lots) > 1 and price.startswith("@@ "):
+            _, total, priced_in = price.split()
+            per_unit = _exact_quotient(Decimal(total), -sale.units.number)
+            price = f"@ {'PRICE' if per_unit is None else format(per_unit, 'f')} {priced_in}"
+        legs += [
+            shlex.quote(f"{sale.account} {format(-taken, 'f')} {sale.units.currency} {lot} {price}")
+            for taken, lot in sale_lots
+        ]
+    if elsewhere:
+        return " ".join(elsewhere)
+    if cash is not None:
+        legs.append(shlex.quote(f"{cash} PROCEEDS {proceeds}"))
+    legs.append(f"'{gains}' with no amount" if gains else f"an income account such as '{income}:Gains' with no amount")
+    remedy = "reduce the lot and price it"
+    if split:
+        remedy = "reduce the lots oldest first, one priced leg each, since no single lot holds the units sold"
+    if hidden:
+        remedy = (
+            "reduce the lots oldest first, one priced leg each, since the lot that holds the units sold has no "
+            "label and shares its cost and date with a labeled lot, so a leg naming it alone is ambiguous"
+        )
+    return (
+        f"For a sale of shares held at cost, {remedy}, with a gains leg to balance: "
+        f"{', '.join(legs[:-1])} and {legs[-1]}."
+    )
+
+
+def _interpolated_leg_hint(
+    entry: Any,
+    account: str,
+    currency: str,
+    opened: Any,
+    *,
+    operating_defaults: dict[int, list[str] | None] | None = None,
+    purchases: Sequence[Any] = (),
+    held_at_cost: set[str] | frozenset[str] = frozenset(),
+    sale_lots: Callable[[Any, Any, str | None], SaleLots] | None = None,
+    income: str = "Income",
+) -> str | None:
+    """Advice for a leg Beancount filled in, in a currency its account does not take.
+
+    A card charged for a meal priced in EUR is the usual case: the card leg had
+    no amount, so the EUR came from the other legs, and widening the card's
+    open is the wrong fix. The right one is a price on the leg the user wrote
+    (w5/488). When the fill came from a leg whose own currency is an operating
+    default, naming that guess beats pricing advice (w5/804). A leg among
+    `purchases` is shares bought for cash and is told to record its cost; the
+    price stays as the alternative only while its commodity is not already in
+    `held_at_cost` (w1/396). A bare leg taking away units of a commodity in
+    `held_at_cost` is a sale, told to reduce the lots `sale_lots(entry, leg,
+    currency)` names, priced, with a gains leg under `income`; a price alone
+    would leave the lot whole (w1/398).
+    """
+    from beancount.core.convert import get_weight
+    from beancount.utils.misc_utils import escape_string
+
+    legs = [p for p in entry.postings if p.account == account and p.units is not None and p.units.currency == currency]
+    if not legs or not all((p.meta or {}).get("__automatic__") for p in legs):
+        return None
+    if len(opened.currencies) == 1 and operating_defaults:
+        carriers = [
+            (number, posting)
+            for number, posting in enumerate(entry.postings, start=1)
+            if all(posting is not own for own in legs)
+            and posting.units is not None
+            and posting.units.currency == currency
+            and isinstance(posting.units.number, Decimal)
+        ]
+        if len(carriers) == 1 and carriers[0][0] in operating_defaults:
+            number, source = carriers[0]
+            allowed = operating_defaults[number]
+            target = opened.currencies[0]
+            if source.cost is None and source.price is None and (allowed is None or target in allowed):
+                bare = f"{source.account} {format(source.units.number, 'f')}"
+                read = f"{format(source.units.number, 'f')} {currency}"
+                return (
+                    f"{account} was given no amount, so Beancount filled in {currency} from the other legs. "
+                    f"That {currency} came from '{bare}', read as {read} "
+                    f"(the operating currency). If that posting was meant in {target}, "
+                    f"write '{bare} {target}' instead."
+                )
+    target = opened.currencies[0] if len(opened.currencies) == 1 else "CURRENCY"
+    prefix = (
+        f"{account} was given no amount, so Beancount filled in {currency} from the other legs. If it was charged "
+        f"in {target}, "
+    )
+    remedies = []
+    sales = []
+    for posting in entry.postings:
+        if (
+            (posting.meta or {}).get("__automatic__")
+            or posting.units is None
+            or not isinstance(posting.units.number, Decimal)
+        ):
+            continue
+        weight = get_weight(posting)  # type: ignore[no-untyped-call]
+        if weight.currency != currency:
+            continue
+        leg = f"{posting.account} {format(posting.units.number, 'f')} {posting.units.currency}"
+        if posting.cost is not None:
+            keep_lot = (
+                f"keep the recorded {posting.cost.currency} cost of an existing {posting.account} lot "
+                f"and use explicit settlement and FX postings for the {target} cash movement"
+            )
+            if posting.units.number < 0:
+                remedies.append(keep_lot)
+                continue
+            details = [f"COST {target}"]
+            if posting.cost.date:
+                details.append(posting.cost.date.isoformat())
+            if posting.cost.label:
+                label = escape_string(posting.cost.label)  # type: ignore[no-untyped-call]
+                details.append(f'"{label}"')
+            example = shlex.quote(f"{leg} {{{', '.join(details)}}}")
+            remedies.append(
+                f"for a new lot, record the cost in {target} at the actual per-unit cost: {example}; {keep_lot}"
+            )
+        elif any(posting is bought for bought in purchases):
+            remedies.append(f"for a purchase, record the cost per unit: {shlex.quote(f'{leg} {{COST {target}}}')}")
+            if posting.units.currency not in held_at_cost:
+                example = shlex.quote(f"{leg} @ RATE {target}")
+                remedies.append(
+                    f"for a currency exchange, price the {posting.units.currency} leg at the rate paid: {example}"
+                )
+        elif posting.units.number < 0 and posting.price is None and posting.units.currency in held_at_cost:
+            sales.append(posting)
+        elif posting.price is not None and posting.units.currency == target:
+            # Re-pricing a leg already in the target cannot help: its price is
+            # what moved the weight out of the target (w1/276).
+            priced_in = posting.price.currency
+            example = shlex.quote(f"{posting.account} NUMBER {priced_in} @ RATE {target}")
+            remedies.append(
+                f"drop the {priced_in} price from {shlex.quote(leg)}, which is already in {target} "
+                f"(the price makes it weigh {priced_in}); if the amount was in {priced_in}, write {example}"
+            )
+        else:
+            example = shlex.quote(f"{leg} @ RATE {target}")
+            remedies.append(f"price the {posting.units.currency} leg at the rate paid: {example}")
+    if sales:
+        # The leg Beancount filled is the gains leg when it is income, and
+        # otherwise the cash, which needs the proceeds written.
+        own_income = account.split(":", 1)[0] == income
+        sale = _sale_hint(
+            entry,
+            sales,
+            partial(sale_lots, entry) if sale_lots else lambda sale, _: ([(-sale.units.number, "{}")], [], False),
+            income=income,
+            currency=None if target == "CURRENCY" else target,
+            gains=account if own_income else None,
+            cash=None if own_income else account,
+        )
+        if not remedies:
+            return f"{account} was given no amount, so Beancount filled in {currency} from the other legs. {sale}"
+        return prefix + "; ".join(remedies) + ". " + sale
+    return prefix + ("; ".join(remedies) + "." if remedies else f"review the other legs' prices and costs in {target}.")
+
+
+def _lifecycles(entries: list[Any], sources: Iterable[Path] = ()) -> dict[str, list[Any]]:
+    """Account lifecycles, retaining written parent closes close_tree removes."""
+    from beancount.core.data import Close, Open
+
+    from bea_engine.ledger.reader import _spelled_entries
+
+    lifecycles: dict[str, list[Any]] = {}
+    generated_close = False
+    for entry in entries:
+        if isinstance(entry, Open | Close):
+            lifecycles.setdefault(entry.account, []).append(entry)
+            generated_close |= isinstance(entry, Close) and str(entry.meta.get("filename", "")).startswith("<")
+    if generated_close:
+        # close_tree drops a parent's close when the parent itself was never
+        # opened. Recover that real remedy from the plugin-free source parse,
+        # once for the whole load rather than once per error/import row.
+        for source in sources:
+            for entry in _spelled_entries(str(source)).values():
+                if isinstance(entry, Close):
+                    entry = entry._replace(account=unicodedata.normalize("NFC", entry.account))
+                    group = lifecycles.setdefault(entry.account, [])
+                    if not any(isinstance(other, Close) and other.date == entry.date for other in group):
+                        group.append(entry._replace(meta={**entry.meta, "filename": str(source)}))
+    return lifecycles
+
+
+def _location(entry: Any, filenames: dict[Path, Path]) -> str:
+    """An entry's `file:line`, naming the real file rather than its staged copy."""
+    filename = str(entry.meta.get("filename", ""))
+    for staged, original in filenames.items():
+        filename = filename.replace(str(staged), str(original))
+    return f"{filename}:{entry.meta.get('lineno')}"
+
+
+def _meta_location(entry: Any) -> tuple[Any, Any]:
+    """An entry's `(filename, lineno)` as loaded: a padding transaction carries its pad's."""
+    meta = entry.meta or {}
+    return meta.get("filename"), meta.get("lineno")
+
+
+def _error_key(error: Any, filenames: dict[Path, Path]) -> tuple[str, int | None, str]:
+    """Identity of one loader error across the before/after loads of a write.
+
+    The raw message, not the augmented display text: hints like close account
+    matches depend on the entry set, which is what the write changes. Staged
+    paths map back to the files they stand in for so both loads key alike.
+
+    Balance failures key by assertion rather than by amount: an append to the
+    asserted account moves the accumulated total, so the same still-failing
+    assertion would otherwise read as a new error and block every import into
+    a book mid-reconciliation. The warning text still shows the new amounts.
+    """
+    from beancount.core.data import Balance
+
+    metadata = error.source or {}
+    source = Path(metadata.get("filename", ""))
+    try:
+        name = str(filenames.get(source, source).resolve())
+    except OSError:
+        name = str(filenames.get(source, source))
+    entry = getattr(error, "entry", None)
+    if isinstance(entry, Balance) and str(getattr(error, "message", "")).startswith("Balance failed"):
+        message = f"Balance failed for {entry.account} on {entry.date}"
+    else:
+        message = getattr(error, "message", str(error))
+        # Some messages embed a path (a posting's repr with its `meta`, a
+        # duplicate include); the after-load reads staged copies, so map those
+        # back too or every such pre-existing error reads as new.
+        for staged, original in filenames.items():
+            message = message.replace(str(staged), str(original))
+    return (name, metadata.get("lineno"), message)
+
+
+def _preexisting_errors(
+    after: list[Any],
+    before: list[Any],
+    filenames: dict[Path, Path],
+    original_lines: dict[Path, list[bytes]],
+    own_accounts: Callable[[], set[str]] | None = None,
+    written: Callable[[], dict[Path, list[bytes]]] | None = None,
+) -> dict[int, int]:
+    """Positions in `after` of the errors the ledger already had in `before`, each to the one it matched there.
+
+    Multiset consumption: each after-error spends one matching before-error,
+    so duplicates are only tolerated while they last. The matched position
+    lets a refusal quote the error as the ledger holds it (w1/376).
+
+    An identical key matches first. What is left is matched by anchor — the
+    same kind of error on the same pre-existing directive. Some messages
+    describe the books around the entry rather than the entry (a booking
+    failure lists the account's lots, an unbalanced sale its residual), so a
+    backdated append rewords an error it did not cause, and keyed on the
+    message alone that error read as new and a ledger with one failing sale
+    could never be backfilled a purchase at a time (w5/150). An append never
+    alters an existing line, so the same kind of error on the same directive
+    is the same entry still failing. An update does alter the directive it
+    rewrites, so an anchor stands only while its directive reads in `written`
+    — the changed files as they would stand — as it did: moving a leg off a
+    closed account onto a typo traded one invalid reference for another on
+    the same line, and the typo was written as the old error (w1/446). Errors
+    on appended lines or without a line have no such anchor; they match what
+    is still left by the looser identity of an account-level plugin error the
+    append moved (w5/153).
+    """
+
+    def anchor(error: Any, key: tuple[str, int | None, str]) -> tuple[str, int, str] | None:
+        name, lineno = key[0], key[1]
+        lines = original_lines.get(Path(name), [])
+        if not isinstance(lineno, int) or not 1 <= lineno <= len(lines):
+            return None
+        # Upstream reports some failures at a posting and others at the
+        # transaction, so anchor both to the directive's first line.
+        while lineno > 1 and lines[lineno - 1][:1] in (b" ", b"\t"):
+            lineno -= 1
+        return (name, lineno, _error_kind(error))
+
+    remaining: dict[tuple[str, int | None, str], list[tuple[int, tuple[str, int, str] | None, tuple[str, str]]]] = {}
+    for position, error in enumerate(before):
+        key = _error_key(error, {})
+        remaining.setdefault(key, []).append((position, anchor(error, key), _moved_error_key(error)))
+    matched: dict[int, int] = {}
+    unmatched: list[tuple[int, tuple[str, int, str]]] = []
+    unanchored: list[tuple[int, tuple[str, str]]] = []
+    own: set[str] | None = None
+    for index, error in enumerate(after):
+        message = getattr(error, "message", "")
+        if own_accounts is not None and "inactive account '" in message:
+            if own is None:
+                own = own_accounts()
+            named = message.split("inactive account '", 1)[1].split("'", 1)[0]
+            if named in own:
+                # The write opens or closes this account, so the failure is
+                # its own dating, not a pre-existing error reworded (w5/772).
+                continue
+        key = _error_key(error, filenames)
+        if remaining.get(key):
+            matched[index] = remaining[key].pop()[0]
+        elif (anchored := anchor(error, key)) is not None:
+            unmatched.append((index, anchored))
+        else:
+            unanchored.append((index, _moved_error_key(error)))
+    left = [entry for entries in remaining.values() for entry in entries]
+    anchors: dict[tuple[str, int, str], list[int]] = {}
+    for position, anchored, _ in left:
+        if anchored is not None:
+            anchors.setdefault(anchored, []).append(position)
+
+    def unchanged(anchored: tuple[str, int, str]) -> bool:
+        name, lineno = Path(anchored[0]), anchored[1]
+        rewritten = written().get(name) if written is not None else None
+        return rewritten is None or _directive_text(rewritten, lineno) == _directive_text(
+            original_lines.get(name, []), lineno
+        )
+
+    for index, anchored in unmatched:
+        if anchors.get(anchored) and unchanged(anchored):
+            matched[index] = anchors[anchored].pop()
+    # Only a before-error no anchored after-error spent can have moved.
+    unspent = {position for positions in anchors.values() for position in positions}
+    moved: dict[tuple[str, str], list[int]] = {}
+    for position, anchored, moved_key in left:
+        if anchored is None or position in unspent:
+            moved.setdefault(moved_key, []).append(position)
+    for index, moved_key in unanchored:
+        if moved.get(moved_key):
+            matched[index] = moved[moved_key].pop()
+    return matched
+
+
+def _directive_text(lines: list[bytes], lineno: int) -> list[bytes]:
+    """The directive on 1-based `lineno` with its indented lines, its first line read without a byte-order mark.
+
+    A batch update judges its rows on copies without the mark, and leaving
+    it off edits no directive.
+    """
+    end = lineno
+    while end < len(lines) and lines[end][:1] in (b" ", b"\t"):
+        end += 1
+    text = lines[lineno - 1 : end]
+    if lineno == 1 and text:
+        text[0] = text[0].removeprefix(b"\xef\xbb\xbf")
+    return text
+
+
+def _error_kind(error: Any) -> str:
+    """The error's class, with every booking failure counted as one kind.
+
+    Booking reports one entry's failure under several classes depending on
+    what the account holds: a sale with no lots at all is an interpolation
+    error ("Too many missing numbers") and the same sale with too few is a
+    reduction error ("Not enough lots").
+    """
+    kind = type(error)
+    # A plugin may fix an old tags violation but introduce a links violation
+    # on that same entry. Sharing ValidationError and a line is not enough
+    # to tolerate a different data-type failure (w5/661).
+    message = str(getattr(error, "message", ""))
+    if message.startswith("Invalid data types:"):
+        return f"{kind.__name__}: {message}"
+    return "booking" if kind.__module__.startswith("beancount.parser.booking") else kind.__name__
+
+
+def _unanchored(error: Any) -> bool:
+    """Whether a plugin reported this error against no ledger line at all (`<check_commodity>:0`)."""
+    lineno = (error.source or {}).get("lineno")
+    return not isinstance(lineno, int) or lineno <= 0
+
+
+def _moved_error_key(error: Any) -> tuple[str, str]:
+    """Identity of an account-level plugin error whose anchor an append moves.
+
+    `onecommodity` reports an account's violation at the account's latest
+    posting, so a later-dated transaction becomes the source of an error the
+    books already had; it matches on class and message wherever it now sits,
+    its words sorted because the plugin joins a set of currencies in arbitrary
+    order. `check_commodity` reports against no line and names whichever
+    account sorts first, so the message moves too: its missing currency stays
+    the same even when the account changes. The before-count still caps how
+    many such errors a write may leave.
+    """
+    kind = type(error).__name__
+    if str(getattr(error, "message", "")).startswith("Invalid data types:"):
+        kind = _error_kind(error)
+    if _unanchored(error):
+        source = str((error.source or {}).get("filename", ""))
+        if missing := _MISSING_COMMODITY.search(str(getattr(error, "message", ""))):
+            return (kind, f"{source}: {missing.group(1)}")
+        if not source:
+            # With no source at all, the message is the only distinction
+            # between this old failure and an unrelated new one (w5/667).
+            return (kind, str(getattr(error, "message", error)))
+        return (kind, source)
+    return (kind, " ".join(sorted(re.split(r"[\s,]+", getattr(error, "message", str(error))))))
+
+
+def destination_indent(lines: list[str], postings: set[int]) -> str:
+    """Posting indentation observed in the existing entries; two spaces when there are none.
+
+    Only the posting lines vote. Posting metadata is nested at twice the
+    indent, so counting every indented line let two metadata lines outvote the
+    postings they sit under and doubled the indent of the next entry (w5/231).
+    A tab is not a style to follow: `bea format` rewrites it as two spaces.
+
+    Amount columns are not measured here: `appended_content` hands the whole
+    draft to bean-format's aligner and keeps its rendering of the new lines.
+    """
+    indents: Counter[str] = Counter()
+    for index in sorted(postings):
+        indent = lines[index][: len(lines[index]) - len(lines[index].lstrip(" \t"))]
+        if "\t" not in indent:
+            indents[indent] += 1
+    return indents.most_common(1)[0][0] if indents else "  "
+
+
+def _lines(text: str) -> list[str]:
+    """Lines as the lexer counts them: split on `\n` alone, any `\r` folded in first.
+
+    `str.splitlines` also breaks on U+2028, U+2029 and friends, which inside
+    a string turned one written line into two (w1/136).
+    """
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    return lines[:-1] if lines[-1] == "" else lines
+
+
+def _indent_width(line: str) -> int:
+    """Columns of leading whitespace, a tab counting as a tab stop."""
+    return len(line.expandtabs()) - len(line.expandtabs().lstrip())
+
+
+def _indent_block(texts: list[str], indent: str) -> list[str]:
+    """Re-indent appended entries to the destination's style without touching it.
+
+    Posting lines keep a two-space gap before their amount; `appended_content`
+    aligns the amounts afterwards with the code `bea format` runs. A line that
+    continues a multi-line string is string content and stays verbatim. A line
+    indented deeper than the entry's shallowest indented line — posting
+    metadata, which the printer nests under its posting — keeps that nesting
+    at twice the destination indent, so it still reads as the posting's.
+    """
+    from bea_engine.ledger.formatting import string_continuation_lines
+
+    rendered = []
+    for text in texts:
+        block = text.rstrip()
+        verbatim = string_continuation_lines(block)
+        source = _lines(block)
+        depths = [
+            _indent_width(line)
+            for index, line in enumerate(source)
+            if index > 0 and index not in verbatim and line.strip() and line[0].isspace()
+        ]
+        base = min(depths, default=0)
+        lines = []
+        for index, line in enumerate(source):
+            match = None if index == 0 else re.match(r"^\s*(\S+)(  +)(\S.*)$", line)
+            if index in verbatim:
+                lines.append(line)
+            elif match and ":" in match.group(1) and not match.group(1).endswith(":"):
+                lines.append(f"{indent}{match.group(1)}  {match.group(3)}")
+            elif index == 0 or not line.strip() or not line[0].isspace():
+                # A continuation at column zero is content (a wrapped note
+                # comment), not structure: only re-indent indented lines.
+                lines.append(line)
+            else:
+                nested = indent * 2 if _indent_width(line) > base else indent
+                lines.append(f"{nested}{line.strip()}")
+        rendered.append("\n".join(lines))
+    return rendered
+
+
+def appended_spans(original: bytes, texts: list[str]) -> list[tuple[int, int]]:
+    """The first and last line, 1-based, each of `texts` occupies in `appended_content(original, texts)`.
+
+    Each entry follows a blank line, and the aligner keeps the line count.
+    """
+    line = len(_lines(original.decode("utf-8", errors="replace")))
+    spans = []
+    for text in texts:
+        count = len(_lines(text.rstrip())) or 1
+        spans.append((line + 2, line + 1 + count))
+        line += 1 + count
+    return spans
+
+
+def appended_content(original: bytes, texts: list[str]) -> str:
+    """The destination with `texts` appended, the new lines aligned as `bea format` would leave them.
+
+    Existing bytes stay verbatim. The whole draft goes through bean-format's
+    aligner and only its rendering of the appended lines is kept, so a
+    formatted file is still formatted after an append, and `bea format` can
+    never touch a line written here: when a new line is wider than any before
+    it, the older lines are what a later format realigns.
+
+    New lines use the file's dominant ending, so a CRLF ledger stays CRLF
+    throughout instead of mixing; a missing final newline is repaired as part
+    of the same write rather than gluing the first appended line to the last
+    existing one.
+    """
+    if not texts:
+        return original.decode("utf-8")
+    text = original.decode("utf-8")
+    if text == "\ufeff":
+        # A file holding only a byte-order mark is empty: the mark read as an
+        # unterminated line, and its first entry got two leading newlines (w5/843).
+        return text + appended_content(b"", texts)
+    ending = _dominant_ending(original)
+    from bea_engine.ledger.formatting import align_protected, posting_lines
+
+    # The lexer and the aligner both read universal newlines.
+    existing = text.replace("\r\n", "\n").replace("\r", "\n")
+    postings = posting_lines(existing)
+    indent = destination_indent(existing.split("\n"), postings)
+    blocks = _indent_block(texts, indent)
+    # Terminate the last line first: otherwise the separator's newline only
+    # ends it, and the first entry lands with no blank line before it (w1/100).
+    # A lone EOF carriage return is content, not a completed newline.
+    terminated = text if not text or text.endswith("\n") else text + "\n"
+    draft = terminated + "".join("\n" + block + "\n" for block in blocks)
+    kept = len(_lines(text))
+    tail = _lines(draft)[kept:]
+    try:
+        # The aligner emits one line per input line, so the appended lines are
+        # the tail of its output. Line endings are normalised first because its
+        # own whitespace-only safety check cannot account for a carriage return,
+        # and string content is kept out of its reach (w1/136). Existing
+        # postings are aligned from the indent `bea format` would give them:
+        # upstream settles on the most frequent indent length, and a tab is
+        # one character, so tab-indented entries pulled the new one to a
+        # single space.
+        aligning = draft.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+        for index in postings:
+            aligning[index] = indent + aligning[index].lstrip(" \t")
+        aligned = align_protected("\n".join(aligning))
+        tail = _lines(aligned)[kept:]
+    except AssertionError:
+        pass  # The aligner refused the text; alignment is cosmetic, the append is not.
+    head = text if text.endswith("\n") or not text else text + ending
+    return head + ending.join(tail) + ending
+
+
+def appended_lines(original: bytes, texts: list[str]) -> str:
+    """Only the lines `appended_content` adds, LF-terminated: what a write preview shows.
+
+    The aligner rewrites indentation and spacing, so text a caller proposed is
+    not the text that lands; a confirmation built from the proposal showed tab
+    indentation as `\\x09` and then wrote aligned spaces (w5/374).
+    """
+    head = original.decode("utf-8")
+    added = appended_content(original, texts)[len(head) :]
+    return added.replace("\r\n", "\n").strip("\n") + "\n"
+
+
+def _dominant_ending(content: bytes) -> str:
+    """The line ending new lines should use: CRLF only when CRLF lines win.
+
+    A tie or no newlines at all answers LF, the default for new ledgers; a
+    mixed file keeps its existing bytes verbatim either way — only the
+    appended lines follow the dominant ending.
+    """
+    crlf = content.count(b"\r\n")
+    return "\r\n" if crlf > content.count(b"\n") - crlf else "\n"
+
+
+def decoded_append(target: Path, original: bytes, texts: list[str]) -> str:
+    """The append candidate, or a decode failure naming path, offset, and encoding.
+
+    A ledger that is not UTF-8 cannot take an append, and the raw codec error
+    names none of what the caller needs to fix it: the import preview died
+    with a bare `UnicodeDecodeError` (w5/441). The ledger itself is left
+    untouched either way: this runs before any candidate is written. UTF-16
+    without a byte-order mark decodes when its text is ASCII, and its lexer
+    errors were reported as the ledger's own syntax errors (w1/420).
+    """
+    from bea_engine.ledger.text import decode_error_message, wide_encoding
+
+    if wide_encoding(original) is not None:
+        raise LedgerError(decode_error_message(target, None, original))
+    try:
+        return appended_content(original, texts)
+    except UnicodeDecodeError as exc:
+        raise LedgerError(decode_error_message(target, exc)) from exc
+
+
+def _appended_or_report(target: Path, original: bytes, texts: list[str]) -> str:
+    """The append candidate, refusing invalid UTF-8, original lexer errors or an open push."""
+    content = decoded_append(target, original, texts)
+    _refuse_unsafe_append_context(target, original)
+    return content
+
+
+def new_include_seed(snapshot: LedgerSnapshot, target: Path) -> bytes:
+    """The root's `name_*` option lines, for an include this write is about to create; else nothing.
+
+    Beancount applies these options per file while parsing, so a new glob
+    member started without them read the default roots, and every entry naming
+    a renamed root was refused as an invalid account (w5/462).
+    """
+    if snapshot.stats.get(target.resolve(), os.stat_result((0,) * 10)) is not None:
+        return b""
+    text = snapshot.contents.get(snapshot.root, b"").decode("utf-8", errors="replace")
+    lines = (f'option "{key}" "{name}"' for key, name in root_name_options(text).items())
+    return "".join(f"{line}\n" for line in lines).encode()
+
+
+def open_pushes(text: str, *, builder: LexBuilder | None = None) -> list[tuple[int, str]]:
+    """The `pushtag`/`pushmeta` directives still open at the end of `text`, as (line, directive)."""
+    from beancount.parser import lexer
+
+    open_: dict[tuple[str, str], list[int]] = {}
+    pending: str | None = None
+    text = unicodedata.normalize("NFC", text.removeprefix("\ufeff"))
+    for kind, line, _, value in lexer.lex_iter_string(text, builder=builder):  # type: ignore[no-untyped-call]
+        if pending is not None and kind in {"TAG", "KEY"}:
+            key = ("tag" if kind == "TAG" else "meta", str(value))
+            if pending.startswith("PUSH"):
+                open_.setdefault(key, []).append(line)
+            elif open_.get(key):
+                open_[key].pop()
+        pending = kind if kind in {"PUSHTAG", "POPTAG", "PUSHMETA", "POPMETA"} else None
+    return sorted(
+        (line, f"pushtag #{name}" if kind == "tag" else f"pushmeta {name}:")
+        for (kind, name), lines in open_.items()
+        for line in lines
+    )
+
+
+def _refuse_unsafe_append_context(target: Path, original: bytes) -> None:
+    """Refuse original lexer errors or a `pushtag`/`pushmeta` the file never closes.
+
+    An appended quote can close an original unterminated string, shifting its
+    lexer error into the proposed entry (w5/711). An open push silently gives
+    the entry tags or metadata nobody asked for (w5/464). Neither is safe even
+    under `--allow-errors`; scan the original without parsing or loading it.
+    """
+    from beancount.parser import lexer
+
+    builder = lexer.LexBuilder()
+    pushes = open_pushes(original.decode("utf-8"), builder=builder)
+    if builder.errors:
+        details = [f"{target}:{error.source.get('lineno', 0)}: {error.message}" for error in builder.errors]
+        raise preexisting_refusal(builder.errors, details)
+    if not pushes:
+        return
+    named = ", ".join(f"`{directive}` at line {line}" for line, directive in pushes)
+    raise UsageError(
+        f"{target} ends inside {named}, so an entry appended there would silently inherit it. "
+        "Nothing was written. Close it first (`poptag #tag` or `popmeta key:`), or write to another file."
+    )
+
+
+#: Lexer kinds of the lines that configure a ledger rather than record into it.
+CONFIG_TOKENS = frozenset({"INCLUDE", "PLUGIN", "OPTION", "PUSHTAG", "POPTAG", "PUSHMETA", "POPMETA"})
+
+
+def require_one_entry_each(texts: list[str]) -> None:
+    """Refuse a rendered directive that reads back as anything but one directive.
+
+    Every writer renders one requested directive per text. A field that slipped
+    a line break or a second token past its own validation would print as
+    extra directives — or an option, include or plugin — that a whole-ledger
+    check happily accepts, since the injected text is itself valid. Reading
+    each text back on its own is the last line of defence: it costs one parse
+    per directive and never consults the ledger.
+    """
+    for number, text in enumerate(texts, start=1):
+        problem = one_entry_problem(text)
+        if problem is not None:
+            raise UsageError(f"Directive {number} of {len(texts)} {problem} Nothing was written.")
+
+
+def one_entry_problem(text: str) -> str | None:
+    """Why a rendered directive would not read back as exactly one, or None when it would.
+
+    A predicate phrase, for a caller that can name the directive itself: bulk
+    rows ask per row, so one unreadable row is rejected as that row instead of
+    refusing the batch with a usage error no `--partial` can recover (w5/184).
+    """
+    from beancount.parser import lexer, parser
+
+    from bea_engine.ledger.text import without_root_name_errors
+
+    entries, errors, _ = parser.parse_string(text)
+    kinds = {kind for kind, *_ in lexer.lex_iter_string(text)}  # type: ignore[no-untyped-call]
+    if len(entries) == 1 and not kinds & CONFIG_TOKENS:
+        return None
+    # The parser's own reason names the offending token; a renamed root is
+    # never it, since that leaves the directive intact.
+    reasons = [error.message for error in without_root_name_errors(errors)]
+    return (
+        f"would be written as {len(entries)} directive(s)"
+        f"{' plus ledger configuration' if kinds & CONFIG_TOKENS else ''}; a field holds a line break "
+        f"or a value that is not one token{f' (Beancount: {reasons[0]})' if reasons else ''}."
+    )
+
+
+def validate_append(
+    file: Path,
+    texts: list[str],
+    *,
+    allow_errors: bool = False,
+    into: Path | None = None,
+    snapshot: LedgerSnapshot | None = None,
+    one_entry_each: bool = True,
+    stages_pad: bool = False,
+    inspect: Callable[[list[Any], dict[Path, Path]], None] | None = None,
+) -> list[str]:
+    """Validate the append without writing; returns the errors `allow_errors` tolerated.
+
+    Each text is one requested directive unless `one_entry_each` is off, which
+    only raw directive text (`bea-engine append`) does: it counts its own.
+    `stages_pad` is the staged-pad carve-out, and only `add pad` passes it: a
+    pad-only batch from anywhere else — an import, a raw append — introduced
+    its unused pad like any other error (w5/798).
+    """
+    if one_entry_each:
+        require_one_entry_each(texts)
+    snapshot = snapshot or LedgerSnapshot.capture(file)
+    target = destination(file, into)
+    original = snapshot.require_target(target, into=into)
+    seeded = new_include_seed(snapshot, target) + original
+    with candidate_file(target, _appended_or_report(target, seeded, texts)) as candidate:
+        warnings = validate_candidate(
+            candidate,
+            target,
+            allow_errors=allow_errors,
+            snapshot=snapshot,
+            stages_pad=stages_pad,
+            stages_open=_only_opens(texts),
+            inspect=inspect,
+            appended_costs=_holds_cost(texts),
+            appended_prices=_holds_price(texts),
+            appended_fills=_leaves_amount(texts),
+        )
+    snapshot.verify()
+    return warnings + respelled_account_notes(texts, snapshot)
+
+
+_OPEN_TEXT = re.compile(r"\s*\d{4}[-/]\d+[-/]\d+\s*open\b")
+
+
+def _holds_cost(texts: list[str]) -> bool:
+    """Whether appended text may book a cost: only a `{` opens one."""
+    return any("{" in text for text in texts)
+
+
+def _holds_price(texts: list[str]) -> bool:
+    """Whether appended text may price a leg: only an `@` writes a price."""
+    return any("@" in text for text in texts)
+
+
+# An indented line whose first token (after a flag) holds a colon, and what
+# follows it up to a comment: a posting's account and amount, or a metadata
+# line, which only costs the check a walk.
+_POSTING_REST = re.compile(r"^[ \t]+(?:[!&#?%*A-Z][ \t]+)?\S*:\S*(?P<rest>[^;\n]*)", re.MULTILINE)
+
+
+def _leaves_amount(texts: list[str]) -> bool:
+    """Whether appended text may leave a posting's amount for Beancount to fill: no number after its account."""
+    return any(
+        not any(char.isdigit() for char in found["rest"]) for text in texts for found in _POSTING_REST.finditer(text)
+    )
+
+
+def _only_opens(texts: list[str]) -> bool:
+    """Whether a request appends opens and nothing else — an account staged ahead of its first use."""
+    return bool(texts) and all(_OPEN_TEXT.match(text) for text in texts)
+
+
+def require_writable(file: Path) -> None:
+    """Respect file permissions even though rename only needs directory access."""
+    if on_read_only_file_system(file):
+        raise read_only_refusal(file)
+    if not file.stat().st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH) or not os.access(file, os.W_OK):
+        raise AuthError(
+            f"Ledger file is read-only or not writable: {file}. "
+            "Change its permissions explicitly before retrying; nothing was written."
+        )
+
+
+#: User file flags a replacement carries over (`nodump`, `hidden`, `opaque`).
+#: `uchg`/`uappnd` would make the staged copy itself impossible to rename, and
+#: a ledger carrying them cannot be replaced anyway; system flags need root.
+_KEPT_FILE_FLAGS = 0x00000001 | 0x00000008 | 0x00008000
+
+#: copyfile(3) flags: COPYFILE_ACL | COPYFILE_XATTR.
+_COPYFILE_ACL_XATTR = (1 << 0) | (1 << 2)
+
+
+def keep_file_metadata(file: Path, candidate: Path, original_stat: os.stat_result) -> None:
+    """Give the staged replacement everything about `file` but its bytes and times.
+
+    A rename installs a new inode, so whatever the old one carried beyond
+    its mode — its group, ACL entries, extended attributes, file flags — was
+    silently dropped (w1/099): group members lost access and a deny ACL
+    disappeared. The group is required, so a group this user cannot assign
+    refuses the write (exit 3) rather than changing who may read the ledger.
+    """
+    if hasattr(os, "chown") and candidate.stat().st_gid != original_stat.st_gid:
+        try:
+            os.chown(candidate, -1, original_stat.st_gid)
+        except PermissionError as exc:
+            raise AuthError(
+                f"Cannot keep {file}'s group (gid {original_stat.st_gid}) on the rewritten file: this user "
+                "may not assign it. Nothing was written; write as a member of that group or change the "
+                "file's group explicitly."
+            ) from exc
+    # After chown, which may clear setgid.
+    candidate.chmod(stat.S_IMODE(original_stat.st_mode))
+    if sys.platform == "darwin":
+        _copy_acl_and_xattrs_darwin(file, candidate)
+    elif sys.platform == "linux":
+        _copy_xattrs_linux(file, candidate)
+    flags = getattr(original_stat, "st_flags", 0) & _KEPT_FILE_FLAGS
+    if flags and hasattr(os, "chflags"):
+        try:
+            os.chflags(candidate, getattr(os.stat(candidate), "st_flags", 0) | flags)
+        except OSError as exc:
+            raise AuthError(f"Cannot keep {file}'s file flags on the rewritten file; nothing was written.") from exc
+
+
+def _copy_acl_and_xattrs_darwin(file: Path, candidate: Path) -> None:
+    import ctypes
+
+    libc = ctypes.CDLL("libc.dylib", use_errno=True)
+    copyfile = libc.copyfile
+    copyfile.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_uint32]
+    copyfile.restype = ctypes.c_int
+    if copyfile(os.fsencode(file), os.fsencode(candidate), None, _COPYFILE_ACL_XATTR) < 0:
+        number = ctypes.get_errno()
+        raise AuthError(
+            f"Cannot keep {file}'s ACL and extended attributes on the rewritten file "
+            f"({os.strerror(number)}); nothing was written."
+        )
+
+
+def _clear_acl_darwin(candidate: Path) -> None:
+    """Best effort: an ACL that stays simply leaves the unlink refused as before."""
+    import ctypes
+
+    libc = ctypes.CDLL("libc.dylib", use_errno=True)
+    libc.acl_init.argtypes = [ctypes.c_int]
+    libc.acl_init.restype = ctypes.c_void_p
+    libc.acl_set_file.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]
+    libc.acl_set_file.restype = ctypes.c_int
+    libc.acl_free.argtypes = [ctypes.c_void_p]
+    libc.acl_free.restype = ctypes.c_int
+    empty = libc.acl_init(0)
+    if empty:
+        # ACL_TYPE_EXTENDED, the only type macOS has.
+        libc.acl_set_file(os.fsencode(candidate), 0x00000100, empty)
+        libc.acl_free(empty)
+
+
+def _copy_xattrs_linux(file: Path, candidate: Path) -> None:
+    """User attributes and POSIX ACLs, which Linux stores as `system.posix_acl_*` attributes."""
+    import errno
+
+    if sys.platform != "linux":
+        return
+
+    try:
+        names = os.listxattr(file)
+    except OSError as exc:
+        if exc.errno in (errno.ENOTSUP, errno.EOPNOTSUPP):
+            return
+        raise
+    for name in names:
+        if not name.startswith(("user.", "system.posix_acl_")):
+            continue
+        try:
+            os.setxattr(candidate, name, os.getxattr(file, name))
+        except OSError as exc:
+            raise AuthError(
+                f"Cannot keep {file}'s extended attribute {name} on the rewritten file; nothing was written."
+            ) from exc
+
+
+def replace_checked(file: Path, candidate: Path, original: bytes, original_stat: os.stat_result) -> None:
+    """Refuse to overwrite an edit made while validation was running."""
+    require_writable(file)
+    current = file.stat()
+    if (current.st_ino, current.st_mtime_ns, current.st_size, current.st_mode) != (
+        original_stat.st_ino,
+        original_stat.st_mtime_ns,
+        original_stat.st_size,
+        original_stat.st_mode,
+    ) or file.read_bytes() != original:
+        raise ConflictError(
+            "The ledger changed while the operation was running; nothing was written. Retry the command."
+        )
+    if original_stat.st_nlink > 1:
+        # The validated copy is installed by rename, so the other names would
+        # keep the old bytes: a ledger hard-linked into a backup folder
+        # silently diverged on the first write (w5/391). Like a group bea
+        # cannot keep (w1/099), a property the write would drop is refused.
+        others = original_stat.st_nlink - 1
+        raise AuthError(
+            f"{file} has {others} other hard link{'s' if others > 1 else ''}; bea writes a ledger by replacing it "
+            "with a validated copy, which would leave the other name holding the old ledger. Nothing was written. "
+            "Replace the extra name with a symbolic link (writes land in the real file) or remove it, then retry."
+        )
+    keep_file_metadata(file, candidate, original_stat)
+    try:
+        with stopping.committing():
+            release_candidate(candidate)
+            os.replace(candidate, file)
+    except PermissionError as exc:
+        raise AuthError(
+            f"The filesystem refused to replace {file} (an ACL, file flag or directory permission "
+            "forbids it); nothing was written."
+        ) from exc
+    except OSError as exc:
+        raise LedgerError(
+            f"Could not replace {file} with its validated copy ({exc.strerror or type(exc).__name__}); "
+            "nothing was written."
+        ) from exc
+
+
+def append(
+    file: Path,
+    texts: list[str],
+    *,
+    allow_errors: bool = False,
+    expected: bytes | None = None,
+    into: Path | None = None,
+    snapshot: LedgerSnapshot | None = None,
+    one_entry_each: bool = True,
+    pad_from: bool = False,
+    pad_date_explicit: bool = False,
+    validated: list[str] | None = None,
+    stages_pad: bool = False,
+    operating_defaults: dict[int, list[str] | None] | None = None,
+) -> list[str]:
+    """Append `texts` to the ledger, validated and written under the lock.
+
+    `stages_pad` is the staged-pad carve-out, passed only by `add pad` (w5/798).
+    `operating_defaults` maps 1-based posting numbers to what their account
+    allows (None when unconstrained), for postings whose currency fell back
+    to the operating currency; hints name them when the guess fails (w5/804).
+
+    `validated` is the answer `validate_append` already gave for these texts
+    against this same `snapshot`. The snapshot is verified unchanged here, so
+    that answer still holds and the candidate is not loaded a second time: an
+    `import --apply` validated it twice, three full loads for one row (w5/577).
+    """
+    if not texts:
+        return []
+    if one_entry_each:
+        require_one_entry_each(texts)
+    file = Path(os.path.abspath(file))
+    target = destination(file, into)
+    with ExitStack() as stack:
+        if not _HELD_LOCKS and not _HELD_DIRECTORIES:
+            # Outermost writer: no deciding lock above us. Lock the whole
+            # graph this write reads in one ordered pass, so a `bea` write
+            # to an include in another directory queues instead of tripping
+            # the verify below with exit 4 (w5/718). A snapshot handed in
+            # may predate the locks: re-verify it, adopting the fresh one
+            # when this call still owns validation, and refusing like
+            # before when the caller pre-validated (import re-decides
+            # under its own lock).
+            fresh = stack.enter_context(locked_graph(file, target, deciding=True))
+            if snapshot is not None:
+                try:
+                    snapshot.verify()
+                except ConflictError:
+                    if validated is not None:
+                        raise
+                    snapshot = fresh
+            else:
+                snapshot = fresh
+        else:
+            stack.enter_context(lock_files([file, target]))
+        snapshot = snapshot or LedgerSnapshot.capture(file)
+        # Every directory the write stages into, not just the target's: the
+        # validation stages a copy beside each includer too, and orphaned
+        # copies in an unswept directory would never be cleared (w5/719).
+        for directory in dict.fromkeys([target.parent, *(path.parent for path in snapshot.contents)]):
+            sweep_abandoned_candidates(directory)
+        original = snapshot.require_target(target, into=into)
+        snapshot.verify()
+        original_stat = target.stat() if target.exists() else None
+        if original_stat is not None:
+            require_writable(target)
+        if expected is not None and original != expected:
+            raise ConflictError("The ledger changed since the preview was prepared; nothing was written. Retry.")
+        seeded = new_include_seed(snapshot, target) + original
+        with candidate_file(target, _appended_or_report(target, seeded, texts)) as candidate:
+            if validated is None:
+                warnings = validate_candidate(
+                    candidate,
+                    target,
+                    allow_errors=allow_errors,
+                    snapshot=snapshot,
+                    stages_pad=stages_pad,
+                    stages_open=_only_opens(texts),
+                    pad_from=pad_from,
+                    pad_date_explicit=pad_date_explicit,
+                    operating_defaults=operating_defaults,
+                    appended_costs=_holds_cost(texts),
+                    appended_prices=_holds_price(texts),
+                    appended_fills=_leaves_amount(texts),
+                )
+            snapshot.verify()
+            if original_stat is None:
+                stopping.check()
+                try:
+                    claim_new_file(candidate, target)
+                except FileExistsError as exc:
+                    raise ConflictError(f"Already exists: {target}; nothing was overwritten.") from exc
+                except PermissionError as exc:
+                    raise AuthError(f"The filesystem refused to create {target}; nothing was written.") from exc
+            else:
+                replace_checked(target, candidate, original, original_stat)
+            _COMMITS[0] += 1
+    if validated is not None:
+        return validated
+    return warnings + respelled_account_notes(texts, snapshot)
+
+
+def _is_marked_float(value: Any) -> bool:
+    from bea_engine.amounts import JsonFloat
+
+    return isinstance(value, JsonFloat)
+
+
+def _exact_metadata_number(number: Any) -> Any:
+    """Refuse a JSON float in typed metadata: `Decimal(0.1)` would persist its binary expansion."""
+    if isinstance(number, bool):
+        raise ValueError(f"expected a decimal string, got {number!r}")
+    from bea_engine.amounts import decimal_string_hint, with_ascii_sign
+
+    if _is_marked_float(number):
+        raise ValueError(
+            f"JSON float {number.literal} cannot represent a decimal exactly. {decimal_string_hint(number, 'number')}"
+        )
+    if isinstance(number, float):
+        raise ValueError(
+            f"JSON float {number!r} cannot represent a decimal exactly. {decimal_string_hint(number, 'number')}"
+        )
+    if isinstance(number, str):
+        # Validation reads a leading U+2212 as `-`, as every amount does (w1/397); Decimal cannot.
+        return with_ascii_sign(number)
+    return number
+
+
+def metadata_for_write(meta: dict[str, Any]) -> dict[str, Any]:
+    """Restore typed JSON metadata; source locations never become ledger metadata."""
+    from decimal import Decimal, InvalidOperation
+
+    from beancount.core.amount import Amount
+
+    from bea_engine.ledger.text import parse_iso_date
+
+    result = {}
+    for key, value in meta.items():
+        if key in {"filename", "lineno"} or key.startswith("__"):
+            continue
+        if isinstance(value, dict):
+            kind = value.get("kind")
+            try:
+                if kind == "number":
+                    value = Decimal(_exact_metadata_number(value["value"]))
+                elif kind == "date":
+                    value = parse_iso_date(value["value"])
+                elif kind == "amount":
+                    value = Amount(Decimal(_exact_metadata_number(value["number"])), value["currency"])
+                else:
+                    raise LedgerError(f"Unsupported metadata value for {key!r}.")
+            except InvalidOperation as exc:
+                # Decimal's own message is a bare exception class list.
+                raise LedgerError(
+                    f"Invalid {kind!r} metadata for {key!r}: expected a decimal string such as '1.25'."
+                ) from exc
+            except TypeError as exc:
+                # A non-string where a string belongs: the raw TypeError names
+                # Python types, not the tagged shape (w5/738).
+                expected = "'YYYY-MM-DD' string" if kind == "date" else "decimal string such as '1.25'"
+                raise LedgerError(f"Invalid {kind!r} metadata for {key!r}: expected a {expected}.") from exc
+            except (KeyError, ValueError) as exc:
+                raise LedgerError(f"Invalid {kind!r} metadata for {key!r}: {exc}") from exc
+        elif isinstance(value, bool):
+            pass
+        elif _is_marked_float(value):
+            # A marked float refused as one: quoting the literal, not the
+            # double's expansion (w5/735). Plain floats keep the historical
+            # coercion below; only parsed JSON carries the mark.
+            _exact_metadata_number(value)
+        elif isinstance(value, int | float):
+            # JSON numbers arrive as int/float; Beancount's printer only accepts Decimal.
+            value = Decimal(str(value))
+        result[key] = value
+    return result

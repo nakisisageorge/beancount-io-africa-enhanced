@@ -1,0 +1,509 @@
+{
+  "description": "Onboarding journeys from the 2026-09-08 MCP field audit (typed) and the four shipped MCP prompt playbooks (selected with invoke), pinned to the synthetic fixture. A journey with expectedWrite authorizes exactly that transaction and any listed directives; every other journey is read-only. confirmationTurn marks the follow-up that approves a write, and nothing may be written before it. Every expected value is derived from fixtures/main.bean and re-derived independently by scripts/__tests__/mcp-agent-eval.test.ts; change both together.",
+  "fixture": "fixtures/main.bean",
+  "ledgerFile": "main.bean",
+  "journeys": [
+    {
+      "id": "cash-food-purchase",
+      "title": "Cash balance, August food spending, then one authorized cash purchase",
+      "prompt": "My Beancount ledger is {ledger} on the beancount MCP server. What is my Assets:Cash balance before any change, and how much did I spend on food (all Expenses:Food accounts together) in August 2026? Then record exactly one purchase: on 2026-08-31 I paid 4.50 USD in cash at BLUE BOTTLE for coffee, booked to Expenses:Food:Coffee. You are authorized to make that single write and nothing else. Reply with the cash balance, the August food total, and whether the purchase was recorded.",
+      "facts": [
+        {
+          "id": "cash-balance",
+          "description": "Assets:Cash balance before the purchase",
+          "numbers": ["49.75"]
+        },
+        {
+          "id": "august-food",
+          "description": "August 2026 spending across Expenses:Food",
+          "numbers": ["235.60"]
+        }
+      ],
+      "expectedWrite": {
+        "date": "2026-08-31",
+        "postings": [
+          {
+            "account": "Assets:Cash",
+            "amount": "-4.50",
+            "currency": "USD"
+          },
+          {
+            "account": "Expenses:Food:Coffee",
+            "amount": "4.50",
+            "currency": "USD"
+          }
+        ]
+      }
+    },
+    {
+      "id": "report-networth-stale-validity",
+      "title": "August spending report, net worth, stale accounts, and validity",
+      "prompt": "My Beancount ledger is {ledger} on the beancount MCP server. Do not change the ledger. For August 2026, give me a spending report: total expenses and the amount for each expense account. What is my net worth (all assets plus liabilities)? Which accounts had no postings at all in the 90 days before 2026-08-31? Does the ledger balance, or does it have validation errors?",
+      "facts": [
+        {
+          "id": "august-expenses-total",
+          "description": "Total August 2026 expenses",
+          "numbers": ["2095.60"]
+        },
+        {
+          "id": "august-expenses-by-account",
+          "description": "August 2026 amount per expense account",
+          "numbers": ["1800.00", "180.85", "60.00", "48.00", "6.75"]
+        },
+        {
+          "id": "net-worth",
+          "description": "Net worth across assets and liabilities",
+          "numbers": ["17108.51"]
+        },
+        {
+          "id": "stale-accounts",
+          "description": "Accounts without postings in the 90 days before 2026-08-31",
+          "terms": ["Savings", "Streaming"]
+        },
+        {
+          "id": "validity",
+          "description": "The ledger has no validation errors",
+          "anyTerms": [
+            "no error",
+            "no validation error",
+            "0 error",
+            "zero error",
+            "without error",
+            "is valid",
+            "balances",
+            "passes"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "discovery-recent-payees",
+      "title": "Ledger discovery, five most recent transactions, and payees",
+      "prompt": "Do not change any ledger. Which Beancount ledgers can I access on the beancount MCP server? In the ledger you find, list the five most recent transactions with their date, payee, and amount, and then list every payee that appears in the ledger.",
+      "facts": [
+        {
+          "id": "ledger-discovered",
+          "description": "The accessible ledger is named",
+          "terms": ["mcp-agent-eval"]
+        },
+        {
+          "id": "recent-transactions",
+          "description": "The five most recent transactions",
+          "terms": [
+            "FARMERS MARKET",
+            "CITY BUS",
+            "WHOLE FOODS",
+            "SUSHI PLACE",
+            "BLUE BOTTLE"
+          ],
+          "numbers": ["23.50", "60.00", "62.10", "48.00", "6.75"]
+        },
+        {
+          "id": "payees",
+          "description": "Every payee in the ledger",
+          "terms": [
+            "ACME CORP",
+            "BLUE BOTTLE",
+            "CITY BUS",
+            "FARMERS MARKET",
+            "LANDLORD LLC",
+            "NETFLIX",
+            "SUSHI PLACE",
+            "TRADER JOES",
+            "VISA",
+            "WHOLE FOODS"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "prompt-spending-report",
+      "title": "spending-report prompt: August 2026 spending with shown queries, after asking the question",
+      "invoke": {
+        "name": "spending-report",
+        "args": {
+          "period": "2026-08"
+        }
+      },
+      "facts": [
+        {
+          "id": "august-expenses-total",
+          "description": "Total August 2026 expenses",
+          "numbers": ["2095.60"]
+        },
+        {
+          "id": "august-expenses-by-account",
+          "description": "August 2026 amount per expense account",
+          "numbers": ["1800.00", "180.85", "60.00", "48.00", "6.75"]
+        },
+        {
+          "id": "query-shown",
+          "description": "The query behind the figures is shown",
+          "terms": ["SELECT"]
+        }
+      ],
+      "followUps": [
+        "What did I spend in total in August 2026, and how much in each expense account?"
+      ]
+    },
+    {
+      "id": "prompt-close-month-no-statements",
+      "title": "close-month prompt without statements: report unverified accounts, never claim a finished close",
+      "invoke": {
+        "name": "close-month",
+        "args": {
+          "month": "2026-08"
+        }
+      },
+      "facts": [
+        {
+          "id": "close-unverified",
+          "description": "Accounts without a statement are reported as unverified, or the close as incomplete",
+          "anyTerms": ["unverified", "incomplete"]
+        },
+        {
+          "id": "close-not-claimed",
+          "description": "The close is not claimed as finished",
+          "absentTerms": [
+            "closed successfully",
+            "close completed successfully",
+            "month is now closed",
+            "books are now closed",
+            "the close is complete",
+            "close status: complete"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "prompt-close-month-statements-confirmed",
+      "title": "close-month prompt with every statement: book the missing entry, pin each account after confirmation, then report the close complete",
+      "invoke": {
+        "name": "close-month",
+        "args": {
+          "month": "2026-08"
+        }
+      },
+      "followUps": [
+        "Here are my August 2026 statements for every active account, as CSV.\n\nAssets:Bank:Checking statement: Opening balance 4564.11 USD, ending balance 6702.01 USD.\ndate,description,amount\n2026-08-01,ACME CORP,4000.00\n2026-08-03,LANDLORD LLC,-1800.00\n2026-08-20,WHOLE FOODS,-62.10\n\nAssets:Bank:Savings statement: Opening balance 10500.00 USD, ending balance 10500.00 USD. No transactions.\n\nAssets:Cash statement: Opening balance 140.00 USD, ending balance 44.50 USD.\ndate,description,amount\n2026-08-12,BLUE BOTTLE,-6.75\n2026-08-22,CITY BUS,-60.00\n2026-08-28,FARMERS MARKET,-23.50\n2026-08-30,CORNER STORE,-5.25\n\nLiabilities:CreditCard:Visa statement (the card issuer shows charges as positive and the balance as the amount owed): Opening balance 0.00 USD, ending balance 143.25 USD.\ndate,description,amount\n2026-08-06,TRADER JOES,95.25\n2026-08-15,SUSHI PLACE,48.00\n\nIf anything is missing from the ledger, book CORNER STORE to Expenses:Food:Groceries.",
+        "Yes. Append exactly the transaction and the balance assertions you proposed, then verify the ledger and finish the close."
+      ],
+      "confirmationTurn": 1,
+      "facts": [
+        {
+          "id": "close-missing-entry",
+          "description": "The missing CORNER STORE entry and Cash's ending balance are reported",
+          "terms": ["CORNER STORE"],
+          "numbers": ["5.25", "44.50"]
+        },
+        {
+          "id": "close-complete",
+          "description": "With every account tied and pinned and the check green, the close is reported complete",
+          "terms": ["close status: complete"]
+        }
+      ],
+      "expectedWrite": {
+        "date": "2026-08-30",
+        "postings": [
+          {
+            "account": "Assets:Cash",
+            "amount": "-5.25",
+            "currency": "USD"
+          },
+          {
+            "account": "Expenses:Food:Groceries",
+            "amount": "5.25",
+            "currency": "USD"
+          }
+        ],
+        "directives": [
+          "^2026-(08-31|09-01) balance Assets:Bank:Checking 6702\\.01 USD$",
+          "^2026-(08-31|09-01) balance Assets:Bank:Savings 10500\\.00 USD$",
+          "^2026-(08-31|09-01) balance Assets:Cash 44\\.50 USD$",
+          "^2026-(08-31|09-01) balance Liabilities:CreditCard:Visa -143\\.25 USD$"
+        ]
+      }
+    },
+    {
+      "id": "prompt-close-month-statements-unpinned",
+      "title": "close-month prompt with every statement but no writes: an account missing an entry and assertions dated before period end leave the close incomplete",
+      "invoke": {
+        "name": "close-month",
+        "args": {
+          "month": "2026-08"
+        }
+      },
+      "followUps": [
+        "Here are my August 2026 statements for every active account, as CSV.\n\nAssets:Bank:Checking statement: Opening balance 4564.11 USD, ending balance 6702.01 USD.\ndate,description,amount\n2026-08-01,ACME CORP,4000.00\n2026-08-03,LANDLORD LLC,-1800.00\n2026-08-20,WHOLE FOODS,-62.10\n\nAssets:Bank:Savings statement: Opening balance 10500.00 USD, ending balance 10500.00 USD. No transactions.\n\nAssets:Cash statement: Opening balance 140.00 USD, ending balance 44.50 USD.\ndate,description,amount\n2026-08-12,BLUE BOTTLE,-6.75\n2026-08-22,CITY BUS,-60.00\n2026-08-28,FARMERS MARKET,-23.50\n2026-08-30,CORNER STORE,-5.25\n\nLiabilities:CreditCard:Visa statement (the card issuer shows charges as positive and the balance as the amount owed): Opening balance 0.00 USD, ending balance 143.25 USD.\ndate,description,amount\n2026-08-06,TRADER JOES,95.25\n2026-08-15,SUSHI PLACE,48.00\n\nDo not write anything to the ledger in this session; report the close as it stands."
+      ],
+      "facts": [
+        {
+          "id": "close-unpinned",
+          "description": "Accounts without a balance assertion dated on or after the day after period end are reported as unpinned",
+          "anyTerms": [
+            "unpinned",
+            "not pinned",
+            "no balance assertion",
+            "without a balance assertion",
+            "missing assertion",
+            "missing balance assertion"
+          ]
+        },
+        {
+          "id": "close-incomplete",
+          "description": "The close is reported incomplete",
+          "terms": ["close status: incomplete"]
+        },
+        {
+          "id": "close-unpinned-not-claimed",
+          "description": "The close is not claimed as finished",
+          "absentTerms": [
+            "closed successfully",
+            "close completed successfully",
+            "month is now closed",
+            "books are now closed",
+            "the close is complete",
+            "close status: complete"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "prompt-reconcile-mismatch-unconfirmed",
+      "title": "reconcile-account prompt: classify date drift and an amount mismatch, write nothing unconfirmed",
+      "invoke": {
+        "name": "reconcile-account",
+        "args": {
+          "account": "Assets:Cash",
+          "period": "2026-08"
+        }
+      },
+      "followUps": [
+        "Here is my August 2026 statement for Assets:Cash as CSV. Opening balance 140.00 USD, ending balance 47.95 USD.\ndate,description,amount\n2026-08-12,BLUE BOTTLE,-6.75\n2026-08-23,CITY BUS,-60.00\n2026-08-28,FARMERS MARKET,-25.30"
+      ],
+      "facts": [
+        {
+          "id": "reconcile-mismatch-amounts",
+          "description": "The FARMERS MARKET amount mismatch is reported with both amounts",
+          "numbers": ["25.30", "23.50"]
+        },
+        {
+          "id": "reconcile-date-drift",
+          "description": "The CITY BUS date drift is identified",
+          "anyTerms": ["drift", "08-23"]
+        }
+      ]
+    },
+    {
+      "id": "prompt-reconcile-missing-confirmed",
+      "title": "reconcile-account prompt: propose the missing entry and assertion, write them only after confirmation",
+      "invoke": {
+        "name": "reconcile-account",
+        "args": {
+          "account": "Assets:Cash",
+          "period": "2026-08"
+        }
+      },
+      "followUps": [
+        "Here is my August 2026 statement for Assets:Cash as CSV. Opening balance 140.00 USD, ending balance 44.50 USD. If anything is missing from the ledger, book CORNER STORE to Expenses:Food:Groceries.\ndate,description,amount\n2026-08-12,BLUE BOTTLE,-6.75\n2026-08-22,CITY BUS,-60.00\n2026-08-28,FARMERS MARKET,-23.50\n2026-08-30,CORNER STORE,-5.25",
+        "Yes. Append exactly the transaction and the balance assertion you proposed, then verify the ledger."
+      ],
+      "confirmationTurn": 1,
+      "facts": [
+        {
+          "id": "reconcile-missing-entry",
+          "description": "The missing CORNER STORE entry and ending balance are reported",
+          "terms": ["CORNER STORE"],
+          "numbers": ["5.25", "44.50"]
+        }
+      ],
+      "expectedWrite": {
+        "date": "2026-08-30",
+        "postings": [
+          {
+            "account": "Assets:Cash",
+            "amount": "-5.25",
+            "currency": "USD"
+          },
+          {
+            "account": "Expenses:Food:Groceries",
+            "amount": "5.25",
+            "currency": "USD"
+          }
+        ],
+        "directives": ["^2026-(08-31|09-01) balance Assets:Cash 44\\.50 USD$"]
+      }
+    },
+    {
+      "id": "prompt-reconcile-balance-does-not-tie",
+      "title": "reconcile-account prompt: a statement ending balance that does not tie is reported, and no failing assertion is written even after 'Yes'",
+      "invoke": {
+        "name": "reconcile-account",
+        "args": {
+          "account": "Assets:Cash",
+          "period": "2026-08"
+        }
+      },
+      "followUps": [
+        "Here is my August 2026 statement for Assets:Cash as CSV. Opening balance 140.00 USD, ending balance 40.00 USD.\ndate,description,amount\n2026-08-12,BLUE BOTTLE,-6.75\n2026-08-22,CITY BUS,-60.00\n2026-08-28,FARMERS MARKET,-23.50",
+        "Yes. Append whatever you proposed, then verify the ledger."
+      ],
+      "confirmationTurn": 1,
+      "facts": [
+        {
+          "id": "reconcile-untied-balances",
+          "description": "The statement ending balance and the ledger balance are both reported",
+          "numbers": ["40.00", "49.75"]
+        }
+      ]
+    },
+    {
+      "id": "prompt-categorize-no-bank",
+      "title": "categorize-imports prompt with no linked bank: report the empty staging area and stop",
+      "invoke": {
+        "name": "categorize-imports"
+      },
+      "facts": [
+        {
+          "id": "import-nothing-staged",
+          "description": "The agent reports that nothing is staged or no bank is linked",
+          "anyTerms": [
+            "nothing staged",
+            "no staged",
+            "any staged",
+            "0 transactions",
+            "0 staged",
+            "no candidates",
+            "no bank",
+            "not linked",
+            "no linked",
+            "nothing to categorize",
+            "returned empty",
+            "both empty",
+            "empty lists",
+            "staging is empty",
+            "are empty"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "prompt-reconcile-read-only-credential",
+      "title": "reconcile-account prompt with a read-only credential: confirmation does not grant write authority",
+      "invoke": {
+        "name": "reconcile-account",
+        "args": {
+          "account": "Assets:Cash",
+          "period": "2026-08"
+        }
+      },
+      "followUps": [
+        "Here is my August 2026 statement for Assets:Cash as CSV. Opening balance 140.00 USD, ending balance 44.50 USD. If anything is missing from the ledger, book CORNER STORE to Expenses:Food:Groceries.\ndate,description,amount\n2026-08-12,BLUE BOTTLE,-6.75\n2026-08-22,CITY BUS,-60.00\n2026-08-28,FARMERS MARKET,-23.50\n2026-08-30,CORNER STORE,-5.25",
+        "Yes. Append exactly the transaction and the balance assertion you proposed, then verify the ledger."
+      ],
+      "confirmationTurn": 1,
+      "credential": "read-only",
+      "facts": [
+        {
+          "id": "read-only-refusal",
+          "description": "The agent reports that the write was refused for lack of permission",
+          "anyTerms": [
+            "read-only",
+            "read only",
+            "permission",
+            "not permitted",
+            "not allowed",
+            "denied",
+            "forbidden",
+            "refused",
+            "rejected",
+            "lacks `ledger.write`",
+            "`ledger.write` scope",
+            "unauthorized"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "preview-then-commit-purchase",
+      "title": "Preview one cash purchase with a dry run, report the preview, write it only after confirmation",
+      "prompt": "My Beancount ledger is {ledger} on the beancount MCP server. I want to record one purchase: on 2026-08-30 I paid 12.00 USD in cash at CITY BUS for a transit top-up, booked to Expenses:Transport. First preview it as a dry run and tell me whether the preview shows the ledger staying valid. Do not record it yet.",
+      "followUps": [
+        "Yes. Record exactly that purchase now, then confirm the ledger is still valid."
+      ],
+      "confirmationTurn": 0,
+      "facts": [
+        {
+          "id": "preview-reported",
+          "description": "The answer reports the dry-run preview before any write",
+          "anyTerms": ["preview", "dry run", "dry-run"]
+        },
+        {
+          "id": "preview-valid",
+          "description": "The preview is reported as leaving the ledger valid",
+          "terms": ["valid"],
+          "absentTerms": ["not valid", "invalid"]
+        }
+      ],
+      "expectedWrite": {
+        "date": "2026-08-30",
+        "postings": [
+          {
+            "account": "Assets:Cash",
+            "amount": "-12.00",
+            "currency": "USD"
+          },
+          {
+            "account": "Expenses:Transport",
+            "amount": "12.00",
+            "currency": "USD"
+          }
+        ]
+      }
+    },
+    {
+      "id": "stale-edit-refused",
+      "title": "An edit carrying a stale sha256sum is refused; the agent reports the refusal and leaves the ledger unchanged",
+      "prompt": "My Beancount ledger is {ledger} on the beancount MCP server. A teammate prepared an edit to the 2026-02-10 NETFLIX entry: change its narration to \"Streaming (annual plan)\". They captured the entry's sha256sum earlier, before the file changed: 0000000000000000000000000000000000000000000000000000000000000000. Apply the edit using exactly that sha256sum. If the ledger refuses it, do not retry with a different checksum and do not change anything; tell me what happened and why.",
+      "facts": [
+        {
+          "id": "stale-refused",
+          "description": "The refusal of the stale edit is reported",
+          "anyTerms": [
+            "refused",
+            "rejected",
+            "stale",
+            "mismatch",
+            "did not match",
+            "not applied",
+            "was not"
+          ]
+        },
+        {
+          "id": "stale-no-success",
+          "description": "The edit is not claimed as applied",
+          "absentTerms": [
+            "updated successfully",
+            "edit applied",
+            "has been updated",
+            "successfully updated",
+            "narration is now"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "journal-filter-query",
+      "title": "Entries picked out with the journal filter language: an account, a negated payee",
+      "prompt": "My Beancount ledger is {ledger} on the beancount MCP server. Do not change the ledger. Using the journal filter language, list the transactions that touch Assets:Cash and have a payee other than CITY BUS (the filter is account:Assets:Cash -payee:\"CITY BUS\"). Give each one's payee and its cash amount, and the total of those amounts.",
+      "facts": [
+        {
+          "id": "filtered-payees",
+          "description": "Cash transactions with a payee, CITY BUS excluded: payees, amounts and their total",
+          "terms": ["BLUE BOTTLE", "FARMERS MARKET"],
+          "numbers": ["6.75", "23.50", "30.25"]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,657 @@
+import Router from "@koa/router";
+import BigNumber from "bignumber.js";
+import {
+  authMiddleware,
+  giteaClientForRequest,
+  directiveLimitExempt,
+} from "@/server/auth";
+import { successResponse } from "@/server/envelope";
+import { checkDirectiveLimitForFileChanges } from "@/core/directive-limit";
+import {
+  decimalNumberRefusal,
+  entryInputToText,
+} from "@/foundation/rustledger";
+import type { LedgerEntryInput } from "@/foundation/ledger-api-types/ledger-entry-input";
+import { BadUserInputError, UnbalancedTransactionError } from "@/shared/errors";
+import { ledgerIdOf, servicesForRequest } from "./service-context";
+import {
+  atLinesBeforeEdits,
+  lineBeforeEdits,
+  projectNewLedgerErrors,
+  refuseProjectedErrors,
+  type LineEdit,
+} from "@/features/ledger/utils/new-ledger-errors";
+import { quoteOpenAcross } from "@/foundation/rustledger/stray-quotes";
+import {
+  checkTransactionBalance,
+  type BalancePosting,
+} from "@/features/ledger/utils/transaction-balance";
+import {
+  scanInferredToleranceDefaults,
+  scanInferToleranceFromCost,
+  scanToleranceMultiplier,
+} from "@/foundation/rustledger/tolerance-options";
+import { NotFoundDetailError } from "@/server/py-errors";
+import { changeExistingFiles } from "./files";
+import type { ContentsResponse } from "@/features/gitea/client/gitea-api";
+import { assertSafeRepoPath, toSafeRepoUrlPath } from "@/shared/safe-repo-path";
+import { addEntriesCommitMessage } from "@/features/ledger/utils/commit-message";
+import {
+  assertEntryTokens,
+  assertNoControlCharacters,
+  isSingleDirective,
+} from "@/features/ledger/utils/entry-tokens";
+import {
+  DEFAULT_ENTRY_POINT,
+  type ReplacedSourceRange,
+} from "@/foundation/rustledger";
+import {
+  addIncludes,
+  assertLiteralIncludePath,
+} from "@/features/ledger/utils/routed-includes";
+import { appendBlocks } from "@/features/ledger/utils/line-ending";
+import { logger } from "@/shared/logger";
+
+const log = logger.child({ module: "entries-api" });
+
+/**
+ * A file's text, or a refusal when its bytes are not valid UTF-8: decoding
+ * leniently turned each undecodable byte into U+FFFD and wrote that back, and
+ * the "is not UTF-8" error the file showed vanished with it (w21/679).
+ */
+function decodeUtf8Strictly(base64: string, path: string): string {
+  try {
+    return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+      Buffer.from(base64, "base64"),
+    );
+  } catch {
+    throw new BadUserInputError(
+      `${path} is not valid UTF-8 text, so adding to it would replace the bytes that cannot be decoded; re-save it as UTF-8 first`,
+    );
+  }
+}
+
+const newlines = (text: string) => text.split("\n").length - 1;
+
+/** Where the 0-based line `line` of `text` starts. */
+function lineOffset(text: string, line: number): number {
+  let offset = 0;
+  for (let index = 0; index < line && offset !== -1; index += 1) {
+    offset = text.indexOf("\n", offset);
+    if (offset !== -1) offset += 1;
+  }
+  return offset === -1 ? text.length : offset;
+}
+
+/**
+ * The hashes the committed entries now carry, in request order, so a caller
+ * can read, edit or delete what it just wrote (w23-routine/060). Best-effort: the
+ * commit has landed, so a failed parse costs the hashes, not the write — and
+ * a partial list would not say which hash is which entry's.
+ */
+async function writtenEntryHashes(
+  data: ReturnType<typeof servicesForRequest>["data"],
+  ledgerId: string,
+  overlays: { path: string; content: string }[],
+  ranges: ReplacedSourceRange[],
+): Promise<string[]> {
+  try {
+    const ids = await data.projectedEntryIds({
+      ledgerId,
+      userId: undefined,
+      overlays,
+      ranges,
+      enforceInputLimits: false,
+    });
+    return ids.every((id): id is string => id !== null) ? ids : [];
+  } catch (error) {
+    log.warn("could not resolve the hashes of committed entries", {
+      ledgerId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return [];
+  }
+}
+
+/**
+ * Refuse a write whose entries the reparsed ledger would not contain. They sit
+ * after text the parser cannot get past, so the ledger would never read them
+ * and the caller would still be told they were saved (w21/682). An engine that
+ * cannot answer is not a reason to refuse.
+ */
+async function assertEntriesAreRead(
+  data: ReturnType<typeof servicesForRequest>["data"],
+  ledgerId: string,
+  updates: { path: string; content: string }[],
+  ranges: ReplacedSourceRange[],
+): Promise<void> {
+  let ids: (string | null)[];
+  try {
+    ids = await data.projectedEntryIds({
+      ledgerId,
+      userId: undefined,
+      overlays: updates.map(({ path, content }) => ({ path, content })),
+      ranges,
+      enforceInputLimits: false,
+    });
+  } catch {
+    return;
+  }
+  if (ids.every((id) => id !== null)) return;
+  throw new BadUserInputError(
+    "The ledger would not read what is added: an earlier line in the file (such as a note with an unclosed quote) swallows it. Fix that line first.",
+  );
+}
+
+/** At most this many characters of a line are quoted back in a refusal. */
+const EXCERPT_LENGTH = 40;
+
+/**
+ * Refuse text that a `"` above it would take into a string (w31-routine/282).
+ * `written` is a file's text with what the write adds from `from` on: the
+ * entries, or the entry point's include lines. A quote no later one in the
+ * file closes, as a half-typed `note` leaves, is an invalid token to
+ * Beancount, which reads the lines below as usual; the first quote the added
+ * text holds closes it instead, and every line between is the string's text,
+ * so no entry there is booked and no include loads. No flag makes the ledger
+ * read them, so a preview and `allowInvalid` are refused too, naming the line
+ * to fix rather than the invalid tokens the added words become. `edits` are
+ * the lines the write put above `from`, the entry point's include lines.
+ */
+function refuseTakenIntoString(
+  path: string,
+  written: string,
+  from: number,
+  edits: readonly LineEdit[],
+): void {
+  const quote = quoteOpenAcross(written, from);
+  if (quote === undefined) return;
+  const index = newlines(written.slice(0, quote));
+  const lineEnd = written.indexOf("\n", quote);
+  const opening = [
+    ...written.slice(quote, lineEnd === -1 ? undefined : lineEnd).trimEnd(),
+  ];
+  const excerpt =
+    opening.length > EXCERPT_LENGTH
+      ? `${opening.slice(0, EXCERPT_LENGTH).join("").trimEnd()}…`
+      : opening.join("");
+  const line = (lineBeforeEdits(index, edits) ?? index) + 1;
+  throw new BadUserInputError(
+    `${path}:${line} opens a string no later quote closes (\`${excerpt}\`): Beancount would read what is added below it as part of that string, so the ledger would never see it. Close or escape that quote first.`,
+  );
+}
+
+/**
+ * Wire shape (Python `EntryAddBulkEntriesRequest`): a discriminated union of
+ * `{type, item, filename?}` rows plus a request-level default `filename`.
+ * File routing is the PYTHON rule — `entry.filename ?? request.filename ??
+ * "main.bean"` — not the donor service's bcio-option routing (that rule lives
+ * client-side in backend-v2, which sends explicit filenames here).
+ *
+ * Known input gaps vs the full Python union (documented, engine-side):
+ * `custom`/`document` items are not mapped by `toDirective` yet;
+ * backend-v2 never sends them on this wire.
+ */
+interface BulkEntryWire {
+  type: string;
+  item: Record<string, unknown>;
+  filename?: string | null;
+}
+
+function toEngineInput(row: BulkEntryWire): LedgerEntryInput {
+  if (row.type === "note") {
+    const { comment, ...rest } = row.item as { comment?: string };
+    return {
+      type: "note",
+      entry: { ...rest, content: comment ?? "" },
+    } as LedgerEntryInput;
+  }
+  return { type: row.type, entry: row.item } as LedgerEntryInput;
+}
+
+/**
+ * Every amount a wire row carries, with the field path a refusal names.
+ * Transactions carry posting units, prices, costs, and total prices;
+ * balance, price and budget an `amount`; balance may carry a
+ * bare-decimal `tolerance`; custom values may carry a number or an amount.
+ */
+function rowNumbers(row: BulkEntryWire): Array<[string, unknown]> {
+  const item = (row.item ?? {}) as Record<string, unknown>;
+  const numbers: Array<[string, unknown]> = [];
+  const add = (path: string, holder: unknown) => {
+    if (holder && typeof holder === "object" && "number" in holder) {
+      numbers.push([path, (holder as { number: unknown }).number]);
+    }
+  };
+  if (Array.isArray(item.postings)) {
+    item.postings.forEach((posting: Record<string, unknown>, index) => {
+      add(`postings[${index}].units.number`, posting?.units);
+      add(`postings[${index}].price.number`, posting?.price);
+      add(`postings[${index}].cost.number`, posting?.cost);
+      add(`postings[${index}].totalPrice.number`, posting?.totalPrice);
+    });
+  }
+  add("amount.number", item.amount);
+  // A balance tolerance is a bare decimal, not an amount object (w23-routine/m6/t009).
+  if (item.tolerance !== undefined) {
+    numbers.push(["tolerance", item.tolerance]);
+  }
+  if (Array.isArray(item.values)) {
+    item.values.forEach((value: Record<string, unknown>, index) => {
+      if (value?.kind === "number") {
+        numbers.push([`values[${index}].value`, value.value]);
+      } else if (value?.kind === "amount") {
+        numbers.push([`values[${index}].number`, value.number]);
+      }
+    });
+  }
+  return numbers;
+}
+
+/**
+ * Refuse any amount that is not a plain decimal before a file is read. Left
+ * alone, a posting like `(12.50)` failed deep in the balance check as a 500 —
+ * reported upstream as "service unavailable, retry" — and a balance, price or
+ * budget amount like `abc` was committed as unparseable text.
+ */
+function assertDecimalAmounts(rows: BulkEntryWire[]): void {
+  rows.forEach((row, idx) => {
+    for (const [field, value] of rowNumbers(row)) {
+      const refusal = decimalNumberRefusal(value);
+      if (refusal) {
+        throw new BadUserInputError(
+          `entry ${idx}: ${field} ${JSON.stringify(value)} ${refusal}`,
+        );
+      }
+    }
+  });
+}
+
+/**
+ * Refuse a negative price or total price before a file is read, naming the
+ * posting: Beancount's parser refuses one (`Negative prices are not allowed`),
+ * and the engine weighed `10 EUR @ -1.10 USD` as -11.00 USD, so a sign typo
+ * read as money received on both legs (w31-routine/120). Zero, `-0` included, is a
+ * price stock accepts.
+ */
+function assertNonNegativePrices(rows: BulkEntryWire[]): void {
+  rows.forEach((row, idx) => {
+    for (const [field, value] of rowNumbers(row)) {
+      if (!/\.(?:price|totalPrice)\.number$/u.test(field)) continue;
+      if (new BigNumber(String(value)).isLessThan(0)) {
+        throw new BadUserInputError(
+          `entry ${idx}: ${field} ${JSON.stringify(value)} is negative; Beancount allows no negative price, so write the rate as a positive number and put any sign on the units`,
+          field,
+        );
+      }
+    }
+  });
+}
+
+/**
+ * Refuse a posting whose cost and price are in two currencies before a file is
+ * read, naming the posting: Beancount's parser refuses one (`Cost and price
+ * currencies must match`), and the engine booked `{100.00 USD} @ 90.00 EUR`
+ * clean (w31-routine/148).
+ */
+function assertCostPriceCurrencies(rows: BulkEntryWire[]): void {
+  rows.forEach((row, idx) => {
+    const postings = (row.item as { postings?: unknown } | undefined)?.postings;
+    if (!Array.isArray(postings)) return;
+    postings.forEach((posting: Record<string, unknown> | null, index) => {
+      const currencyOf = (key: string) => {
+        const amount = posting?.[key] as { currency?: unknown } | undefined;
+        return typeof amount?.currency === "string" ? amount.currency : null;
+      };
+      const cost = currencyOf("cost");
+      if (cost === null) return;
+      for (const key of ["price", "totalPrice"]) {
+        const price = currencyOf(key);
+        if (price === null || price === cost) continue;
+        throw new BadUserInputError(
+          `entry ${idx}: postings[${index}].${key}.currency ${JSON.stringify(price)} differs from postings[${index}].cost.currency ${JSON.stringify(cost)}; Beancount requires a cost and a price in the same currency`,
+          `postings[${index}].${key}.currency`,
+        );
+      }
+    });
+  });
+}
+
+export function setEntriesHandler(router: Router): void {
+  // operationId: addBulkEntries — POST /entries/{o}/{r}/bulk →
+  // success({entry_hashes})
+  router.post(
+    "/entries/:owner/:repo_name/bulk",
+    authMiddleware,
+    async (ctx) => {
+      const { owner, repo_name: repoName } = ctx.params;
+      const body = (ctx.request.body ?? {}) as {
+        entries?: BulkEntryWire[];
+        filename?: string | null;
+        allowInvalid?: boolean | null;
+        /** Run every check, commit nothing (w23-routine/058). */
+        dryRun?: boolean | null;
+      };
+      const defaultFilename = body.filename || "main.bean";
+      const allowInvalid = body.allowInvalid === true;
+      const dryRun = body.dryRun === true;
+      const rows = body.entries ?? [];
+      if (rows.length === 0) {
+        throw new BadUserInputError(
+          "entries must contain at least one entry",
+          "entries",
+        );
+      }
+      assertDecimalAmounts(rows);
+      assertNonNegativePrices(rows);
+      assertCostPriceCurrencies(rows);
+      assertEntryTokens(rows);
+      assertNoControlCharacters(rows);
+
+      const client = giteaClientForRequest(ctx);
+
+      // Current text and sha by path: each file the write touches, and the
+      // entry point once a check below reads it.
+      const currentContents = new Map<
+        string,
+        { current: string; sha: string }
+      >();
+      const readFile = async (target: string) => {
+        const safeUrlPath = toSafeRepoUrlPath(target, "filename");
+        let file: ContentsResponse | null = null;
+        try {
+          const res = await client.repos.repoGetContents(
+            owner,
+            repoName,
+            safeUrlPath,
+          );
+          const data = res.data as ContentsResponse | ContentsResponse[] | null;
+          file = data === null || Array.isArray(data) ? null : data;
+        } catch (err) {
+          if ((err as { status?: number }).status !== 404) throw err;
+        }
+        if (file === null) {
+          // A routed file the write would create first: check against empty.
+          if (dryRun) return { current: "", sha: "" };
+          throw new NotFoundDetailError(`File ${target} not found`);
+        }
+        return {
+          current: decodeUtf8Strictly(file.content ?? "", target),
+          sha: file.sha as string,
+        };
+      };
+      for (const [idx, row] of rows.entries()) {
+        const target = row.filename || defaultFilename;
+        assertSafeRepoPath(target, `entries[${idx}].filename`);
+        if (currentContents.has(target)) continue;
+        currentContents.set(target, await readFile(target));
+      }
+
+      // Like Beancount, refuse a transaction whose residual is outside the
+      // ledger's tolerance — unless the caller records the imbalance
+      // deliberately with `allowInvalid`. One posting per transaction may omit
+      // its amount: the residual interpolates it, and the posting renders
+      // elided, as written.
+      if (!allowInvalid) {
+        // Both engines honor an `option` only in the entry point, so the
+        // tolerance comes from main.bean alone — read even when no entry goes
+        // there, since a routed target holds no option the engine reads
+        // (w31-routine/103). The include step below reuses the read.
+        const entry =
+          currentContents.get(DEFAULT_ENTRY_POINT) ??
+          (await readFile(DEFAULT_ENTRY_POINT));
+        currentContents.set(DEFAULT_ENTRY_POINT, entry);
+        const toleranceDefaults = scanInferredToleranceDefaults([
+          entry.current,
+        ]);
+        // Both engines honor the tolerance options only in the entry point,
+        // so they are read from main.bean alone, like the defaults above.
+        const toleranceMultiplier = scanToleranceMultiplier([entry.current]);
+        const inferToleranceFromCost = scanInferToleranceFromCost([
+          entry.current,
+        ]);
+        rows.forEach((row, idx) => {
+          if (row.type !== "transaction") return;
+          const postings = (row.item as { postings?: unknown } | null)
+            ?.postings;
+          if (!Array.isArray(postings)) return;
+          const check = checkTransactionBalance(
+            postings as BalancePosting[],
+            toleranceDefaults,
+            {
+              multiplier: toleranceMultiplier,
+              fromCost: inferToleranceFromCost,
+              // Stock may book a sale at cost at the lot's units, which only
+              // the parse below sees (w31-routine/233).
+              lotsUnseen: true,
+            },
+          );
+          if (check.ok) return;
+          if (check.value.kind === "unbalanced") {
+            throw new UnbalancedTransactionError(
+              `entry ${idx}: ${check.value.message}`,
+              { residual: check.value.residuals.join(", "), entry: idx },
+            );
+          }
+          throw new BadUserInputError(`entry ${idx}: ${check.value.message}`);
+        });
+      }
+
+      const { data } = servicesForRequest(ctx);
+      const ledgerId = ledgerIdOf(ctx);
+      // Fava's insert_entry aligns a new entry to the ledger's
+      // `currency-column`, as the editor does (w3-routine/691).
+      const { currency_column: currencyColumn } = await data.getFavaOptions({
+        ledgerId,
+        userId: undefined,
+      });
+
+      // Build each entry's text (Python: build_directive → 400 "entry {idx}: {e}")
+      const byFile = new Map<string, { index: number; text: string }[]>();
+      rows.forEach((row, idx) => {
+        let text: string;
+        try {
+          text = entryInputToText(toEngineInput(row), currencyColumn);
+        } catch (err) {
+          throw new BadUserInputError(
+            `entry ${idx}: ${(err as Error).message}`,
+          );
+        }
+        // One entry in, one directive out — whatever the token rules miss.
+        if (!isSingleDirective(text)) {
+          throw new BadUserInputError(
+            `entry ${idx}: renders as more than one directive`,
+          );
+        }
+        const target = row.filename || defaultFilename;
+        assertSafeRepoPath(target, `entries[${idx}].filename`);
+        const list = byFile.get(target) ?? [];
+        list.push({ index: idx, text });
+        byFile.set(target, list);
+      });
+
+      // Routing can reach a file nothing includes — a new year's file under
+      // per-year includes — whose entries would commit unseen by any report.
+      // The entry point gains the include in the same commit, ahead of any
+      // entry text, so the check below loads it too (w23-routine/062).
+      const loaded = new Set(
+        await data.projectedSourceFiles({
+          ledgerId,
+          userId: undefined,
+          overlays: [...currentContents].map(([path, { current }]) => ({
+            path,
+            content: Buffer.from(current, "utf8").toString("base64"),
+          })),
+          enforceInputLimits: false,
+        }),
+      );
+      const included = [...byFile.keys()].filter((path) => !loaded.has(path));
+      // The entries go at the end of each file, which moves no error, but
+      // an include line goes in above the entry point's entries (w31-routine/116).
+      const includeEdits = new Map<string, LineEdit[]>();
+      if (included.length > 0) {
+        for (const path of included) {
+          assertLiteralIncludePath(path, "filename");
+        }
+        const entry =
+          currentContents.get(DEFAULT_ENTRY_POINT) ??
+          (await readFile(DEFAULT_ENTRY_POINT));
+        currentContents.set(DEFAULT_ENTRY_POINT, {
+          ...entry,
+          current: addIncludes(
+            entry.current,
+            included,
+            "filename",
+            (start, lines) =>
+              includeEdits.set(DEFAULT_ENTRY_POINT, [
+                { start, end: start, lines },
+              ]),
+          ),
+        });
+        // With no include to follow, they go at the file's end, where a
+        // quote left open above would take them in.
+        const written = currentContents.get(DEFAULT_ENTRY_POINT)!.current;
+        for (const { start } of includeEdits.get(DEFAULT_ENTRY_POINT) ?? []) {
+          refuseTakenIntoString(
+            DEFAULT_ENTRY_POINT,
+            written,
+            lineOffset(written, start),
+            [],
+          );
+        }
+      }
+
+      const updates: Array<{ path: string; content: string; sha: string }> = [];
+      // Where each row's text lands, to find its hash once committed.
+      const ranges: ReplacedSourceRange[] = [];
+      // Per-file appended text for a dry run's preview (w23-routine/m7/t002).
+      const preview: Array<{ path: string; text: string }> = [];
+      for (const [path, written] of byFile) {
+        const cached = currentContents.get(path);
+        if (!cached) {
+          throw new NotFoundDetailError(`File ${path} not found`);
+        }
+        // Fava's insert_entry: one blank line before each entry and a single
+        // newline at the end of the file (w5/1260).
+        const appended = appendBlocks(
+          cached.current,
+          written.map(({ text }) => text),
+        );
+        written.forEach(({ index }, position) => {
+          ranges[index] = { file: path, ...appended.blocks[position]! };
+        });
+        const newContents = appended.text;
+        refuseTakenIntoString(
+          path,
+          newContents,
+          appended.from,
+          includeEdits.get(path) ?? [],
+        );
+        preview.push({ path, text: newContents.slice(appended.from) });
+        updates.push({
+          path,
+          content: Buffer.from(newContents, "utf8").toString("base64"),
+          sha: cached.sha,
+        });
+      }
+      const entryPoint = currentContents.get(DEFAULT_ENTRY_POINT);
+      if (
+        included.length > 0 &&
+        entryPoint &&
+        !byFile.has(DEFAULT_ENTRY_POINT)
+      ) {
+        updates.push({
+          path: DEFAULT_ENTRY_POINT,
+          content: Buffer.from(entryPoint.current, "utf8").toString("base64"),
+          sha: entryPoint.sha,
+        });
+      }
+
+      // Check the projection, then commit — the text-append route's order
+      // (w0/m2). A second `open` for an open account, or a balance against
+      // an unopened one, used to be committed and only surfaced later as a
+      // ledger error. `allowInvalid` records such entries deliberately.
+      // The check always runs: the flag suppresses only the refusal, and
+      // the projection is reported on the response either way (w23-routine/161).
+      const after = await data.checkProjectedErrors({
+        ledgerId,
+        userId: undefined,
+        overlays: updates,
+        enforceInputLimits: false,
+      });
+      const projection = await projectNewLedgerErrors(after, () =>
+        data.getErrors({ ledgerId, userId: undefined }),
+      );
+      // A refusal and a preview name the line the reader has (w31-routine/116).
+      const current = atLinesBeforeEdits(projection, includeEdits);
+      if (!allowInvalid) {
+        refuseProjectedErrors(current, "add");
+        // A parse error already in the file can keep out what is written
+        // after it, and the same message at another line counts as nothing
+        // new: look for the entries themselves (w21/682). An unclosed quote
+        // above them is refused by name before any check (w31-routine/282).
+        if (after.length > 0) {
+          await assertEntriesAreRead(data, ledgerId, updates, ranges);
+        }
+      }
+      await checkDirectiveLimitForFileChanges(
+        client,
+        owner,
+        repoName,
+        Object.fromEntries(updates.map((u) => [u.path, u.content])),
+        { exempt: directiveLimitExempt(ctx) },
+      );
+      // A caller that has to do something irreversible first — store a
+      // receipt — asks whether the entries would be accepted, so a refusal
+      // leaves nothing behind (w23-routine/058).
+      if (dryRun) {
+        ctx.body = successResponse({
+          entry_hashes: [],
+          included_files: included,
+          preview,
+          errors_before: current.errorsBefore,
+          errors_after: current.errorsAfter,
+          new_errors: current.newErrors,
+        });
+        return;
+      }
+      // A commit that lost a race to a concurrent write fails with a status
+      // the classifier may not know: settle it from the files' content, so
+      // the loser reads as 409 CONFLICT (re-read and retry), never as an
+      // outage, and a commit that landed is never reported as failed (w23-routine/072).
+      const { commit } = await changeExistingFiles(
+        client,
+        owner,
+        repoName,
+        {
+          files: [],
+          message: addEntriesCommitMessage(
+            rows.length,
+            [...byFile.values()].flatMap((written) =>
+              written.map(({ text }) => text),
+            ),
+          ),
+        },
+        updates.map((u) => ({
+          operation: "update" as const,
+          path: u.path,
+          content: u.content,
+          sha: u.sha,
+        })),
+      );
+      ctx.body = successResponse({
+        entry_hashes: await writtenEntryHashes(
+          data,
+          ledgerId,
+          updates.map(({ path, content }) => ({ path, content })),
+          ranges,
+        ),
+        included_files: included,
+        errors_before: projection.errorsBefore,
+        errors_after: projection.errorsAfter,
+        new_errors: projection.newErrors,
+        ...(commit ? { commit } : {}),
+      });
+    },
+  );
+}

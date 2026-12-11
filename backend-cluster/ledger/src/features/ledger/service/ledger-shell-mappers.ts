@@ -1,0 +1,712 @@
+import type { AmountValue, CellValue, QueryResult } from "@rustledger/wasm";
+import BigNumber from "bignumber.js";
+import { formatCellValue } from "@/foundation/rustledger";
+import {
+  bookedNumber,
+  decimalTextWithPythonContext,
+} from "@/foundation/rustledger/decimal-context";
+import type { ShellQueryResult } from "./ledger-shell-types";
+import { STRING_LITERAL_ROOT } from "./bql-select-aliases";
+import {
+  amountKindOfSelectExpression,
+  IDENT_RE,
+  STRING_FUNCTIONS,
+  typeOfSelectExpression,
+} from "./bql-expression-typer";
+
+type ShellCell = string | number | boolean | null | Record<string, unknown>;
+
+/**
+ * A fava `SimpleCounterInventory` — `{ currency: number }` — the shape the
+ * dashboard's holdings/query tables render (each entry is a "<number> <currency>"
+ * line). Values are decimal strings.
+ */
+type CurrencyMap = Record<string, string>;
+
+function isInventoryCell(
+  cell: CellValue,
+): cell is { positions: { units: AmountValue }[] } {
+  return typeof cell === "object" && cell !== null && "positions" in cell;
+}
+
+function isPositionCell(cell: CellValue): cell is { units: AmountValue } {
+  return typeof cell === "object" && cell !== null && "units" in cell;
+}
+
+function isAmountCell(cell: CellValue): cell is AmountValue {
+  return (
+    typeof cell === "object" &&
+    cell !== null &&
+    "number" in cell &&
+    "currency" in cell
+  );
+}
+
+/** Digits after the decimal point as written, an exponent moving the point. */
+function writtenScale(source: string): number {
+  const match = /^[+-]?(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/u.exec(source);
+  if (!match) return 0;
+  const fraction = match[2]?.length ?? 0;
+  return Math.max(0, fraction - Number(match[3] ?? 0));
+}
+
+/**
+ * Port of fava's `simple_units`: reduce a list of `{ number, currency }` units
+ * to a `{ currency: number }` map, summing per currency and **dropping zero
+ * balances** (fava's `SimpleCounterInventory.add` pops a key when it nets to
+ * zero — so a fully-zero inventory serialises to `{}`, an empty cell).
+ */
+function unitsToCurrencyMap(units: AmountValue[]): CurrencyMap {
+  const groups = new Map<string, string[]>();
+  units.forEach(({ number, currency }) => {
+    const list = groups.get(currency) ?? [];
+    list.push(number);
+    groups.set(currency, list);
+  });
+  const out: CurrencyMap = {};
+  groups.forEach((numbers, currency) => {
+    const total = numbers.reduce((acc, n) => acc.plus(n), new BigNumber(0));
+    if (total.isZero()) return; // fava drops zero-net balances
+    // Preserve the original decimal formatting (e.g. "2950.00") when a currency
+    // has a single position — the common case for these grouped holdings rows;
+    // a repeated currency is summed at the widest scale written, as the tree and
+    // series serializers do: `toString()` sent `5e-7` and dropped trailing zeros
+    // (`1250.50` → `1250.5`) (w21/125, w21/329).
+    // The sum is one more operation, so it rounds like stock's (w31-routine/117).
+    out[currency] =
+      numbers.length === 1
+        ? numbers[0]
+        : formatShellDecimal(
+            total.toFixed(Math.max(...numbers.map(writtenScale))),
+          );
+  });
+  return out;
+}
+
+/**
+ * Whether a result column is the `meta` column: bare, or an alias rooted in
+ * it. An alias named `meta` over anything else is not (w23-routine/134).
+ */
+export function isMetaColumn(
+  columnName: string,
+  aliases: ReadonlyMap<string, string>,
+): boolean {
+  const name = columnName.toLowerCase();
+  const root = aliases.get(name);
+  return name === "meta"
+    ? root === undefined || root === name
+    : root === "meta";
+}
+
+/**
+ * Beanquery-style dtype for a column. rustledger does not expose cursor schema,
+ * so use the full non-null column plus the canonical BQL column name. Looking at
+ * every row avoids first-row null mistakes; the name fallback preserves types
+ * for empty result sets on the standard entries schema — except when the name
+ * is an alias for another expression (w23-routine/134), which reports `unknown`
+ * instead of the lookalike's type.
+ */
+const EMPTY_ALIASES: ReadonlyMap<string, string> = new Map();
+
+function classifyColumnDtype(
+  rows: CellValue[][],
+  columnIndex: number,
+  columnName = "",
+  aliases: ReadonlyMap<string, string> = EMPTY_ALIASES,
+  heads: ReadonlyMap<string, string> = EMPTY_ALIASES,
+): string {
+  const values = rows
+    .map((row) => row[columnIndex])
+    .filter((cell): cell is Exclude<CellValue, null> => cell !== null);
+  const sample = values[0];
+  const normalizedName = columnName.toLowerCase();
+
+  if (sample === undefined) {
+    const root = aliases.get(normalizedName);
+    if (root !== undefined && root !== normalizedName) {
+      // An alias hides the expression, so its name says nothing — but a
+      // computed head (`sum(number)`, `year(date)`) has a static type of its
+      // own. A bare-column head keeps `unknown`: the alias may shadow a
+      // lookalike name (w23-routine/134).
+      const head = heads.get(normalizedName);
+      return head !== undefined && !IDENT_RE.test(head)
+        ? (typeOfSelectExpression(head, dtypeFromColumnName) ?? "unknown")
+        : "unknown";
+    }
+    // The engine names the column for its expression, so type the text:
+    // literals, calls, and operators report their static type, bare columns
+    // fall back to the name rule inside, and anything unparseable reports
+    // `unknown` rather than a confidently wrong name-based guess (w23-routine/164).
+    return typeOfSelectExpression(columnName, dtypeFromColumnName) ?? "unknown";
+  }
+  if (typeof sample === "string") {
+    // Expression-typed strings (w23-routine/146): the engine names a column for
+    // its expression, so a string literal or string-function call reports
+    // `str` whatever the values look like — sniffing mistyped `'3000.00'`
+    // and `str(number)` as Decimal and `str(date)` as date. An alias hides
+    // the expression, so its map root is checked instead: a string-function
+    // call, or a string-literal head (w23-routine/177).
+    const aliasRoot = aliases.get(normalizedName);
+    if (
+      aliasRoot !== undefined &&
+      (aliasRoot === STRING_LITERAL_ROOT || STRING_FUNCTIONS.has(aliasRoot))
+    ) {
+      return "str";
+    }
+    if (normalizedName.startsWith("'") || normalizedName.startsWith('"')) {
+      return "str";
+    }
+    const call = /^([a-z_][\w$]*)\s*\(/u.exec(normalizedName);
+    if (call !== null && STRING_FUNCTIONS.has(call[1])) {
+      return "str";
+    }
+    // Postings serves `meta` pre-stringified (`k: "v"`) where entries
+    // serves the dict, so the name — not the sample — carries the type
+    // (w23-routine/170).
+    if (isMetaColumn(columnName, aliases)) return "object";
+    if (
+      values.every((value) => typeof value === "string" && isIsoDate(value))
+    ) {
+      return "date";
+    }
+    if (
+      values.every(
+        (value) => typeof value === "string" && isDecimalString(value),
+      ) &&
+      !STRING_COLUMNS.has(normalizedName)
+    ) {
+      return "Decimal";
+    }
+    return "str";
+  }
+  if (typeof sample === "number") {
+    return values.every(
+      (value) => typeof value === "number" && Number.isInteger(value),
+    )
+      ? "int"
+      : "Decimal";
+  }
+  if (typeof sample === "boolean") return "bool";
+  if (Array.isArray(sample)) return "set";
+  if ("positions" in sample) return "Inventory";
+  if ("units" in sample) return "Position";
+  if ("number" in sample && "currency" in sample) return "Amount";
+  return "object";
+}
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
+const DECIMAL_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/u;
+// `open`/`close` are the accounts table's date columns (MCP serves dates, not
+// stock's Open/Close structures), so they flip date->str on empty like
+// `date` does (w23-routine/195).
+const DATE_COLUMNS = new Set([
+  "date",
+  "open_date",
+  "close_date",
+  "open",
+  "close",
+]);
+const INT_COLUMNS = new Set([
+  "count",
+  "year",
+  "month",
+  "day",
+  "id",
+  // Implemented window calls, which the engine names as bare words with int
+  // values — never via a `endsWith("_number")` guess (w23-routine/164).
+  "row_number",
+  "rank",
+  "dense_rank",
+]);
+const DECIMAL_COLUMNS = new Set([
+  "number",
+  "cost_number",
+  "price_number",
+  "tolerance",
+]);
+const SET_COLUMNS = new Set(["tags", "links", "other_accounts", "accounts"]);
+// Amount-typed bare columns (w23-routine/167 + w23-routine/169): `price`/`weight` on
+// postings per stock's registry, `amount` on prices/balances,
+// `discrepancy` on balances, and MCP-only `cost` (default scope) per its
+// valued Amount shape — stock has no `cost` column (it.990).
+const AMOUNT_COLUMNS = new Set([
+  "price",
+  "weight",
+  "amount",
+  "discrepancy",
+  "cost",
+]);
+// `account_balance` is MCP-only (no stock column); its valued shape is a
+// currency-keyed map, so the empty endpoint is Inventory (w23-routine/169).
+const INVENTORY_COLUMNS = new Set(["balance", "account_balance"]);
+// Object-typed bare columns (w23-routine/170): `meta` is a dict on stock and on
+// entries, while postings serves it pre-stringified — one `object` rule
+// for every endpoint. `entry` is the postings Transaction object (w23-routine/195).
+const OBJECT_COLUMNS = new Set(["meta", "entry"]);
+const POSITION_COLUMNS = new Set(["position"]);
+const STRING_COLUMNS = new Set([
+  "account",
+  "currency",
+  "flag",
+  "payee",
+  "narration",
+  "description",
+  "type",
+]);
+
+function isIsoDate(value: string): boolean {
+  return ISO_DATE_RE.test(value);
+}
+
+function isDecimalString(value: string): boolean {
+  return DECIMAL_RE.test(value);
+}
+
+function dtypeFromColumnName(name: string): string {
+  if (DATE_COLUMNS.has(name) || name.endsWith("_date")) return "date";
+  // No `startsWith("count")`/`endsWith("_number")` guesses: `count`,
+  // `cost_number`, and `price_number` are explicit above, `count(*)` resolves
+  // through the call typer, and the bare window names are explicit ints —
+  // the guesses only ever fired on phantoms (w23-routine/164).
+  if (INT_COLUMNS.has(name)) return "int";
+  if (DECIMAL_COLUMNS.has(name)) return "Decimal";
+  if (SET_COLUMNS.has(name)) return "set";
+  if (INVENTORY_COLUMNS.has(name)) return "Inventory";
+  if (POSITION_COLUMNS.has(name)) return "Position";
+  if (AMOUNT_COLUMNS.has(name)) return "Amount";
+  if (OBJECT_COLUMNS.has(name)) return "object";
+  return "str";
+}
+
+function formatShellDecimal(text: string): string {
+  // The engine can give an exact zero a minus sign (w5/1516).
+  // Strip the sign without losing the scale.
+  if (/^-(?:0+(?:\.0*)?|\.0+)$/u.test(text)) return text.slice(1);
+  return decimalTextWithPythonContext(text);
+}
+
+function amountWithPythonContext(amount: AmountValue): AmountValue {
+  return { ...amount, number: formatShellDecimal(amount.number) };
+}
+
+function positionWithPythonContext<
+  P extends { units: AmountValue; cost?: { number: string } },
+>(position: P): P {
+  return {
+    ...position,
+    units: amountWithPythonContext(position.units),
+    ...(position.cost && {
+      cost: {
+        ...position.cost,
+        number: formatShellDecimal(position.cost.number),
+      },
+    }),
+  };
+}
+
+/**
+ * A cell's numbers as stock beanquery prints them (w31-routine/117). Beanquery runs
+ * BQL arithmetic in Python's default `Decimal` context, 28 significant digits;
+ * the engine keeps up to 29, so `number / 3` on `10000.00` read
+ * `3333.3333333333333333333333333` instead of `3333.333333333333333333333333`.
+ * A Decimal column's text and the numbers inside an Amount, Position or
+ * Inventory are rounded; a value that already fits is unchanged, so only
+ * engine arithmetic moves. Rounding the result matches stock for a single
+ * operation, not for a chain (`number / 3 * 3`), which stock rounds at every
+ * step. Text in a `str` column, such as a long numeric payee, is left alone.
+ */
+function withPythonDecimalContext(
+  cell: CellValue,
+  dtype: string | undefined,
+): CellValue {
+  if (typeof cell === "string") {
+    return dtype === "Decimal" ? formatShellDecimal(cell) : cell;
+  }
+  if (isInventoryCell(cell)) {
+    return {
+      ...cell,
+      positions: cell.positions.map(positionWithPythonContext),
+    };
+  }
+  if (isPositionCell(cell)) return positionWithPythonContext(cell);
+  if (isAmountCell(cell)) return amountWithPythonContext(cell);
+  return cell;
+}
+
+/**
+ * Coerce a rustledger `CellValue` into the shell DTO's cell union, mirroring
+ * fava's per-column-datatype serialisation (`fava/core/query.py`) — the shapes
+ * the dashboard's holdings/query tables were built for. Getting these right is
+ * what stops an Inventory rendering as `[object Object]positions`:
+ *
+ * - `Inventory` (`{ positions }`) → `{ currency: number }` map (fava
+ *   `InventoryColumn` → `simple_units`).
+ * - `Amount` (`{ number, currency }`) → a single-entry `{ currency: number }`
+ *   map read as a one-position inventory, so a zero reads `{}` (rustledger
+ *   types some Inventory columns as a bare Amount). A column that is an
+ *   Amount in stock keeps its zero before it gets here (`isAmountColumn`).
+ * - `Position` (`{ units, cost? }`) → its string form (fava `PositionColumn` →
+ *   `str`), e.g. `"2 GLD {205.78 USD}"`.
+ * - string arrays (set-typed columns: tags/links/other_accounts/...) → the
+ *   same sorted double-space rendering the text table uses (w23-routine/119), so one
+ *   cell reads one way on every surface. The dtype still says `set` while the
+ *   value is a string, and an empty set reads `""` — returning real arrays is
+ *   a three-surface contract change, still undecided.
+ * - non-string arrays and any other object → their string form (fava
+ *   `ObjectColumn` → `str`).
+ */
+function toShellCell(cell: CellValue): ShellCell {
+  // A NULL stays null (w23-routine/075 option b1): REST and MCP structured results
+  // carry it, so a missing payee reads differently from an empty one. GraphQL
+  // `queryShell` keeps the pre-migration `""` for its generated clients; that
+  // conversion lives in backend-v2's resolver, not here.
+  if (cell === null || cell === undefined) return null;
+  if (
+    typeof cell === "string" ||
+    typeof cell === "number" ||
+    typeof cell === "boolean"
+  ) {
+    return cell;
+  }
+  if (Array.isArray(cell)) return formatArrayCell(cell);
+  if (isInventoryCell(cell)) {
+    return unitsToCurrencyMap(
+      heldPositions(cell.positions).map((position) => position.units),
+    );
+  }
+  // Order matters: a Position also has `units`, so check it before Amount and
+  // after Inventory. A bare Amount is treated as a one-position inventory.
+  if (isPositionCell(cell)) return formatCellValue(cell);
+  if (isAmountCell(cell)) return unitsToCurrencyMap([cell]);
+  return formatCellValue(cell);
+}
+
+const DESCRIPTION_SEPARATOR = " | ";
+
+/**
+ * Stock beanquery's `description` is `' | '.join(filter(None, [payee,
+ * narration]))`, so an empty payee or narration drops out: `"Shop" ""` reads
+ * `Shop`, `"" "Rent"` reads `Rent`, `"" ""` reads nothing. The pinned engine
+ * joins every non-NULL part, so the separator an empty part leaves sits at
+ * the end (`Shop | `), at the start (` | Rent`) or alone (` | `) (w31-routine/161).
+ * The query cannot spell stock's column (the engine has no CASE and no string
+ * `+`), so the cell drops one separator at each end instead. A payee or
+ * narration that itself begins or ends with ` | ` loses it too: the cell no
+ * longer says which part it came from.
+ */
+function stockDescription(cell: CellValue): CellValue {
+  if (typeof cell !== "string") return cell;
+  let text = cell;
+  if (text.startsWith(DESCRIPTION_SEPARATOR)) {
+    text = text.slice(DESCRIPTION_SEPARATOR.length);
+  }
+  if (text.endsWith(DESCRIPTION_SEPARATOR)) {
+    text = text.slice(0, -DESCRIPTION_SEPARATOR.length);
+  }
+  return text;
+}
+
+const ENGINE_JOINSTR_SEPARATOR = ", ";
+const STOCK_JOINSTR_SEPARATOR = ",";
+
+/**
+ * Stock beanquery's `joinstr(values)` is `','.join(values)`; the pinned engine
+ * joins with a hardcoded `", "`, so `joinstr(other_accounts)` read
+ * `Assets:Bank:Savings, Assets:Cash` where stock and `bea` read
+ * `Assets:Bank:Savings,Assets:Cash` (w31-routine/197). Only applied to a set column's
+ * members, which never hold `", "`: tags and links have no spaces or commas,
+ * and account names have no spaces. So the split recovers the members exactly,
+ * and one engine text maps to one stock text.
+ */
+function stockJoinstr(cell: CellValue): CellValue {
+  if (typeof cell !== "string") return cell;
+  return cell.split(ENGINE_JOINSTR_SEPARATOR).join(STOCK_JOINSTR_SEPARATOR);
+}
+
+/** `joinstr(<set column>)` alone, as a lowercased SELECT item source. */
+const JOINSTR_OF_COLUMN = /^joinstr\s*\(\s*([a-z_][\w$]*)\s*\)$/u;
+
+/**
+ * What a result column's SELECT item is, lowercased: the column's own name,
+ * or for an alias the item it names (`description AS d` → `description`),
+ * without a leading DISTINCT or ALL.
+ */
+function selectItemSource(
+  name: string,
+  heads: ReadonlyMap<string, string>,
+): string {
+  const normalized = name.toLowerCase();
+  const head = heads.get(normalized);
+  return head === undefined
+    ? normalized
+    : head
+        .replace(/^(?:distinct|all)\s+/iu, "")
+        .trim()
+        .toLowerCase();
+}
+
+/**
+ * How a result column's cells become stock's text, if they need to. Two items
+ * qualify, bare or aliased:
+ *
+ * - the `description` column (w31-routine/161). An alias named `description` over
+ *   anything else (`payee AS description`) does not.
+ * - one `joinstr` call over a set column (w31-routine/197): `joinstr(tags)`,
+ *   `JOINSTR( other_accounts ) AS o`.
+ *
+ * An expression over either (`upper(description)`, `length(joinstr(tags))`)
+ * does not: its value is computed from the engine's text.
+ */
+function stockCellRewrite(
+  name: string,
+  heads: ReadonlyMap<string, string>,
+): ((cell: CellValue) => CellValue) | undefined {
+  const source = selectItemSource(name, heads);
+  if (source === "description") return stockDescription;
+  const joined = JOINSTR_OF_COLUMN.exec(source)?.[1];
+  if (joined !== undefined && SET_COLUMNS.has(joined)) return stockJoinstr;
+  return undefined;
+}
+
+/**
+ * The result with each selected `description` and `joinstr(<set column>)`
+ * cell as stock prints it, for both renderers.
+ */
+function withStockStrings(
+  result: QueryResult,
+  heads: ReadonlyMap<string, string>,
+): QueryResult {
+  const rewrites = result.columns.map((name) => stockCellRewrite(name, heads));
+  if (rewrites.every((rewrite) => rewrite === undefined)) return result;
+  return {
+    ...result,
+    rows: result.rows.map((row) =>
+      row.map((cell, index) => {
+        const rewrite = rewrites[index];
+        return rewrite === undefined ? cell : rewrite(cell);
+      }),
+    ),
+  };
+}
+
+/**
+ * Whether a result column's SELECT item is an Amount in stock, bare or
+ * aliased (w5/1247): the `amount` of a balance, `units(position)`, `weight`,
+ * `only(…)` (w31-routine/254). An Amount is one stated quantity, so its zero
+ * is a value: `0 IRAUSD` reads `{"IRAUSD": "0"}`, as the text table and stock
+ * print it. The cell's shape cannot say this, because the engine also
+ * answers with an Amount where stock's value is an inventory
+ * (`convert(sum(position), 'USD')`), and an inventory that nets to zero holds
+ * nothing. Those cells, and any item the typer cannot read, keep reading as a
+ * one-position inventory.
+ */
+function isAmountColumn(
+  name: string,
+  heads: ReadonlyMap<string, string>,
+): boolean {
+  return (
+    amountKindOfSelectExpression(
+      selectItemSource(name, heads),
+      dtypeFromColumnName,
+    ) === "Amount"
+  );
+}
+
+/**
+ * Map a rustledger BQL {@link QueryResult} into the `ShellQueryResult` table
+ * shape the dashboard expects (columns → `types`, positional rows → `rows`).
+ */
+export function queryResultToShellResult(
+  engineResult: QueryResult,
+  aliases: ReadonlyMap<string, string> = EMPTY_ALIASES,
+  heads: ReadonlyMap<string, string> = EMPTY_ALIASES,
+): ShellQueryResult {
+  const result = withStockStrings(engineResult, heads);
+  const types = result.columns.map((name, index) => ({
+    name,
+    dtype: classifyColumnDtype(result.rows, index, name, aliases, heads),
+  }));
+  const amounts = result.columns.map((name) => isAmountColumn(name, heads));
+  return {
+    resultType: "table",
+    table: {
+      types,
+      rows: result.rows.map((row) =>
+        row.map((cell, index) => {
+          const value = withPythonDecimalContext(cell, types[index]?.dtype);
+          return amounts[index] === true && isAmountCell(value)
+            ? { [value.currency]: value.number }
+            : toShellCell(value);
+        }),
+      ),
+      t: "table",
+    },
+  };
+}
+
+/**
+ * One array cell, one string, in both renderers (w23-routine/119). A set-typed cell —
+ * every member a string — sorts its members and double-space-joins them, the
+ * way stock beanquery prints a set, so text and structured agree; an empty set
+ * reads `""`, the same as an empty value or NULL. Anything else (mixed arrays
+ * hold numbers or objects, never set members) keeps fava's comma-joined form.
+ */
+function formatArrayCell(cell: CellValue[]): string {
+  if (cell.every((item) => typeof item === "string")) {
+    return [...cell].sort().join("  ");
+  }
+  return formatCellValue(cell);
+}
+
+function formatTextCell(cell: CellValue): string {
+  if (typeof cell === "boolean") return cell ? "TRUE" : "FALSE";
+  if (Array.isArray(cell)) return formatArrayCell(cell);
+  if (isInventoryCell(cell)) return formatInventoryText(cell);
+  return formatCellValue(cell);
+}
+
+/**
+ * The lots a Beancount `Inventory` holds. A sale that empties a lot leaves it
+ * in the engine's inventory as a zero-unit position (rustledger 0.24.0), where
+ * stock removes it: `0 VTI, 3 VTI` is one lot, `3 VTI`. Neither renderer shows
+ * one, and its scale does not widen the structured sum (w31-routine/160).
+ */
+function heldPositions<P extends { units: AmountValue }>(positions: P[]): P[] {
+  return positions.filter(
+    (position) => bookedNumber(position.units.number)?.isZero() !== true,
+  );
+}
+
+/**
+ * Stock's order for an inventory's positions (beanquery 0.2.0,
+ * `InventoryRenderer.positionsortkey`): by currency, A to Z by code point,
+ * then the larger units first. Stock breaks a tie on the lot's cost, which
+ * the engine's cell does not carry, so tied lots keep the engine's order.
+ */
+function compareInventoryPositions(
+  a: { units: AmountValue },
+  b: { units: AmountValue },
+): number {
+  const left = a.units.currency;
+  const right = b.units.currency;
+  if (left !== right) return left < right ? -1 : 1;
+  const leftNumber = bookedNumber(a.units.number);
+  const rightNumber = bookedNumber(b.units.number);
+  if (leftNumber === undefined || rightNumber === undefined) return 0;
+  return rightNumber.comparedTo(leftNumber) ?? 0;
+}
+
+/**
+ * An inventory in the text table, with the structured cell's zero rules: an
+ * emptied lot is not held, and neither is a currency whose positions net to
+ * zero, so an all-zero running balance is blank like the `{}` the structured
+ * result and stock show, not an invented `0 USD` (w23-routine/200). The positions that
+ * remain print in stock's order, not the engine's, which follows the order the
+ * rows' postings came in: a yearly income column read `USD, VACHR, IRAUSD`
+ * for one year and `IRAUSD, USD, VACHR` for the next (w3-routine/672).
+ */
+function formatInventoryText(cell: {
+  positions: { units: AmountValue }[];
+}): string {
+  const lots = heldPositions(cell.positions);
+  const held = new Set(
+    Object.keys(unitsToCurrencyMap(lots.map((p) => p.units))),
+  );
+  const positions = lots
+    .filter((position) => held.has(position.units.currency))
+    .sort(compareInventoryPositions);
+  return positions.length === 0 ? "" : formatCellValue({ positions });
+}
+
+function alignDecimalColumn(values: string[]): string[] {
+  const parts = values.map((value) => {
+    const match = /^([+-]?)(\d*)(?:\.(\d*))?$/u.exec(value);
+    if (!match) return null;
+    return {
+      integralWidth: match[1].length + Math.max(1, match[2].length),
+      fractionalWidth: match[3]?.length ?? 0,
+    };
+  });
+  if (parts.some((part) => part === null)) return values;
+
+  const integralWidth = Math.max(
+    0,
+    ...parts.map((part) => part?.integralWidth ?? 0),
+  );
+  const fractionalWidth = Math.max(
+    0,
+    ...parts.map((part) => part?.fractionalWidth ?? 0),
+  );
+  const width = integralWidth + (fractionalWidth > 0 ? fractionalWidth + 1 : 0);
+
+  return values.map((value, index) => {
+    const part = parts[index];
+    if (part === null) return value;
+    return `${" ".repeat(integralWidth - part.integralWidth)}${value}`.padEnd(
+      width,
+    );
+  });
+}
+
+function center(value: string, width: number): string {
+  const clipped = value.slice(0, width);
+  const padding = Math.max(0, width - clipped.length);
+  const left = Math.floor(padding / 2);
+  return `${" ".repeat(left)}${clipped}${" ".repeat(padding - left)}`;
+}
+
+/**
+ * Render a BQL result using beanquery 0.2's default text-table conventions:
+ * empty result sets produce no text, headers are centered over columns
+ * sized to the wider of header and values (w23-routine/138 — never cut to the
+ * data width), numeric columns are right-aligned, booleans are
+ * upper-case, and set values use the renderer's two-space separator.
+ * A newline inside a column name flattens to a space: values may span
+ * lines, but a header must stay on one.
+ */
+export function queryResultToText(
+  engineResult: QueryResult,
+  aliases: ReadonlyMap<string, string> = EMPTY_ALIASES,
+  heads: ReadonlyMap<string, string> = EMPTY_ALIASES,
+): string {
+  const result = withStockStrings(engineResult, heads);
+  if (result.columns.length === 0 || result.rows.length === 0) return "";
+
+  const headers = result.columns.map((name) =>
+    name.replace(/\r\n|\r|\n/g, " "),
+  );
+  const columns = result.columns.map((name, index) => {
+    const dtype = classifyColumnDtype(result.rows, index, name, aliases, heads);
+    const rawValues = result.rows.map((row) =>
+      formatTextCell(withPythonDecimalContext(row[index], dtype)),
+    );
+    const values =
+      dtype === "Decimal" ? alignDecimalColumn(rawValues) : rawValues;
+    return {
+      values,
+      width: Math.max(
+        1,
+        headers[index]?.length ?? 0,
+        dtype === "date" ? 10 : 0,
+        ...values.map((value) => value.length),
+      ),
+      rightAligned: dtype === "Decimal" || dtype === "int",
+    };
+  });
+  const widths = columns.map((column) => column.width);
+  const header = headers
+    .map((name, index) => center(name, widths[index]))
+    .join("  ");
+  const separator = widths.map((width) => "-".repeat(width)).join("  ");
+  const rows = result.rows.map((_, rowIndex) =>
+    columns
+      .map((column) => {
+        const value = column.values[rowIndex];
+        return column.rightAligned
+          ? value.padStart(column.width)
+          : value.padEnd(column.width);
+      })
+      .join("  "),
+  );
+  return [header, separator, ...rows].join("\n") + "\n";
+}

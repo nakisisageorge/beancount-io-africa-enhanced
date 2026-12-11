@@ -1,0 +1,93 @@
+export interface TranslationEntry {
+  message: string;
+  description: string;
+}
+
+const ptStatistics: Record<string, TranslationEntry> = {
+  "page.statistics.accountLastEntries": {
+    message: "Últimos lançamentos da conta",
+    description: "Title for account last entries section",
+  },
+  "page.statistics.accountLastEntriesDescription": {
+    message: "Data da última entrada e saldo por conta ({count})",
+    description:
+      "Description for account last entries section. {count} is replaced with the number of accounts, {accounts} is replaced with the translated word for accounts.",
+  },
+  "page.statistics.count": {
+    message: "Contagem",
+    description: "Count column or label",
+  },
+  "page.statistics.entriesCountByType": {
+    message: "Contagem de lançamentos por tipo",
+    description: "Title for entries count by type section",
+  },
+  "page.statistics.postingsPerAccountSummary": {
+    message: "Contagem de lançamentos por conta ({count})",
+    description:
+      "Postings per Account summary; {count} is the number of accounts listed",
+  },
+  "page.statistics.entriesByTypeSummary": {
+    message: "Lançamentos: {entries} · Tipos: {types}",
+    description:
+      "Entries Count by Type summary; {entries} is the total entry count, {types} the number of entry types",
+  },
+  "page.statistics.entryType": {
+    message: "Tipo de lançamento",
+    description: "Table column header for entry type",
+  },
+  "page.statistics.error": {
+    message: "Erro",
+    description: "Generic error title",
+  },
+  "page.statistics.failedToLoadAccountEntries": {
+    message: "Falha ao carregar lançamentos da conta",
+    description: "Error message for account entries",
+  },
+  "page.statistics.failedToLoadEntriesStatistics": {
+    message: "Falha ao carregar estatísticas de lançamentos",
+    description: "Error message for entries statistics",
+  },
+  "page.statistics.failedToLoadPostingsData": {
+    message: "Falha ao carregar dados de lançamentos",
+    description: "Error message for postings data",
+  },
+  "page.statistics.lastEntryDate": {
+    message: "Data do último lançamento",
+    description: "Table column header for last entry date",
+  },
+  "page.statistics.loadingEntryStatistics": {
+    message: "Carregando estatísticas de lançamentos...",
+    description: "Loading message for entry statistics",
+  },
+  "page.statistics.loadingQueryResults": {
+    message: "Carregando resultados da consulta...",
+    description: "Loading message for query results",
+  },
+  "page.statistics.noDataAvailableForQuery": {
+    message: "Nenhum dado disponível",
+    description: "Message when no data available for query",
+  },
+  "page.statistics.noResultsFromQuery": {
+    message: "Nenhum resultado retornado da consulta",
+    description: "Message when query returns no results",
+  },
+  "page.statistics.percentage": {
+    message: "Porcentagem",
+    description: "Table column header for percentage",
+  },
+  "page.statistics.percentageNotApplicable": {
+    message: "Não aplicável",
+    description:
+      "Accessible label shown instead of a percentage when the period has no entries",
+  },
+  "page.statistics.postingsPerAccount": {
+    message: "Lançamentos por conta",
+    description: "Title for the postings-per-account section",
+  },
+  "page.statistics.statistics": {
+    message: "Estatísticas",
+    description: "Statistics about the ledger",
+  },
+};
+
+export default ptStatistics;

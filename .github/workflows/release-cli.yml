@@ -1,0 +1,293 @@
+name: Release (cli)
+
+# Tag-anchored release automation for the `bea` command:
+# - A `cli-vX.Y.Z` tag is the only thing that publishes. The tag must match
+#   cli/pyproject.toml's version and point at a commit reviewed on main, so a
+#   release can never ship code that did not go through CI on main.
+# - PyPI is the single release source. The wheel and sdist published here are
+#   the exact artifacts `uv tool install beancount-io` and the Homebrew formula
+#   both consume; the formula is rendered from the sha256 PyPI reports for that
+#   same sdist.
+# - The GitHub Release and the tap push happen after a successful upload, so a
+#   half-published release is fixed by re-running the job rather than by
+#   deleting a tag.
+# - workflow_dispatch is the rehearsal: with `test` set it runs every check and
+#   uploads to TestPyPI, and it never creates a release or touches the tap.
+
+on:
+  push:
+    tags: ["cli-v*"]
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "Rehearsal: run every check and upload to TestPyPI"
+        type: boolean
+        default: true
+
+permissions: {}
+
+# One release at a time; never cancel an upload mid-flight.
+concurrency:
+  group: cli-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build and validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: cli
+    env:
+      IS_TAG_RELEASE: ${{ github.event_name == 'push' }}
+      IS_TEST_UPLOAD: ${{ github.event_name == 'workflow_dispatch' && inputs.test }}
+
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # tag ancestry check needs main's history
+          persist-credentials: false
+
+      - name: Validate the release tag
+        id: release
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          # On a dispatch, github.ref_name is a branch: let release-check.sh
+          # derive the tag this version would need instead.
+          if [ "$IS_TAG_RELEASE" != "true" ]; then TAG=""; fi
+          VERSION="$(bash scripts/release-check.sh ${TAG:+"$TAG"})"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=cli-v$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Require a commit reviewed on main
+        if: ${{ env.IS_TAG_RELEASE == 'true' }}
+        run: |
+          git fetch --no-tags origin refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main || {
+            echo "::error::the release tag does not point at a commit on main"
+            exit 1
+          }
+
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: cli/uv.lock
+
+      - name: Install dependencies
+        run: uv sync --all-groups --locked
+
+      - name: Run all checks
+        run: make check-all
+
+      - name: Build release artifacts
+        run: |
+          # Build only beancount-io: helper resources and upstream locks ship inside it.
+          make release-artifacts
+          ls -l dist
+
+      - name: Verify the sdist carries the lock
+        # The Homebrew formula installs from this file; an sdist without it
+        # would publish fine and then fail every brew install.
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          tar -tzf "dist/beancount_io-$VERSION.tar.gz" \
+            | grep -qx "beancount_io-$VERSION/requirements.lock" || {
+            echo "::error::requirements.lock is missing from the sdist"
+            exit 1
+          }
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-release
+          path: cli/dist/*
+
+  installation:
+    needs: build
+    uses: ./.github/workflows/cli-install.yml
+    with:
+      artifact: cli-release
+    permissions:
+      contents: read
+
+  release:
+    name: publish both channels
+    needs: [build, installation]
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      contents: write
+      id-token: write
+    defaults:
+      run:
+        working-directory: cli
+    env:
+      IS_TAG_RELEASE: ${{ github.event_name == 'push' }}
+      IS_TEST_UPLOAD: ${{ github.event_name == 'workflow_dispatch' && inputs.test }}
+      HAS_TAP_KEY: ${{ secrets.BEA_TAP_PUSH_KEY != '' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # tag history bounds the generated release notes
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: cli-release
+          path: cli/dist
+      - name: Require the Homebrew publishing credential
+        if: ${{ env.IS_TAG_RELEASE == 'true' }}
+        run: |
+          if [ "$HAS_TAP_KEY" != "true" ]; then
+            echo "::error::BEA_TAP_PUSH_KEY is required before publishing the PyPI and Homebrew release"
+            exit 1
+          fi
+
+      - name: Publish to PyPI
+        if: ${{ env.IS_TAG_RELEASE == 'true' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: cli/dist
+          skip-existing: true
+
+      - name: Publish to TestPyPI
+        if: ${{ env.IS_TEST_UPLOAD == 'true' }}
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: cli/dist
+          skip-existing: true
+          repository-url: https://test.pypi.org/legacy/
+
+      - name: Publish the GitHub release
+        if: ${{ env.IS_TAG_RELEASE == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build.outputs.tag }}
+          VERSION: ${{ needs.build.outputs.version }}
+        # Idempotent, so a failure in the tap step below is fixed by re-running
+        # the job instead of leaving the release half-published. A re-run also
+        # refreshes the notes, so the body always matches the range the tag
+        # actually shipped.
+        run: |
+          bash scripts/render-release-notes.sh "$VERSION" > "$RUNNER_TEMP/notes.md"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --title "bea $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            gh release create "$TAG" dist/* \
+              --title "bea $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+          fi
+
+      - name: Publish the Homebrew formula
+        # Required before either channel publishes; no successful release can
+        # silently omit the primary installation channel.
+        if: ${{ env.IS_TAG_RELEASE == 'true' }}
+        env:
+          TAP_KEY: ${{ secrets.BEA_TAP_PUSH_KEY }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          LOCAL_SHA="$(sha256sum "dist/beancount_io-$VERSION.tar.gz" | cut -d' ' -f1)"
+
+          # PyPI takes a moment to serve a just-published file, and the formula
+          # must carry the sha256 of the artifact users will actually download
+          # — so wait for PyPI to report one, then require it to be ours.
+          for attempt in 1 2 3 4 5 6 7 8 9 10; do
+            PYPI_SHA=""
+            if curl -fsSL "https://pypi.org/pypi/beancount-io/$VERSION/json" -o "$RUNNER_TEMP/pypi-release.json"; then
+              PYPI_SHA="$(python3 -c 'import json,sys; print(next((u["digests"]["sha256"] for u in json.load(open(sys.argv[1]))["urls"] if u["packagetype"] == "sdist"), ""))' "$RUNNER_TEMP/pypi-release.json")"
+            fi
+            if [ -n "$PYPI_SHA" ]; then break; fi
+            echo "PyPI has not served beancount-io $VERSION yet (attempt $attempt); waiting"
+            sleep 15
+          done
+          if [ "$PYPI_SHA" != "$LOCAL_SHA" ]; then
+            echo "::error::PyPI sdist sha256 '$PYPI_SHA' does not match the built artifact '$LOCAL_SHA'"
+            exit 1
+          fi
+
+          # The tap key stages under $RUNNER_TEMP and is scrubbed below: it can
+          # push an arbitrary Formula/bea.rb to the channel `brew install` reads.
+          PYPI_URL="$(python3 -c 'import json,sys; print(next(u["url"] for u in json.load(open(sys.argv[1]))["urls"] if u["packagetype"] == "sdist"))' "$RUNNER_TEMP/pypi-release.json")"
+          bash scripts/render-formula.sh "$VERSION" "$PYPI_SHA" "$PYPI_URL" > "$RUNNER_TEMP/bea.rb"
+          umask 077
+          printf '%s\n' "$TAP_KEY" > "$RUNNER_TEMP/tap-key"
+          # GitHub's published ed25519 host key (docs.github.com → SSH key
+          # fingerprints). If GitHub rotates it, this step fails with "Host key
+          # verification failed" — update the pin here.
+          printf '%s\n' "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" \
+            > "$RUNNER_TEMP/tap-known-hosts"
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/tap-key -o UserKnownHostsFile=$RUNNER_TEMP/tap-known-hosts -o IdentitiesOnly=yes"
+          git clone --depth 1 git@github.com:bex-co/homebrew-tap.git "$RUNNER_TEMP/tap"
+          mkdir -p "$RUNNER_TEMP/tap/Formula"
+          cp "$RUNNER_TEMP/bea.rb" "$RUNNER_TEMP/tap/Formula/bea.rb"
+          cd "$RUNNER_TEMP/tap"
+          git config user.name "beancount-io-release-bot"
+          git config user.email "noreply@beancount.io"
+          git add Formula/bea.rb
+          git diff --cached --quiet || git commit -m "bea $VERSION"
+          git push origin main || { git pull --rebase origin main && git push origin main; }
+
+      - name: Scrub tap credentials
+        # Runs even when the push failed, so the write key never outlives the job.
+        if: ${{ always() && env.HAS_TAP_KEY == 'true' }}
+        run: |
+          rm -f -- "$RUNNER_TEMP/tap-key" "$RUNNER_TEMP/tap-known-hosts" "$RUNNER_TEMP/bea.rb"
+          rm -rf -- "$RUNNER_TEMP/tap"
+
+  verify-pypi:
+    name: Verify published PyPI install (${{ matrix.os }})
+    needs: [build, release]
+    if: github.event_name == 'push'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+        working-directory: cli
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Install the published version and exercise it
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          for attempt in 1 2 3 4 5; do
+            if uv tool install --python 3.12 "beancount-io==$VERSION"; then break; fi
+            if [ "$attempt" = 5 ]; then exit 1; fi
+            sleep 15
+          done
+          python -c 'import shutil, subprocess; subprocess.run(["python", "scripts/smoke-installed.py", shutil.which("bea")], check=True)'
+
+  verify-tap:
+    name: Verify published Homebrew install (${{ matrix.os }})
+    needs: [build, release]
+    if: github.event_name == 'push'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest]
+    permissions:
+      contents: read
+    steps:
+      - uses: Homebrew/actions/setup-homebrew@1e34f2e2acaa766b7efacb8c26352e6abbb023f9 # 2026.09.13.1
+      - name: Install from the public tap and verify the release version
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          brew install bex-co/tap/bea
+          test "$(bea --version)" = "bea $VERSION"
+          brew test bex-co/tap/bea

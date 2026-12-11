@@ -1,0 +1,28 @@
+{
+  "$schema": "./node_modules/knip/schema-jsonc.json",
+  "entry": [
+    // GraphQL Codegen loads these custom schema loaders from codegen.ts.
+    "scripts/codegen-schema-file-loader.cjs",
+    "scripts/codegen-schema-loader.cjs",
+    // The browser QA runner supplies a Playwright page to these scenarios.
+    "scripts/qa/ledger-header-layout.mjs",
+    "scripts/qa/documents-metadata-layout.mjs",
+    "scripts/qa/errors-table-layout.mjs",
+    "scripts/qa/events-table-layout.mjs",
+    "scripts/qa/query-history-layout.mjs",
+    // Standalone smoke test for a deployed self-hosted stack (and its runner).
+    "scripts/qa/self-host-sign-up.mjs",
+    "scripts/qa/run-self-host-sign-up.mjs",
+    // Vitest resolves this test double through its monaco-editor alias.
+    "src/test/mocks/monaco-editor.ts",
+    // TanStack Start discovers the server entry by file name.
+    "src/server.ts",
+    // Nitro loads this middleware from vite.config.ts `handlers`.
+    "server/api-gateway-proxy.ts",
+    "server/public-url.ts",
+  ],
+  "ignoreIssues": {
+    // TanStack Start discovers and calls the exported router factory.
+    "src/router.tsx": ["exports"],
+  },
+}

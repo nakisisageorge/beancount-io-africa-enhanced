@@ -1,0 +1,218 @@
+import { INCLUDE_SOURCE_DESCRIPTION } from "@/features/ledger/utils/include-source-description";
+import { z } from "zod";
+import { JOURNAL_FILTER_DESCRIPTION } from "@/features/ledger/utils/journal-filter-description";
+import { RELATIVE_TIME_DESCRIPTION } from "@/features/ledger/utils/relative-time-description";
+import { JOURNAL_KINDS } from "@/features/ledger/utils/journal-kinds";
+import { logger } from "@/shared/logger";
+import type { ToolContext } from "../tools/types";
+import { toolOutputSchema } from "../tools/types";
+import { runToolSafely } from "../utils/run-tool";
+
+/**
+ * Read-only list tools for hosts that consume tools and not resources
+ * (ADR 019 D7). Each wraps exactly the service call of a resource twin and is
+ * authorized the same way; the rule they answer is that an identifier a tool
+ * needs must be obtainable from some tool's output. Without them, ChatGPT and
+ * Copilot's cloud agent cannot reach the ids the bank tools,
+ * `getEntryContext`, `updateEntrySource`, and `deleteEntrySource` require.
+ */
+
+const toolLogger = logger.child({ module: "tool:list" });
+
+// --- listBankConnections ----------------------------------------------------
+
+export const listBankConnectionsDescription =
+  "List linked bank connections and their accounts. The bank tools take a row's own `id`: a connection's `id` (pitm_…) as `itemId`, not its `itemId` field, which is Plaid's; an account's `id` (pacc_…) as `accountId`, not its `accountId` field.";
+
+export const listBankConnectionsInput = z.object({}).strict();
+
+export const listBankConnectionsOutput = toolOutputSchema(
+  z.object({
+    connections: z.array(z.unknown()),
+    accounts: z.array(z.unknown()),
+  }),
+);
+
+export async function executeListBankConnections(
+  ctx: ToolContext,
+  _input: z.infer<typeof listBankConnectionsInput>,
+) {
+  const { services, identity, ledgerId } = ctx;
+  return runToolSafely({
+    logger: toolLogger,
+    message: "Listing bank connections failed",
+    context: { tool: "listBankConnections" },
+    execute: async () => {
+      // The two resource twins' calls (`bankList`, `bankAccounts`), each
+      // authorized by its own service exactly as the resource is.
+      const [connections, accounts] = await Promise.all([
+        services.plaidItem.getItems(identity, ledgerId),
+        services.plaidItem.getAccountsForLedger(identity, ledgerId),
+      ]);
+      return { connections, accounts };
+    },
+  });
+}
+
+// --- listStagedBankTransactions ---------------------------------------------
+
+export const listStagedBankTransactionsDescription =
+  "List bank transactions staged for import, newest first. Each row's `transactionId` — not its `id` — is what importStagedBankTransactions and discardStagedBankTransactions take. Page with `page` and `limit` (`page.hasMore` says whether more remain; omit both for all rows). Imported and discarded rows leave the list, so after acting on a page read page 1 again.";
+
+// Strict JSON input (w23-routine/112, w31-routine/070): unlike REST's `unsyncedTransactionsQuery`
+// (which uses `intQuery()` for URL query strings and `.openapi()` for
+// OpenAPI descriptions), MCP arguments arrive as JSON and publish `.describe()`
+// in `tools/list`.
+export const listStagedBankTransactionsInput = z
+  .object({
+    accountId: z
+      .string()
+      .optional()
+      .describe(
+        "Restrict to one bank account, by its `id` (pacc_…) from listBankConnections, not its Plaid `accountId`.",
+      ),
+    page: z
+      .number()
+      .int()
+      .min(1)
+      .optional()
+      .describe("1-based page number, defaults to 1."),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(100)
+      .optional()
+      .describe("Page size, at most 100."),
+  })
+  .strict();
+
+export const listStagedBankTransactionsOutput = toolOutputSchema(
+  z.array(z.unknown()),
+);
+
+export async function executeListStagedBankTransactions(
+  ctx: ToolContext,
+  input: z.infer<typeof listStagedBankTransactionsInput>,
+) {
+  const { services, identity, ledgerId } = ctx;
+  const { accountId, page, limit } =
+    listStagedBankTransactionsInput.parse(input);
+  return runToolSafely({
+    logger: toolLogger,
+    message: "Listing staged bank transactions failed",
+    context: { tool: "listStagedBankTransactions" },
+    // The `bankUnsyncedTransactions` resource's call, with its account filter.
+    execute: () =>
+      services.plaidItem.getUnsyncedTransactions(
+        identity,
+        accountId,
+        ledgerId,
+        {
+          page,
+          limit,
+        },
+      ),
+  });
+}
+
+// --- listLedgerEntries ----------------------------------------------------
+
+/**
+ * The journal resource's twin (w6/008): `getEntryContext` and
+ * `updateEntrySource` and `deleteEntrySource` take an existing entry's hash, which no tool returned —
+ * BQL's `id` is a directive index, and file reads have no entries.
+ */
+export const listLedgerEntriesDescription =
+  "List journal entries, each with the entry_hash getEntryContext, updateEntrySource, and deleteEntrySource take; include_source adds each entry's text and sha256sum, so a bulk edit needs no getEntryContext call. Narrows by account, filter, time, directiveTypes, and the transactionSubtypes, documentSubtypes, and customSubtypes filters (each narrows only its own directive family); pages with limit and offset; total counts every match. Same data as the journal resource.";
+
+export const listLedgerEntriesInput = z.object({
+  account: z.string().optional().describe("Account filter, e.g. Assets:Bank."),
+  filter: z.string().optional().describe(JOURNAL_FILTER_DESCRIPTION),
+  time: z
+    .string()
+    .optional()
+    .describe(
+      "Time expression, e.g. 2026-08. Pre-window `open` directives are preserved as context and counted in total. " +
+        RELATIVE_TIME_DESCRIPTION,
+    ),
+  // The published schema lists the kinds; matching ignores case, so the
+  // service, not the schema, refuses an unknown one (w23-routine/006).
+  directiveTypes: z
+    .array(z.string().meta({ enum: [...JOURNAL_KINDS.directiveTypes] }))
+    .optional()
+    .describe(
+      'Directive types to include, e.g. ["Transaction"], or ["Query"] for stored queries; case does not matter.',
+    ),
+  // Subtype filters, as on the journal resource and REST (w23-routine/202): each
+  // narrows only its own directive family and passes the others through, so
+  // pair them with directiveTypes to restrict the families returned.
+  transactionSubtypes: z
+    .array(z.string().meta({ enum: [...JOURNAL_KINDS.transactionSubtypes] }))
+    .optional()
+    .describe(
+      'Transaction flag filter, e.g. ["cleared"]: narrows transactions only, other directive families pass through; case does not matter.',
+    ),
+  documentSubtypes: z
+    .array(z.string().meta({ enum: [...JOURNAL_KINDS.documentSubtypes] }))
+    .optional()
+    .describe(
+      "Document subtype filter: narrows documents only, other directive families pass through; case does not matter.",
+    ),
+  customSubtypes: z
+    .array(z.string().meta({ enum: [...JOURNAL_KINDS.customSubtypes] }))
+    .optional()
+    .describe(
+      "Custom-directive subtype filter: narrows custom directives only, other directive families pass through; case does not matter.",
+    ),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(1000)
+    .optional()
+    .describe("Page size, 1-1000; defaults to 20."),
+  offset: z
+    .number()
+    .int()
+    .min(0)
+    .optional()
+    .describe("Entries to skip; defaults to 0."),
+  include_source: z.boolean().optional().describe(INCLUDE_SOURCE_DESCRIPTION),
+  includeSource: z
+    .boolean()
+    .optional()
+    .describe("Alias of include_source, as GraphQL spells it."),
+});
+
+export const listLedgerEntriesOutput = toolOutputSchema(
+  z.object({
+    total: z.number(),
+    data: z.array(z.record(z.string(), z.unknown())),
+    // Result-level: true when the filtered result holds no entries, even
+    // on a non-empty ledger (w23-routine/111).
+    is_empty: z
+      .boolean()
+      .describe("True when this result holds no entries (total 0)."),
+  }),
+);
+
+export async function executeListLedgerEntries(
+  ctx: ToolContext,
+  input: z.infer<typeof listLedgerEntriesInput>,
+): Promise<z.infer<typeof listLedgerEntriesOutput>> {
+  const { services, identity, ledgerId } = ctx;
+  return runToolSafely({
+    logger: toolLogger,
+    message: "Listing ledger entries failed",
+    context: { tool: "listLedgerEntries" },
+    execute: () =>
+      // The same service call as the `ledgerJournal` resource, REST
+      // `journal`, and GraphQL `getLedgerJournal`.
+      services.ledgerJournal.getJournal({
+        ledgerId,
+        identity,
+        query: input,
+      }),
+  });
+}

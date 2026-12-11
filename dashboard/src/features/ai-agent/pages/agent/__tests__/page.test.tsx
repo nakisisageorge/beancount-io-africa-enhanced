@@ -1,0 +1,157 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
+import type { UIMessage } from "ai";
+import { AgentPageImpl } from "../page";
+
+const sendMessage = vi.fn();
+const useSearchMock = vi.fn();
+const chatMessages = vi.fn<() => UIMessage[]>();
+
+vi.mock("@tanstack/react-router", () => ({
+  // The page guards unsaved input with a router blocker (w3-routine/675).
+  useBlocker: () => ({ status: "idle" }),
+  useLocation: () => "/ledger/alice/book/agent",
+  useNavigate: () => vi.fn(),
+  useParams: () => ({ ledgerOwner: "alice", ledgerName: "book" }),
+  useSearch: () => useSearchMock(),
+}));
+
+vi.mock("@ai-sdk/react", () => ({
+  useChat: () => ({
+    messages: chatMessages(),
+    sendMessage,
+    status: "ready",
+    stop: vi.fn(),
+    error: null,
+    regenerate: vi.fn(),
+    addToolApprovalResponse: vi.fn(),
+  }),
+}));
+
+vi.mock("@/common/hooks/use-translations", () => ({
+  useTranslations: () => ({
+    t: (key: string, params?: Record<string, string>) =>
+      params?.ledgerName ? `${key}:${params.ledgerName}` : key,
+    i18n: { language: "en" },
+  }),
+}));
+
+vi.mock("@/common/lib/errors/error-message", () => ({
+  useErrorMessage: () => (error: unknown) => String(error),
+  getErrorMessageKey: () => null,
+}));
+
+vi.mock("@/common/hooks/use-ledger", () => ({
+  useLedger: () => ({ ledgerDisplayName: "Demo Books" }),
+}));
+
+vi.mock("@/common/hooks/use-ledger-permission", () => ({
+  useLedgerPermission: () => ({ canWrite: true }),
+}));
+
+vi.mock("@/common/hooks/use-auth-status", () => ({
+  useAuthStatus: () => "signed-in",
+}));
+
+vi.mock("@/features/ai-agent/hooks/use-agent-session", () => ({
+  useAgentSession: () => ({ sessionId: "session-1" }),
+}));
+
+vi.mock("@/common/analytics", () => ({
+  track: vi.fn(),
+}));
+
+vi.mock("@/common/components/ai-cfo-upgrade-panel", () => ({
+  AiCfoUpgradePanel: () => null,
+}));
+
+vi.mock("../agent-chat-input", () => ({
+  AgentChatInput: ({
+    value,
+    placeholder,
+  }: {
+    value: string;
+    placeholder: string;
+  }) => <textarea aria-label={placeholder} readOnly value={value} />,
+}));
+
+vi.mock("../agent-message-list", () => ({
+  AgentMessageList: () => <div data-testid="agent-message-list" />,
+}));
+
+vi.mock("@/common/hooks/use-temp-asset-upload", () => ({
+  useTempAssetUpload: () => ({ uploadFile: vi.fn() }),
+}));
+
+vi.mock("../use-temp-asset-download-url", () => ({
+  useTempAssetDownloadUrl: () => ({ fetchDownloadUrl: vi.fn() }),
+}));
+
+beforeEach(() => {
+  sendMessage.mockClear();
+  chatMessages.mockReturnValue([]);
+  useSearchMock.mockReturnValue({});
+});
+
+afterEach(() => vi.unstubAllGlobals());
+
+describe("AgentPageImpl deep links", () => {
+  it("prefills the composer from q without auto-submitting", () => {
+    useSearchMock.mockReturnValue({ q: "  What is my burn rate?  " });
+
+    render(<AgentPageImpl />);
+
+    expect(screen.getByLabelText("aiAgent.placeholder")).toHaveValue(
+      "What is my burn rate?",
+    );
+    expect(sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("leaves the composer empty when q is missing or blank", () => {
+    useSearchMock.mockReturnValue({ q: "   " });
+
+    render(<AgentPageImpl />);
+
+    expect(screen.getByLabelText("aiAgent.placeholder")).toHaveValue("");
+    expect(sendMessage).not.toHaveBeenCalled();
+  });
+});
+
+it.each([
+  [true, "auto"],
+  [false, "smooth"],
+])(
+  "honors reduced motion (%s) when jumping to the latest message",
+  async (reduce, behavior) => {
+    vi.stubGlobal(
+      "matchMedia",
+      vi.fn((query: string) => ({
+        matches: reduce && query.includes("prefers-reduced-motion"),
+      })),
+    );
+    chatMessages.mockReturnValue([
+      { id: "welcome", role: "assistant", parts: [] },
+      { id: "one", role: "user", parts: [{ type: "text", text: "Hello" }] },
+    ]);
+    render(<AgentPageImpl />);
+    const pane = screen
+      .getByTestId("agent-message-list")
+      .closest("[tabindex='-1']")!;
+    const scrollTo = vi.fn();
+    Object.defineProperties(pane, {
+      scrollHeight: { value: 700 },
+      clientHeight: { value: 250 },
+      scrollTo: { value: scrollTo },
+    });
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => resolve()),
+    );
+    fireEvent.scroll(pane);
+    fireEvent.click(
+      screen.getByRole("button", { name: "aiAgent.scrollToBottom" }),
+    );
+
+    expect(scrollTo).toHaveBeenCalledExactlyOnceWith({ top: 700, behavior });
+    expect(sendMessage).not.toHaveBeenCalled();
+  },
+);

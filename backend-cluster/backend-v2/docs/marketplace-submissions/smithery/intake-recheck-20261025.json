@@ -1,0 +1,96 @@
+{
+  "owner": "w6/m8/t002",
+  "checkedAtUTC": "2026-10-25T23:08:09Z",
+  "status": "blocked on Smithery/Arcade supported intake or curated inclusion; authorized public-metadata request sent",
+  "sources": [
+    {
+      "url": "https://smithery.ai/future",
+      "observation": "Official notice retains a curated, verified, direct-URL directory after2026-10-31 and retires proxy/account/API/CLI services. It identifies ani@smithery.ai as its setup/migration contact, but does not supply a replacement submission/claim route."
+    },
+    {
+      "url": "https://smithery.ai/docs/build/publish",
+      "observation": "Legacy URL publishing still describes a Smithery Gateway proxy and links to smithery.ai/new. It does not establish a surviving direct-directory intake."
+    },
+    {
+      "url": "https://github.com/smithery-ai",
+      "observation": "Official organization, linked from the publishing documentation, reports no public repositories."
+    },
+    {
+      "url": "https://api.github.com/orgs/smithery-ai/repos?type=public&per_page=100",
+      "observation": "Actual public repository API returns an empty array. No supported public catalog PR route is established."
+    }
+  ],
+  "historicalWizard": {
+    "observedDateUTC": "2026-10-21",
+    "status": 403,
+    "message": "Updating servers has been removed. Contact support@smithery.ai.",
+    "repeatedThisCheck": false
+  },
+  "request": {
+    "recipient": "ani@smithery.ai",
+    "recipientSource": "https://smithery.ai/future",
+    "purpose": "Ask for the supported direct-directory submission/claim route or curated inclusion of the canonical Beancount.io remote MCP endpoint.",
+    "contentBoundary": "Public service identity, endpoint, OAuth, source, setup and registry links only.",
+    "sent": true,
+    "publisherAuthorization": "Publisher explicitly replied authorize to the reviewed recipient and request; authorization condition cleared.",
+    "submissionAccepted": false,
+    "sentConfirmedAtUTC": "2026-10-25T23:08:09Z",
+    "channel": "Existing authenticated Gmail mailbox; private sender identity and screenshots are not published.",
+    "dedupe": "Exact Sent recipient/subject query returned No messages matched your search before composing.",
+    "sendActionCount": 1,
+    "receipt": "Actual Gmail alert Message sent; no send retry or duplicate request.",
+    "bodyReadback": {
+      "matchesApprovedContent": true,
+      "plainTextCharacters": 1142,
+      "plainTextSHA256": "fad257154c2ddc3c15932e7eb015ba28c8f2e6a58a63b768d4de65ae82510dad",
+      "formatting": "Approved Markdown soft wraps/backticks normalized for plain-text email."
+    },
+    "recipientDeliveryOrReplyObserved": false,
+    "reviewedMessage": "directory-request.md"
+  },
+  "unblock": "Email authorization and sending are complete. Smithery/Arcade supplies a supported direct-directory submission/claim route or curated inclusion; worker follows the same request and verifies actual ownership/public/native acceptance. No new publisher action is required now.",
+  "nextManualDateUTC": "2026-10-31",
+  "limits": "Exactly one authorized public-metadata email sent. No QA credentials, ledger contents, account password, broader GitHub grant, paid route, duplicate removed wizard, public issue or PR. Gmail send confirmation does not prove recipient delivery/read, accepted submission or publication.",
+  "sourceCheckedAtUTC": "2026-10-25T22:13:11Z",
+  "lastCheckedAtUTC": "2026-10-27T07:03:39Z",
+  "currentFormFollowup": {
+    "checkedAtUTC": "2026-10-27T07:03:39Z",
+    "trigger": "Owner explicitly requested continuation of unsubmitted work; current homepage exposes /servers/new through Publish > MCP.",
+    "operationUrl": "https://smithery.ai/servers/new",
+    "authentication": "Routine Google sign-in to the existing Smithery publisher account; no new account, legal agreement, expanded permission or QA credential.",
+    "deduplication": {
+      "publicQuery": "https://smithery.ai/servers?q=beancount",
+      "publicQueryLimit": "Semantic query advertises 100 results; not treated as exhaustive directory absence.",
+      "ownerQuery": "https://smithery.ai/servers?q=beancount%20owner%3Ame",
+      "ownerQueryResult": "0 servers found / No servers found"
+    },
+    "enteredFields": {
+      "namespace": "puncsky",
+      "serverId": "beancount-io",
+      "serverUrl": "https://beancount.io/api-gateway/mcp"
+    },
+    "connectionParametersAdded": 0,
+    "observedUiPath": [
+      "Publish an MCP Server",
+      "Continue clicked once",
+      "Configure connection settings",
+      "Skip clicked once"
+    ],
+    "reportedFailure": {
+      "uiReportedStatus": 403,
+      "message": "Updating servers has been removed. Contact support@smithery.ai.",
+      "networkResponseIndependentlyCaptured": false
+    },
+    "successfulSubmissionReceipt": null,
+    "publicationVerified": false,
+    "retryAfterFailure": false,
+    "legacyProxyLimit": "The form previews a run.tools gateway, which the official transition notice retires on October31. This is not an established surviving direct-directory intake.",
+    "existingRequestReplyCheck": {
+      "scope": "Existing signed-in mailbox, in:anywhere including spam, sender smithery.ai or arcade.dev, Beancount/direct-MCP-directory terms, last7days.",
+      "result": "No messages matched your search.",
+      "limit": "Only this bounded query in the existing mailbox; no claim about every possible correspondent or other accounts.",
+      "newMessageSent": false
+    },
+    "evidencePrivacy": "Actual failure screenshot stays in ignored package scratch; no account email, auth URL/session state or credential committed."
+  }
+}

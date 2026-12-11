@@ -1,0 +1,43 @@
+(function () {
+  function isThemePreference(value) {
+    return value === "light" || value === "dark" || value === "system";
+  }
+
+  try {
+    var params = new URLSearchParams(window.location.search);
+    var preference = params.get("theme");
+
+    // A URL preference, including System, takes precedence over storage.
+    if (!isThemePreference(preference)) {
+      try {
+        preference = localStorage.getItem("vite-ui-theme");
+      } catch (e) {
+        // Browsers can deny storage access inside an embed.
+      }
+    }
+
+    if (!isThemePreference(preference)) {
+      preference = window.__THEME__;
+    }
+
+    var theme =
+      preference === "light" || preference === "dark"
+        ? preference
+        : window.matchMedia("(prefers-color-scheme: dark)").matches
+          ? "dark"
+          : "light";
+
+    // Apply theme class to <html>
+    var root = document.documentElement;
+    if (!root.classList.contains(theme)) {
+      root.classList.remove("light", "dark");
+      root.classList.add(theme);
+    }
+
+    // Persist via cookie (for SSR) if not already set server-side
+    if (!window.__THEME__) {
+      document.cookie =
+        "vite-ui-theme=" + theme + "; path=/; max-age=31536000; SameSite=Lax";
+    }
+  } catch (e) {}
+})();

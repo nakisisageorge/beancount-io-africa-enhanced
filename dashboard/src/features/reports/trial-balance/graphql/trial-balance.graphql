@@ -1,0 +1,72 @@
+query GetLedgerTrialBalance(
+  $ledgerId: String!
+  $conversion: String!
+  $time: String
+  $filter: String
+  $account: String
+) {
+  getLedgerTrialBalance(
+    ledgerId: $ledgerId
+    conversion: $conversion
+    time: $time
+    filter: $filter
+    account: $account
+  ) {
+    incomeHierarchyData {
+      account
+      balance
+      balanceChildren
+      children
+      hasTxns
+      cost
+      costChildren
+    }
+    liabilitiesHierarchyData {
+      account
+      balance
+      balanceChildren
+      children
+      hasTxns
+      cost
+      costChildren
+    }
+    equityHierarchyData {
+      account
+      balance
+      balanceChildren
+      children
+      hasTxns
+      cost
+      costChildren
+    }
+    expensesHierarchyData {
+      account
+      balance
+      balanceChildren
+      children
+      hasTxns
+      cost
+      costChildren
+    }
+    assetsHierarchyData {
+      account
+      balance
+      balanceChildren
+      children
+      hasTxns
+      cost
+      costChildren
+    }
+    otherHierarchyData {
+      account
+      balance
+      balanceChildren
+      children
+      hasTxns
+      cost
+      costChildren
+    }
+    valuationAdjustment
+    roundingResidual
+  }
+}

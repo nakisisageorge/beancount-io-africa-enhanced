@@ -1,0 +1,634 @@
+import type { DirectiveJson, LedgerOptions } from "@rustledger/wasm";
+
+// The engine refuses each query below with a syntax error, as rustledger
+// 0.24.0 does, so the time measured is the query guards' own. Its ledger
+// holds one transaction with a posting for each indented line of the source,
+// the rows a query reads.
+jest.mock("@/foundation/rustledger/loader", () => ({
+  loadRustledger: async () => ({
+    Ledger: {
+      fromFiles: (files: Record<string, string>) => {
+        const postings =
+          Object.values(files).join("\n").match(/^ +\S/gm)?.length ?? 0;
+        return {
+          isValid: () => true,
+          getErrors: () => [],
+          getOptions: () =>
+            ({ title: null, operating_currencies: [] }) as LedgerOptions,
+          getDirectives: () =>
+            (postings === 0
+              ? []
+              : [
+                  {
+                    type: "transaction",
+                    postings: Array.from({ length: postings }, () => ({})),
+                  },
+                ]) as DirectiveJson[],
+          expandPads: () => ({
+            directives: [] as DirectiveJson[],
+            padding_transactions: [],
+            errors: [],
+          }),
+          directiveCount: () => 0,
+          query: () => ({
+            columns: [],
+            rows: [],
+            errors: [
+              {
+                message: "syntax error at position 34",
+                code: null,
+                phase: "query",
+                hint: null,
+                file: null,
+                line: null,
+                column: null,
+                end_line: null,
+                end_column: null,
+                severity: "error",
+              },
+            ],
+          }),
+          free: () => undefined,
+        };
+      },
+    },
+  }),
+}));
+
+// Imported AFTER the mock so engine.ts picks up the stubbed loader.
+import { queryLedgerFilesResultInProcess } from "@/foundation/rustledger/engine";
+import { clearScopeError } from "../clear-scope-guard";
+import { dateArithmeticError } from "../date-arithmetic-guard";
+import { dateLiteralError } from "../date-literal-guard";
+import { entryAccountsError } from "../entry-accounts";
+import { groupByCoverageError } from "../group-by-coverage-guard";
+import { integerOverflowError } from "../integer-overflow-guard";
+import { inventoryGroupByError } from "../inventory-group-by-guard";
+import { joinstrArityError } from "../joinstr-arity-guard";
+import { mixedComparisonError } from "../mixed-comparison-guard";
+import { ordinalRangeError } from "../ordinal-range-guard";
+import { quotedColumnError } from "../quoted-column-guard";
+import { rowWorkError } from "../row-work";
+import { selectColumnError } from "../star-columns";
+import { functionGapError } from "../stock-function-gaps";
+import { withStockGroupKeys, withStockOrderKeys } from "../stock-group-keys";
+import { otherAccountsError } from "../stock-other-accounts";
+import { parseDateLiteralError } from "../stock-parse-date";
+import { postingAccountsError } from "../stock-posting-accounts";
+import { stringConcatError } from "../string-concat-guard";
+import { stringOutputError } from "../string-output";
+
+/**
+ * w31-routine/379: the query guards read a query in time that grows with its length
+ * alone. Before, an unclosed `'a\'a\'…` string of 32 KB held a worker for
+ * 5.3 s on production, and each shape below took from seconds to minutes at
+ * the 262,144 bytes backend-v2 lets a query hold (`MAX_BQL_QUERY_BYTES`).
+ */
+const CAP = 262_144;
+
+/**
+ * Each case is timed at a sixteenth of the cap and at the cap, and the cap may
+ * take at most `MAX_GROWTH` times as long, plus `SLACK_MS`. Time that grows
+ * with the length alone grows about 16 times (9 to 23 measured); time that
+ * grows with its square, 256 times (116 to 570 measured on the readings
+ * w31-routine/379 and w31-routine/381 replaced). A ratio to the same shape's own smaller run
+ * reads the same on any machine, where a wall-clock budget did not: the cases
+ * took 40 to 350 ms at the cap on a laptop and three times that on a shared
+ * CI runner, where the slowest missed the 1 s budget it met on the laptop.
+ * `SLACK_MS` lets a reading of a few milliseconds pass whatever a timer tick
+ * or a collection does to its ratio; a quadratic one that takes longer fails.
+ */
+const SCALE = 16;
+const MAX_GROWTH = 64;
+const SLACK_MS = 50;
+
+/** A case's query, `size` characters long at most. */
+type Sized = (size: number) => string;
+
+/** `head`, then `unit` repeated, then `tail`. */
+const filled =
+  (head: string, unit: string, tail = ""): Sized =>
+  (size) =>
+    head +
+    unit.repeat(Math.floor((size - head.length - tail.length) / unit.length)) +
+    tail;
+
+/** `open` nested as deep as fits around `core`, each closed by `close`. */
+const nested =
+  (head: string, open: string, core: string, close: string): Sized =>
+  (size) => {
+    const depth = Math.floor(
+      (size - head.length - core.length) / (open.length + close.length),
+    );
+    return head + open.repeat(depth) + core + close.repeat(depth);
+  };
+
+async function timed<T>(
+  run: () => T,
+): Promise<{ value: Awaited<T>; ms: number }> {
+  const started = performance.now();
+  const value = await run();
+  return { value, ms: performance.now() - started };
+}
+
+/**
+ * `run` of the case at the cap, timed, with the most it may take: `MAX_GROWTH`
+ * times what the case took at a sixteenth of the cap just before, plus
+ * `SLACK_MS`. A first run at a sixteenth warms the code up. A cap run over its
+ * limit is measured once more, both sizes again, so a busy moment on a shared
+ * machine fails no linear reading, and a quadratic one fails twice.
+ */
+async function atTheCap<T>(sized: Sized, run: (query: string) => T) {
+  const [smaller, query] = [sized(CAP / SCALE), sized(CAP)];
+  await timed(() => run(smaller));
+  for (let attempt = 1; ; attempt += 1) {
+    const limit = MAX_GROWTH * (await timed(() => run(smaller))).ms + SLACK_MS;
+    const { value, ms } = await timed(() => run(query));
+    if (ms < limit || attempt === 2) return { query, value, ms, limit };
+  }
+}
+
+/** `unit` repeated to half of `size`: one list of a query that holds two. */
+const half = (size: number, unit: string) =>
+  unit.repeat(Math.floor(size / 2 / unit.length));
+
+/** `item(0)`, `item(1)`, … up to `size` characters. */
+const numbered = (item: (index: number) => string, size: number) => {
+  let text = "";
+  for (let index = 0; text.length < size; index += 1) text += item(index);
+  return text;
+};
+
+const FILES = { "main.bean": "2026-01-01 open Assets:Cash USD\n" };
+
+/** A ledger of 1,000 postings, two to a transaction. */
+const POSTINGS = {
+  "main.bean": [
+    "2026-01-01 open Assets:Cash USD",
+    "2026-01-01 open Income:Salary USD",
+    ...Array.from(
+      { length: 500 },
+      () => '2026-01-02 * "Pay"\n  Assets:Cash 10 USD\n  Income:Salary\n',
+    ),
+  ].join("\n"),
+};
+
+/** A ledger's longest values, past the short ones the request thread reads. */
+const WIDE = () => ({ text: 4096, held: 4096 });
+
+/** Accounts that repeat on some posting, so the accounts guards read on. */
+const REPEATS = () => ({
+  byId: new Map([[1, new Map([["Assets:Cash", 2]])]]),
+  byAccount: new Map([["Assets:Cash", [1]]]),
+});
+
+describe("a query at the size cap", () => {
+  it.each([
+    [
+      "an unclosed '…' full of \\'",
+      filled("SELECT date WHERE narration = '", "a\\'"),
+    ],
+    [
+      'an unclosed "…" full of \\"',
+      filled('SELECT date WHERE narration = "', 'a\\"'),
+    ],
+    ["a run of 1.1.1.…", filled("SELECT date WHERE ", "1.")],
+  ])("%s reaches the engine's refusal in linear time", async (_, sized) => {
+    const { query, value, ms, limit } = await atTheCap(sized, (text) =>
+      queryLedgerFilesResultInProcess(FILES, "main.bean", text),
+    );
+    expect(query.length).toBeGreaterThan(CAP - 4);
+    expect(ms).toBeLessThan(limit);
+    expect(value.errors.map((error) => error.message)).toEqual([
+      "syntax error at position 34",
+    ]);
+  });
+});
+
+/**
+ * w31-routine/381: the GROUP BY keys and SELECT lists the guards and the stock
+ * rewrites read. A key of nested inventory calls read each level's
+ * arguments again and recursed once per level: 1.4 s at 64 KB, then a
+ * `RangeError` that failed the query in place of the engine's own refusal of
+ * the nesting, and at the cap the heap ran out. A key or an item found among
+ * the SELECT's items by searching them for each key or item took from 1 to
+ * 9 s at the cap, in the inventory, accounts and stock group-key readings.
+ */
+describe("a query at the size cap, through the guards and rewrites", () => {
+  const ENGINE = "syntax error at position 34";
+  const units = (core: string) =>
+    nested("SELECT date GROUP BY ", "units(", core, ")");
+  it.each<[string, Sized, string]>([
+    ["a key of nested units(", units("x"), ENGINE],
+    [
+      "a key of nested units( over balance",
+      units("balance"),
+      "GROUP-BY a non-hashable type is not supported: units(units(",
+    ],
+    [
+      "a key of nested (units(",
+      nested("SELECT date GROUP BY ", "(units(", "x", "))"),
+      ENGINE,
+    ],
+    [
+      "many keys over many items",
+      (size) => `SELECT ${half(size, "x, ")}x GROUP BY ${half(size, "y, ")}y`,
+      ENGINE,
+    ],
+    [
+      "many keys over a subquery's many items",
+      (size) =>
+        `SELECT * FROM (SELECT ${half(size, "x, ")}x) GROUP BY ${half(size, "y, ")}y`,
+      ENGINE,
+    ],
+    [
+      // The rewrites read it all; then the engine is spared it (w31-routine/382).
+      "many ORDER BY keys over many items",
+      (size) => `SELECT ${half(size, "x, ")}x ORDER BY ${half(size, "y, ")}y`,
+      "Query refused: ORDER BY looks up each of its 43,691 keys",
+    ],
+    [
+      // Each * stands for the subquery's 43,691 columns: the engine is spared
+      // building them all (w31-routine/383).
+      "many * items over a subquery's many items",
+      (size) =>
+        `SELECT ${half(size, "*, ")}* FROM (SELECT ${half(size, "x, ")}x)`,
+      "Query refused: a SELECT asks for 1,908,903,481 columns",
+    ],
+    [
+      "many accounts items on #entries",
+      filled("SELECT ", "accounts, ", "date FROM #entries"),
+      ENGINE,
+    ],
+    [
+      "many aliased accounts items on #entries",
+      (size) =>
+        `SELECT ${numbered((index) => `accounts AS a${index}, `, size - 32)}date FROM #entries`,
+      ENGINE,
+    ],
+    [
+      "many aliased other_accounts items",
+      (size) =>
+        `SELECT ${numbered((index) => `other_accounts AS a${index}, `, size - 32)}date`,
+      ENGINE,
+    ],
+    ["many accounts items", filled("SELECT ", "accounts, ", "date"), ENGINE],
+  ])("%s reaches its answer in linear time", async (_, sized, message) => {
+    const { query, value, ms, limit } = await atTheCap(sized, (text) =>
+      queryLedgerFilesResultInProcess(FILES, "main.bean", text),
+    );
+    expect(query.length).toBeGreaterThan(CAP - 64);
+    expect(ms).toBeLessThan(limit);
+    expect(value.errors[0]?.message.slice(0, message.length)).toBe(message);
+  });
+
+  // The engine is spared the work of a query on each of a ledger's 1,000
+  // postings: 43,000 columns trapped rustledger 0.24.0 after 45 s, and
+  // 52,000 GROUP BY keys took 4.8 s and 2.1 GB (w31-routine/384); it compares each
+  // row with every element of an IN (…) list, 18.8 s for 52,000 elements
+  // over 5,000 postings (w31-routine/385).
+  it.each<[string, Sized]>([
+    ["many columns over a ledger's rows", filled("SELECT ", "date, ", "date")],
+    [
+      "many GROUP BY keys over a ledger's rows",
+      filled("SELECT date, count(date) GROUP BY ", "date, ", "date"),
+    ],
+    [
+      "a * over a subquery's many columns over a ledger's rows",
+      filled("SELECT * FROM (SELECT ", "date, ", "date)"),
+    ],
+    [
+      "a long IN (…) list in WHERE over a ledger's rows",
+      filled("SELECT date WHERE account IN (", "'x', ", "'x')"),
+    ],
+    [
+      "a long IN (…) list in HAVING over a ledger's rows",
+      filled(
+        "SELECT account, count(date) GROUP BY account HAVING account IN (",
+        "'x', ",
+        "'x')",
+      ),
+    ],
+    [
+      "a long IN (…) list in a SELECT item over a ledger's rows",
+      filled("SELECT account IN (", "'x', ", "'x')"),
+    ],
+    [
+      "a long IN (…) list in a JOURNAL's FROM over a ledger's rows",
+      filled("JOURNAL 'Assets' FROM account IN (", "'x', ", "'x')"),
+    ],
+    [
+      "many arguments of a call over a ledger's rows",
+      filled("SELECT coalesce(", "NULL, ", "account)"),
+    ],
+  ])("%s reaches its refusal in linear time", async (_, sized) => {
+    const { query, value, ms, limit } = await atTheCap(sized, (text) =>
+      queryLedgerFilesResultInProcess(POSTINGS, "main.bean", text),
+    );
+    expect(query.length).toBeGreaterThan(CAP - 64);
+    expect(ms).toBeLessThan(limit);
+    expect(value.errors[0]?.message).toMatch(
+      /^Query refused: it does [\d,]+ units of work on each row it reads, and this ledger's tables hold up to 1,000 rows/,
+    );
+  });
+});
+
+/**
+ * w31-routine/386: a call whose string can pass what a worker holds is refused
+ * before the engine builds it: `subst('', '<40,000 × x>', '<40,000 × y>')`,
+ * 80 KB, built 1.6 GB and trapped rustledger 0.24.0, and thirty nested
+ * `subst('.+', '$0$0', …)` around a column trapped it after 12 s. Calls
+ * that each build little are refused, over a ledger's rows, for what they
+ * build together on each row.
+ */
+describe("a query of string calls at the size cap", () => {
+  const BUILDS =
+    /^Query refused: its (subst|upper|joinstr)\(\) at position \d+ can build a string of up to [\d,]+ bytes on each row/;
+  it.each<[string, Sized, RegExp]>([
+    [
+      "a subst() of two long literals",
+      (size) =>
+        `SELECT subst('', '${half(size - 32, "x")}', '${half(size - 32, "y")}')`,
+      BUILDS,
+    ],
+    [
+      "a subst() of a long replacement over a column",
+      filled("SELECT subst('', '", "x", "', narration)"),
+      BUILDS,
+    ],
+    [
+      "nested subst() around a column",
+      nested("SELECT ", "subst('.+', '$0$0', ", "narration", ")"),
+      BUILDS,
+    ],
+    [
+      "nested upper() around a literal",
+      nested("SELECT ", "upper(", "'x'", ")"),
+      BUILDS,
+    ],
+    [
+      "SELECTs nested, each a subst() of the one inside",
+      nested(
+        "",
+        "SELECT subst('.+', '$0$0', s) AS s FROM (",
+        "SELECT narration AS s",
+        ")",
+      ),
+      BUILDS,
+    ],
+    [
+      "many subst() calls over a ledger's rows",
+      filled("SELECT ", "subst('', 'xx', narration), ", "date"),
+      /^Query refused: it does [\d,]+ units of work on each row it reads, and this ledger's tables hold up to 1,000 rows/,
+    ],
+  ])("%s reaches its refusal in linear time", async (_, sized, message) => {
+    const { query, value, ms, limit } = await atTheCap(sized, (text) =>
+      queryLedgerFilesResultInProcess(POSTINGS, "main.bean", text),
+    );
+    expect(query.length).toBeGreaterThan(CAP - 64);
+    expect(ms).toBeLessThan(limit);
+    expect(value.errors[0]?.message).toMatch(message);
+  });
+});
+
+describe("each query guard at the size cap", () => {
+  const today = "2026-12-05";
+  it.each<[string, (query: string) => unknown, Sized]>([
+    [
+      "block comments that never close",
+      dateLiteralError,
+      filled("SELECT date ", "/* "),
+    ],
+    ["digits after a word", integerOverflowError, filled("SELECT x", "1")],
+    [
+      "zeros inside a decimal",
+      integerOverflowError,
+      filled("SELECT 1.", "0", "1"),
+    ],
+    [
+      "GROUP BY after GROUP BY",
+      ordinalRangeError,
+      filled("SELECT x ", "group by "),
+    ],
+    ["FROM after FROM", clearScopeError, filled("SELECT x ", "from ")],
+    ['quoted names full of \\"', quotedColumnError, filled("SELECT ", '"a\\"')],
+    ["a run of digits", mixedComparisonError, filled("SELECT ", "1")],
+    ["a run of 1-1-…", mixedComparisonError, filled("SELECT ", "1-", "1 == x")],
+    ["a run of a.a.…", mixedComparisonError, filled("SELECT ", "a.", "a = 1")],
+    ["a run of digits", stringConcatError, filled("SELECT ", "1")],
+    ["a run of digits", dateArithmeticError, filled("SELECT ", "1")],
+    [
+      "GROUP BY after GROUP BY",
+      groupByCoverageError,
+      filled("SELECT x ", "group by "),
+    ],
+    [
+      "a run of spaces in an item",
+      groupByCoverageError,
+      filled("SELECT x", " ", "+ y GROUP BY z"),
+    ],
+    [
+      "many items over many keys",
+      groupByCoverageError,
+      (size) =>
+        `SELECT ${"x, ".repeat(size / 6)}x GROUP BY ${"y, ".repeat(size / 6)}y`,
+    ],
+    [
+      "many GROUP BY keys",
+      inventoryGroupByError,
+      filled("SELECT date GROUP BY ", "x,", "x"),
+    ],
+    [
+      "a key in deep parentheses",
+      inventoryGroupByError,
+      nested("SELECT date GROUP BY ", "(", "x", ")"),
+    ],
+    [
+      "a key of nested units(",
+      inventoryGroupByError,
+      nested("SELECT date GROUP BY ", "units(", "x", ")"),
+    ],
+    [
+      "a key of nested units((",
+      inventoryGroupByError,
+      nested("SELECT date GROUP BY ", "units((", "x", "))"),
+    ],
+    [
+      "an item of nested units( named by many ordinals",
+      inventoryGroupByError,
+      (size) =>
+        `SELECT ${"units(".repeat(size / 14)}balance${")".repeat(size / 14)} GROUP BY ${half(size, "1, ")}1`,
+    ],
+    [
+      "many keys over many items",
+      inventoryGroupByError,
+      (size) => `SELECT ${half(size, "x, ")}x GROUP BY ${half(size, "y, ")}y`,
+    ],
+    [
+      "many keys over a subquery's many items",
+      inventoryGroupByError,
+      (size) =>
+        `SELECT * FROM (SELECT ${half(size, "x, ")}x) GROUP BY ${half(size, "y, ")}y`,
+    ],
+    [
+      "many keys over many items",
+      withStockGroupKeys,
+      (size) => `SELECT ${half(size, "x, ")}x GROUP BY ${half(size, "y, ")}y`,
+    ],
+    [
+      "many keys over many items",
+      withStockOrderKeys,
+      (size) => `SELECT ${half(size, "x, ")}x ORDER BY ${half(size, "y, ")}y`,
+    ],
+    [
+      "many * items over a subquery's many items",
+      selectColumnError,
+      (size) =>
+        `SELECT ${half(size, "*, ")}* FROM (SELECT ${half(size, "x, ")}x)`,
+    ],
+    [
+      "many * items over nested subqueries",
+      selectColumnError,
+      (size) =>
+        `SELECT ${"*, ".repeat(size / 9)}* FROM (SELECT ${"*, ".repeat(size / 9)}* FROM (SELECT ${"x, ".repeat(size / 9)}x))`,
+    ],
+    [
+      "many columns over a ledger's rows",
+      (query) => rowWorkError(query, () => 1000),
+      filled("SELECT ", "date, ", "date"),
+    ],
+    [
+      "many GROUP BY and ORDER BY keys over a ledger's rows",
+      (query) => rowWorkError(query, () => 1000),
+      (size) =>
+        `SELECT date GROUP BY ${half(size, "y, ")}y ORDER BY ${half(size, "z, ")}z`,
+    ],
+    [
+      "many * items over nested subqueries over a ledger's rows",
+      (query) => rowWorkError(query, () => 1000),
+      (size) =>
+        `SELECT ${"*, ".repeat(size / 9)}* FROM (SELECT ${"*, ".repeat(size / 9)}* FROM (SELECT ${"x, ".repeat(size / 9)}x))`,
+    ],
+    [
+      "a long IN (…) list over a ledger's rows",
+      (query) => rowWorkError(query, () => 1000),
+      filled("SELECT date WHERE account IN (", "'x', ", "'x')"),
+    ],
+    [
+      "IN (…) lists of dates over a ledger's rows",
+      (query) => rowWorkError(query, () => 1000),
+      filled("SELECT date WHERE date IN (", "2026-01-01, ", "2026-01-01)"),
+    ],
+    [
+      "many long literals over a ledger's rows",
+      (query) => rowWorkError(query, () => 1000),
+      filled("SELECT date WHERE payee IN (", `'${"x".repeat(80)}', `, "'x')"),
+    ],
+    [
+      "a long string literal over a ledger's rows",
+      (query) => rowWorkError(query, () => 5000),
+      filled("SELECT '", "x", "'"),
+    ],
+    [
+      "a run of digits over a ledger's rows",
+      (query) => rowWorkError(query, () => 1000),
+      filled("SELECT ", "1"),
+    ],
+    [
+      "many accounts items",
+      entryAccountsError,
+      filled("SELECT ", "accounts, ", "date FROM #entries"),
+    ],
+    [
+      "many aliased accounts items",
+      entryAccountsError,
+      (size) =>
+        `SELECT ${numbered((index) => `accounts AS a${index}, `, size - 32)}date FROM #entries`,
+    ],
+    [
+      "many ORDER BY ordinals over many accounts items",
+      entryAccountsError,
+      (size) =>
+        `SELECT ${half(size, "accounts, ")}date FROM #entries ORDER BY ${half(size, "1, ")}1`,
+    ],
+    [
+      "many aliased other_accounts items",
+      (query) => otherAccountsError(query, REPEATS),
+      (size) =>
+        `SELECT ${numbered((index) => `other_accounts AS a${index}, `, size - 32)}date`,
+    ],
+    [
+      "many accounts items",
+      (query) => postingAccountsError(query, REPEATS),
+      filled("SELECT ", "accounts, ", "date"),
+    ],
+    [
+      "nested getitem(open_meta(…))",
+      functionGapError,
+      nested("SELECT ", "getitem(open_meta(", "a", "), 'k')"),
+    ],
+    [
+      "nested parse_date(",
+      (query) => parseDateLiteralError(query, today),
+      nested("SELECT ", "parse_date(", "'x'", ")"),
+    ],
+    [
+      "nested joinstr(",
+      joinstrArityError,
+      nested("SELECT ", "joinstr(", "tags", ")"),
+    ],
+    [
+      "nested subst( around a column",
+      (query) => stringOutputError(query, WIDE),
+      nested("SELECT ", "subst('.+', '$0$0', ", "narration", ")"),
+    ],
+    [
+      "deep parentheses inside upper(",
+      (query) => stringOutputError(query, WIDE),
+      (size) => `${nested("SELECT upper(", "(", "'x'", ")")(size - 1)})`,
+    ],
+    [
+      "many arguments of joinstr(",
+      (query) => stringOutputError(query, WIDE),
+      filled("SELECT joinstr(", "narration, ", "payee)"),
+    ],
+    [
+      "many subst( calls",
+      (query) => stringOutputError(query, WIDE),
+      filled("SELECT ", "subst('', 'x', payee), ", "date"),
+    ],
+    [
+      "literals with nothing between them inside upper(",
+      (query) => stringOutputError(query, WIDE),
+      filled("SELECT upper('", "x''", "x')"),
+    ],
+    [
+      "SELECTs nested, each a subst( of the one inside",
+      (query) => stringOutputError(query, WIDE),
+      nested(
+        "",
+        "SELECT subst('.+', '$0$0', s) AS s FROM (",
+        "SELECT narration AS s",
+        ")",
+      ),
+    ],
+    [
+      "many subst( calls over a ledger's rows",
+      (query) => rowWorkError(query, () => 1000),
+      filled("SELECT ", "subst('', 'xx', narration), ", "date"),
+    ],
+  ])("%s reads in linear time (%#)", async (_, guard, sized) => {
+    const { query, ms, limit } = await atTheCap(sized, guard);
+    expect(query.length).toBeGreaterThan(CAP - 64);
+    expect(ms).toBeLessThan(limit);
+  });
+
+  it("closes no SELECT past the outermost on a stray `)`, instead of filling memory", async () => {
+    const { value, ms } = await timed(() =>
+      inventoryGroupByError("SELECT date GROUP BY x))"),
+    );
+    expect(value).toBeUndefined();
+    // It read 24 characters: no machine takes a second for that.
+    expect(ms).toBeLessThan(1000);
+  });
+});

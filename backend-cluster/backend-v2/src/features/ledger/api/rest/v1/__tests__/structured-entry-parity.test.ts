@@ -1,0 +1,3729 @@
+import "reflect-metadata";
+import { clearRateLimitShadows } from "@/server/api/rate-limit";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { buildSchema } from "type-graphql";
+import { graphql } from "graphql";
+import { LedgerEntryMutationResolver } from "../../../resolvers/ledger-entry-resolver.mutation";
+import { HealthResolver } from "@/features/healthz/api/health-resolver";
+import {
+  LedgerEntryService,
+  createLedgerEntryWriter,
+  type LedgerEntryInput,
+} from "@/features/ledger/service/ledger-entry-service";
+import {
+  AuthorizationService,
+  SourceBackedRelationshipEvaluator,
+} from "@/server/api/authorization";
+import { graphqlScopeMiddleware } from "@/server/graphql/scope-middleware";
+import { graphqlNulMiddleware } from "@/server/graphql/nul-middleware";
+import { formatError } from "@/server/graphql/format-error";
+import { assembleMcpRegistry } from "@/server/api/composition-root";
+import { startV1TestServer } from "@/server/rest/__tests__/v1-test-server";
+import type { Identity } from "@/server/api/identity";
+import type { AppConfig } from "@/config/config";
+import type { AppLayers } from "@/foundation/composition";
+import type { McpRequestContext } from "@/features/ai-agent/api/mcp-context";
+import { FavaApiError } from "@/foundation/fava/api-client";
+import { MAX_BULK_ENTRIES } from "@/features/ledger/utils/bulk-entries-cap";
+import { fakeRedisIdempotencyState } from "@/foundation/redis/__tests__/fake-redis-idempotency";
+
+// Required inside the factory: these suites import the service before the fake.
+jest.mock(
+  "@/foundation/redis/redis-idempotency",
+  () =>
+    jest.requireActual("@/foundation/redis/__tests__/fake-redis-idempotency")
+      .fakeRedisIdempotency,
+);
+
+const config = { api: { scopeEnforcement: "enforce" } } as AppConfig;
+const identity: Identity = {
+  userId: "usr_alice",
+  method: "oauth",
+  scopes: new Set(["ledger.read", "ledger.write"]),
+  ledgerScope: "alice/main",
+};
+// Each case starts with a fresh write budget: the preview-then-commit cases
+// send two MCP writes apiece (w23-routine/219) and would otherwise exhaust it.
+beforeEach(() => clearRateLimitShadows());
+let resolver: LedgerEntryMutationResolver;
+let schema: Awaited<ReturnType<typeof buildSchema>>;
+beforeAll(async () => {
+  schema = await buildSchema({
+    resolvers: [LedgerEntryMutationResolver, HealthResolver],
+    container: {
+      get: (target) =>
+        target === LedgerEntryMutationResolver
+          ? resolver
+          : new HealthResolver(),
+    },
+    // The production order (`buildGraphqlSchema`), less the rate limiter.
+    globalMiddlewares: [
+      graphqlNulMiddleware(),
+      graphqlScopeMiddleware("enforce"),
+    ],
+    validate: true,
+  });
+});
+
+const date = "2026-09-01";
+const amount = { number: "123.45", currency: "USD" };
+const entries: LedgerEntryInput[] = [
+  {
+    type: "transaction",
+    entry: {
+      date,
+      flag: "*",
+      payee: "Café",
+      narration: "Food",
+      postings: [
+        {
+          account: "Assets:Cash",
+          units: amount,
+          price: { number: "1.01", currency: "EUR" },
+          flag: "!",
+        },
+        {
+          account: "Expenses:Food",
+          units: { number: "-124.6845", currency: "EUR" },
+        },
+      ],
+      tags: ["trip"],
+      links: ["receipt"],
+      meta: { source: "fixture", note: "Café" },
+    },
+  },
+  { type: "commodity", entry: { date, currency: "USD" } },
+  { type: "price", entry: { date, currency: "EUR", amount } },
+  {
+    type: "note",
+    entry: { date, account: "Assets:Cash", content: "Café note" },
+  },
+  { type: "balance", entry: { date, account: "Assets:Cash", amount } },
+  {
+    type: "open",
+    entry: { date, account: "Assets:Cash", currencies: ["USD", "EUR"] },
+  },
+  { type: "close", entry: { date, account: "Assets:Old" } },
+  {
+    type: "budget",
+    entry: { date, account: "Expenses:Food", interval: "monthly", amount },
+  },
+  {
+    type: "document",
+    entry: {
+      date,
+      account: "Expenses:Food",
+      filename: "receipt.pdf",
+      tags: ["trip"],
+      links: ["receipt"],
+    },
+  },
+  { type: "event", entry: { date, type: "location", description: "Paris" } },
+];
+async function fixture(
+  caller = identity,
+  errorBatches: {
+    message: string;
+    source?: { filename: string; lineno: number };
+  }[][] = [[], []],
+) {
+  const committed: unknown[] = [];
+  const state = {
+    writable: true,
+    failCommit: false,
+    unbalanced: false,
+    wouldBreak: false,
+    /** bcio `account_file` routing template, when the ledger routes opens. */
+    accountFile: null as string | null,
+    /** bcio `transaction_file` routing template, when the ledger routes transactions. */
+    transactionFile: null as string | null,
+    /** Paths treated as missing by getLedgerFile until created (w21/683, w31-routine/092). */
+    missingFiles: new Set<string>(),
+    /** The sha of the commit the ledger reports for a write (w23-routine/m42). */
+    commit: undefined as string | undefined,
+    /** Files the ledger included from the entry point for this write. */
+    includedFiles: [] as string[],
+    /** The accounts the ledger opens, which a budget's must be among. */
+    accounts: ["Assets:Cash", "Assets:Old", "Expenses:Food"],
+    /**
+     * The currencies each account's `open` names, at `main.bean:` its place
+     * in `accounts`; an account not listed takes any (w1/444).
+     */
+    openCurrencies: {} as Record<string, string[]>,
+    /**
+     * The ledger's closes, at `main.bean:` their `lineno`: what the journal
+     * answers for `Close` (w1/468).
+     */
+    closes: [] as { account: string; date: string; lineno: number }[],
+    /** While set, a commit waits on it: the first attempt is still writing. */
+    hold: null as Promise<void> | null,
+    /**
+     * The ledger's token refusal (`assertEntryTokens`), which it sends before
+     * reading anything, a dry run included (w23-routine/033, w31-routine/252).
+     */
+    tokenRefusal: null as string | null,
+  };
+  const errorCalls = { count: 0 };
+  const envelope = (data: unknown) => ({ data: { success: true, data } });
+  const write = jest.fn(async (_owner, _name, body) => {
+    if (state.tokenRefusal !== null)
+      throw new FavaApiError(state.tokenRefusal, 400, {
+        error: state.tokenRefusal,
+      });
+    if (state.hold) await state.hold;
+    if (state.failCommit) throw new Error("Fixture commit refused");
+    // The ledger refuses an imbalance unless allowInvalid records it; a
+    // preview rides allowInvalid and reports the residual instead (w23-routine/219).
+    if (state.unbalanced && body.allowInvalid !== true)
+      throw new FavaApiError(
+        "entry 0: Transaction does not balance: residual 5 USD",
+        400,
+        {
+          error: "entry 0: Transaction does not balance: residual 5 USD",
+          code: "UNBALANCED",
+          details: { residual: "5 USD", entry: 0 },
+        },
+      );
+    // The ledger service's reported projection (w23-routine/161): the triple rides
+    // every write envelope, naming the would-be error when the write adds
+    // one — even when allowInvalid suppresses the refusal below.
+    const projected =
+      state.unbalanced && body.allowInvalid === true
+        ? {
+            errors_before: 0,
+            errors_after: 1,
+            new_errors: [
+              {
+                message: "Transaction does not balance: residual 5 USD",
+                source: { filename: "main.bean", lineno: 73 },
+                code: "E3001",
+              },
+            ],
+          }
+        : state.wouldBreak && body.allowInvalid === true
+          ? {
+              errors_before: 0,
+              errors_after: 1,
+              new_errors: [
+                {
+                  message: "Duplicate open directive for Assets:Cash",
+                  source: { filename: "main.bean", lineno: 74 },
+                },
+              ],
+            }
+          : { errors_before: 0, errors_after: 0, new_errors: [] };
+    // The ledger service's pre-commit check (w0/m2): entries that would add
+    // bean-check errors are refused unless the caller records them anyway.
+    if (state.wouldBreak && body.allowInvalid !== true) {
+      const detail = "Duplicate open directive for Assets:Cash (main.bean:74)";
+      throw new FavaApiError(
+        `adding these entries would introduce 1 new bean-check error: ${detail}`,
+        400,
+        {
+          error: `adding these entries would introduce 1 new bean-check error: ${detail}`,
+          code: "NEW_LEDGER_ERRORS",
+          details: { count: 1, detail },
+        },
+      );
+    }
+    // A dry run runs the same refusals above, then answers a preview and
+    // commits nothing (w23-routine/m7/t002). The mock cannot render beancount text —
+    // content fidelity is proven at the ledger level — so it previews one
+    // marker line per row, which is enough to prove the plumbing end to end.
+    if (body.dryRun === true) {
+      const rows = (body.entries ?? []) as {
+        type?: unknown;
+        filename?: unknown;
+      }[];
+      const byFile = new Map<string, string[]>();
+      rows.forEach((row, index) => {
+        const file =
+          typeof row.filename === "string" ? row.filename : "main.bean";
+        const lines = byFile.get(file) ?? [];
+        lines.push(`# preview row ${index}: ${String(row.type)}`);
+        byFile.set(file, lines);
+      });
+      return envelope({
+        entry_hashes: [],
+        // A preview names the include it would add, as a commit does.
+        included_files: state.includedFiles,
+        preview: [...byFile].map(([path, lines]) => ({
+          path,
+          text: lines.join("\n"),
+        })),
+        ...projected,
+      });
+    }
+    committed.push(...body.entries);
+    // The ledger answers each committed entry's hash (w23-routine/060).
+    return envelope({
+      entry_hashes: body.entries.map(
+        (_entry: unknown, index: number) => `hash-${index}`,
+      ),
+      included_files: state.includedFiles,
+      ...(state.commit && { commit: state.commit }),
+      ...projected,
+    });
+  });
+  const createFile = jest.fn(async (_owner, _name, body: { path: string }) => {
+    state.missingFiles.delete(body.path);
+    return envelope({ path: body.path });
+  });
+  const getBcioOptions = jest.fn(async () =>
+    envelope({
+      default_file: "main.bean",
+      account_file: state.accountFile,
+      transaction_file: state.transactionFile,
+    }),
+  );
+  const fava = {
+    getAdminClient: () => ({
+      ledgers: { getLedger: async () => envelope({ id: 42, private: true }) },
+    }),
+    getApiContext: async () => ({
+      favaApiClient: {
+        collaborators: {
+          getLedgerCollaboratorPermission: async () =>
+            envelope({ permission: state.writable ? "write" : "read" }),
+        },
+      },
+    }),
+    getPublicApiClient: async () => ({
+      entries: { addBulkEntries: write },
+      reports: {
+        getLedgerBcioOptions: getBcioOptions,
+        getLedgerAccounts: async () =>
+          envelope(
+            Object.fromEntries(state.accounts.map((account) => [account, {}])),
+          ),
+      },
+      journal: {
+        getJournal: async (
+          _owner: string,
+          _name: string,
+          query?: { directive_types?: string[] },
+        ) =>
+          envelope(
+            query?.directive_types?.includes("Close")
+              ? {
+                  items: state.closes.map(({ account, date, lineno }) => ({
+                    directive_type: "Close",
+                    account,
+                    date,
+                    source: { path: "main.bean", lineno },
+                  })),
+                  total: state.closes.length,
+                }
+              : {
+                  items: state.accounts.map((account, index) => ({
+                    directive_type: "Open",
+                    account,
+                    currencies: state.openCurrencies[account] ?? null,
+                    source: { path: "main.bean", lineno: index + 1 },
+                  })),
+                  total: state.accounts.length,
+                },
+          ),
+      },
+      ledgers: {
+        getLedgerFile: async (
+          _owner: string,
+          _name: string,
+          query?: { path?: string },
+        ) =>
+          query?.path && state.missingFiles.has(query.path)
+            ? { data: { success: false } }
+            : envelope({ path: query?.path ?? "main.bean" }),
+        createLedgerFile: createFile,
+      },
+    }),
+  };
+  const models = {
+    user: {
+      getUserByUsername: async () => ({ id: "usr_owner" }),
+      getById: async () => ({ id: caller.userId, ledger_username: "alice" }),
+    },
+  };
+  const service = new LedgerEntryService(
+    createLedgerEntryWriter(fava as never),
+    new AuthorizationService(
+      new SourceBackedRelationshipEvaluator(
+        {} as never,
+        models as never,
+        {} as never,
+        fava as never,
+      ),
+    ),
+    // These suites exercise structured entries, not text appends; a stub that
+    // refuses makes an accidental call a visible failure rather than a silent
+    // undefined.
+    {
+      appendDirectiveText: () => {
+        throw new Error("appendDirectiveText not exercised by this suite");
+      },
+    },
+  );
+  resolver = new LedgerEntryMutationResolver(service);
+  const rest = await startV1TestServer(
+    { services: { ledgerEntry: service } } as unknown as AppLayers,
+    config,
+  );
+  rest.setIdentity(caller);
+  const ledgerData = {
+    getErrors: jest.fn(async () => {
+      const batch =
+        errorBatches[Math.min(errorCalls.count, errorBatches.length - 1)] ?? [];
+      errorCalls.count += 1;
+      return batch;
+    }),
+  };
+  const server = assembleMcpRegistry(
+    {
+      identity: caller,
+      ledgerEntryService: service,
+      services: { ledgerData },
+    } as unknown as McpRequestContext,
+    config,
+  );
+  const client = new Client({ name: "structured-entry-parity", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([client.connect(a), server.connect(b)]);
+  return {
+    committed,
+    state,
+    write,
+    createFile,
+    getBcioOptions,
+    ledgerData,
+    call: async (
+      surface: string,
+      batch = entries,
+      callOpts: {
+        allowInvalid?: boolean;
+        allow_invalid?: boolean;
+        dryRun?: boolean;
+        dry_run?: boolean;
+        requestId?: string;
+        /** How the ledger is spelled on this call (w23-routine/m38); default `alice/main`. */
+        ledger?: string;
+      } = {},
+      // The spelling test sends the other surface's flag untouched.
+      raw = false,
+    ) => {
+      const { ledger: spelling = "alice/main", ...opts } = callOpts;
+      if (surface === "rest") {
+        const { dry_run: _s1, allow_invalid: _s2, ...restOpts } = opts;
+        const sent = raw ? opts : restOpts;
+        const response = await fetch(
+          `${rest.url}/api-gateway/v1/ledgers/${spelling}/entries`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ entries: batch, ...sent }),
+          },
+        );
+        return {
+          success: response.status === 200,
+          result: await response.json(),
+        };
+      }
+      if (surface === "gql") {
+        const input = batch.map(({ type, entry }) => ({
+          type: type.toUpperCase(),
+          [type]: type === "budget" ? { ...entry, interval: "MONTHLY" } : entry,
+        }));
+        // Preview selections ride a wider mutation so the shared selections
+        // every existing test pins stay untouched (w23-routine/m7/t002). The wide
+        // mutation declares both flag spellings (w23-routine/m9/t002); a missing
+        // variable arrives undefined, which resolves as flag off.
+        const previewing = opts.dryRun === true || opts.dry_run === true;
+        const response = await graphql({
+          schema,
+          source: previewing
+            ? opts.requestId !== undefined
+              ? "mutation($ledgerId:String!,$entries:[AddEntryInput!]!,$allowInvalid:Boolean,$allow_invalid:Boolean,$dryRun:Boolean,$dry_run:Boolean,$requestId:String) { bulkEntries(ledgerId:$ledgerId,entries:$entries,allowInvalid:$allowInvalid,allow_invalid:$allow_invalid,dryRun:$dryRun,dry_run:$dry_run,requestId:$requestId) { success message dryRun entryHashes preview { path text } errorsBefore errorsAfter newErrors { message source code } valid } }"
+              : "mutation($ledgerId:String!,$entries:[AddEntryInput!]!,$allowInvalid:Boolean,$allow_invalid:Boolean,$dryRun:Boolean,$dry_run:Boolean) { bulkEntries(ledgerId:$ledgerId,entries:$entries,allowInvalid:$allowInvalid,allow_invalid:$allow_invalid,dryRun:$dryRun,dry_run:$dry_run) { success message dryRun entryHashes preview { path text } errorsBefore errorsAfter newErrors { message source code } valid } }"
+            : opts.requestId !== undefined
+              ? "mutation($ledgerId:String!,$entries:[AddEntryInput!]!,$allowInvalid:Boolean,$allow_invalid:Boolean,$requestId:String) { bulkEntries(ledgerId:$ledgerId,entries:$entries,allowInvalid:$allowInvalid,allow_invalid:$allow_invalid,requestId:$requestId) { success message entryHashes } }"
+              : "mutation($ledgerId:String!,$entries:[AddEntryInput!]!,$allowInvalid:Boolean,$allow_invalid:Boolean) { bulkEntries(ledgerId:$ledgerId,entries:$entries,allowInvalid:$allowInvalid,allow_invalid:$allow_invalid) { success message entryHashes } }",
+          variableValues: { ledgerId: spelling, entries: input, ...opts },
+          contextValue: {
+            identity: caller,
+            getCurrentIdentity: () => caller,
+            platform: "web",
+          },
+        });
+        return {
+          success: !response.errors,
+          result: response.data?.bulkEntries,
+          errors: response.errors,
+        };
+      }
+      // MCP spells the preview flag dry_run; the camel twin rides
+      // along only when the spelling test sends it raw (w23-routine/m9/t002).
+      const { dryRun: _s1, allow_invalid: _s2, ...mcpOpts } = opts;
+      const sent = raw ? opts : mcpOpts;
+      const response = await client.callTool({
+        name: "addLedgerEntries",
+        arguments: {
+          entries: batch,
+          ...sent,
+          ...(caller.ledgerScope ? {} : { ledger: spelling }),
+        },
+      });
+      return {
+        success: !response.isError,
+        result: (response.structuredContent as { result?: unknown })?.result,
+        full: response.structuredContent,
+      };
+    },
+    close: async () => {
+      await client.close();
+      await server.close();
+      await rest.close();
+    },
+  };
+}
+
+it.each([identity, { ...identity, ledgerScope: undefined }])(
+  "builds identical directives across surfaces for %j",
+  async (caller) => {
+    const batches: unknown[][] = [];
+    for (const surface of ["rest", "gql", "mcp"]) {
+      const f = await fixture(caller);
+      try {
+        // REST and GraphQL keep the `{success, message}` contract plus the
+        // committed entries' hashes (w23-routine/060); REST also echoes the dryRun
+        // flag with its preview (w23-routine/m7/t002). MCP carries the write outcome
+        // (summary first, then wrote, entryHashes, validation) around the
+        // same committed batch.
+        const entryHashes = Array.from(
+          { length: 10 },
+          (_hash, index) => `hash-${index}`,
+        );
+        const { success, result } = await f.call(surface);
+        expect({ success, result }).toEqual({
+          success: true,
+          result:
+            surface === "mcp"
+              ? {
+                  summary:
+                    "Added 10 entries to main.bean. No new bean-check errors.",
+                  success: true,
+                  message: "Added 10 entries successfully",
+                  dry_run: false,
+                  files: ["main.bean"],
+                  preview: [],
+                  wrote: [{ path: "main.bean" }],
+                  entryHashes,
+                  validation: {
+                    errorsBefore: 0,
+                    errorsAfter: 0,
+                    newErrors: [],
+                    valid: true,
+                  },
+                }
+              : surface === "rest"
+                ? {
+                    success: true,
+                    message: "Added 10 entries successfully",
+                    dryRun: false,
+                    entryHashes,
+                    preview: [],
+                    errorsBefore: 0,
+                    errorsAfter: 0,
+                    newErrors: [],
+                    valid: true,
+                  }
+                : {
+                    success: true,
+                    message: "Added 10 entries successfully",
+                    entryHashes,
+                  },
+        });
+        expect(f.write).toHaveBeenCalledTimes(1);
+        expect(f.committed).toHaveLength(10);
+        expect(f.committed[7]).toMatchObject({
+          type: "custom",
+          filename: "main.bean",
+          item: {
+            type: "budget",
+            values: [
+              { kind: "account", value: "Expenses:Food" },
+              { kind: "text", value: "monthly" },
+              { kind: "amount", ...amount },
+            ],
+          },
+        });
+        expect(f.committed[8]).toMatchObject({
+          type: "document",
+          filename: "main.bean",
+          item: { filename: "receipt.pdf", tags: ["trip"], links: ["receipt"] },
+        });
+        expect(f.createFile).not.toHaveBeenCalled();
+        batches.push(f.committed);
+      } finally {
+        await f.close();
+      }
+    }
+    expect(batches[1]).toEqual(batches[0]);
+    expect(batches[2]).toEqual(batches[0]);
+  },
+);
+
+it("reports an unbalanced write in the MCP validation envelope", async () => {
+  const f = await fixture(identity, [
+    [],
+    [
+      {
+        message: "Transaction does not balance: residual 5.00 USD",
+        source: { filename: "main.bean", lineno: 73 },
+      },
+    ],
+  ]);
+  try {
+    // The fixture mock bypasses the ledger's balance refusal to prove the
+    // envelope reports the residual when a write does commit one — as happens
+    // with `allowInvalid: true` below.
+    const { success, result } = await f.call("mcp", [entries[0]!]);
+    expect({ success, result }).toEqual({
+      success: true,
+      result: {
+        summary:
+          "Added 1 entry to main.bean. 1 new bean-check error: Transaction does not balance: residual 5.00 USD (main.bean:73)",
+        success: true,
+        message: "Added 1 entry successfully",
+        dry_run: false,
+        files: ["main.bean"],
+        preview: [],
+        wrote: [{ path: "main.bean" }],
+        entryHashes: ["hash-0"],
+        validation: {
+          errorsBefore: 0,
+          errorsAfter: 1,
+          newErrors: [
+            {
+              message: "Transaction does not balance: residual 5.00 USD",
+              source: "main.bean:73",
+            },
+          ],
+          valid: false,
+        },
+      },
+    });
+  } finally {
+    await f.close();
+  }
+});
+
+const unbalancedBatch = [
+  {
+    type: "transaction",
+    entry: {
+      date,
+      flag: "*",
+      postings: [
+        { account: "Expenses:Food", units: { number: "10", currency: "USD" } },
+        { account: "Assets:Cash", units: { number: "-5", currency: "USD" } },
+      ],
+    },
+  },
+] as unknown as LedgerEntryInput[];
+
+describe.each(["rest", "gql", "mcp"])(
+  "unbalanced entries via %s",
+  (surface) => {
+    it("refuses the residual with UNBALANCED and writes nothing", async () => {
+      const f = await fixture();
+      f.state.unbalanced = true;
+      try {
+        const result = await f.call(surface, unbalancedBatch);
+        expect(result.success).toBe(false);
+        expect(f.committed).toEqual([]);
+        if (surface === "rest") {
+          expect(result.result).toMatchObject({
+            ok: false,
+            error: {
+              code: "UNBALANCED",
+              message: expect.stringContaining("residual 5 USD"),
+            },
+          });
+        } else if (surface === "gql") {
+          // Raw `graphql()` bypasses Apollo's formatError, so no
+          // extensions.code here — the message carries the residual, and the
+          // UNBALANCED code mapping is proven in format-error.test.ts.
+          expect(result.success).toBe(false);
+          expect(
+            (result.errors ?? []).some((error) =>
+              String(error.message).includes("residual 5 USD"),
+            ),
+          ).toBe(true);
+        } else {
+          expect(result.full).toMatchObject({
+            ok: false,
+            error: {
+              code: "UNBALANCED",
+              message: expect.stringContaining("residual 5 USD"),
+              hint: expect.stringContaining("allowInvalid: true"),
+            },
+          });
+        }
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("writes the imbalance with allowInvalid and reports it", async () => {
+      const f = await fixture(identity, [
+        [],
+        [
+          {
+            message: "Transaction does not balance: residual 5 USD",
+            source: { filename: "main.bean", lineno: 73 },
+          },
+        ],
+      ]);
+      try {
+        const result = await f.call(surface, unbalancedBatch, {
+          allowInvalid: true,
+        });
+        expect(result.success).toBe(true);
+        expect(f.committed).toHaveLength(1);
+        expect(f.write).toHaveBeenCalledTimes(1);
+        expect(f.write.mock.calls[0]?.[0]).toBe("alice");
+        expect(f.write.mock.calls[0]?.[1]).toBe("main");
+        expect(f.write.mock.calls[0]?.[2]).toMatchObject({
+          allowInvalid: true,
+        });
+        if (surface === "mcp") {
+          expect(result.result).toMatchObject({
+            summary: expect.stringContaining("Added 1 entry to main.bean"),
+            validation: {
+              errorsBefore: 0,
+              errorsAfter: 1,
+              newErrors: [
+                {
+                  message: "Transaction does not balance: residual 5 USD",
+                  source: "main.bean:73",
+                },
+              ],
+            },
+          });
+        }
+      } finally {
+        await f.close();
+      }
+    });
+
+    // w23-routine/m9/t003: the allow_invalid twin records like allowInvalid.
+    it("writes the imbalance with the allow_invalid twin", async () => {
+      const f = await fixture(identity, [
+        [],
+        [
+          {
+            message: "Transaction does not balance: residual 5 USD",
+            source: { filename: "main.bean", lineno: 73 },
+          },
+        ],
+      ]);
+      try {
+        const result = await f.call(
+          surface,
+          unbalancedBatch,
+          {
+            allow_invalid: true,
+          },
+          true,
+        );
+        expect(result.success).toBe(true);
+        expect(f.committed).toHaveLength(1);
+        expect(f.write.mock.calls[0]?.[2]).toMatchObject({
+          allowInvalid: true,
+        });
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("refuses one true and one false errors flag", async () => {
+      const f = await fixture();
+      try {
+        const result = await f.call(
+          surface,
+          unbalancedBatch,
+          {
+            allowInvalid: false,
+            allow_invalid: true,
+          },
+          true,
+        );
+        expect(result.success).toBe(false);
+        expect(f.committed).toEqual([]);
+        expect(f.write).not.toHaveBeenCalled();
+      } finally {
+        await f.close();
+      }
+    });
+  },
+);
+
+// w23-routine/140: pad's source and posting's total price dual-accept snake_case,
+// folded to camelCase by the service — one rule, every surface.
+const snakePadBatch = [
+  {
+    type: "pad",
+    entry: {
+      date,
+      account: "Assets:Cash",
+      source_account: "Equity:Opening-Balances",
+    },
+  },
+] as unknown as LedgerEntryInput[];
+
+const snakeTotalBatch = [
+  {
+    type: "transaction",
+    entry: {
+      date,
+      flag: "*",
+      postings: [
+        { account: "Assets:Cash", units: amount, total_price: amount },
+        {
+          account: "Expenses:Food",
+          units: { number: "-123.45", currency: "USD" },
+        },
+      ],
+    },
+  },
+] as unknown as LedgerEntryInput[];
+
+const splitPadBatch = [
+  {
+    type: "pad",
+    entry: {
+      date,
+      account: "Assets:Cash",
+      sourceAccount: "Equity:A",
+      source_account: "Equity:B",
+    },
+  },
+] as unknown as LedgerEntryInput[];
+
+describe.each(["rest", "gql", "mcp"])("nested key twins via %s", (surface) => {
+  it("commits a snake_case pad as its camel canonical", async () => {
+    const f = await fixture();
+    try {
+      const result = await f.call(surface, snakePadBatch);
+      expect(result.success).toBe(true);
+      expect(f.committed).toHaveLength(1);
+      expect(f.committed[0]).toMatchObject({
+        type: "pad",
+        item: { sourceAccount: "Equity:Opening-Balances" },
+      });
+      expect(
+        "source_account" in (f.committed[0] as { item: object }).item,
+      ).toBe(false);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("commits a snake_case total price as its camel canonical", async () => {
+    const f = await fixture();
+    try {
+      const result = await f.call(surface, snakeTotalBatch);
+      expect(result.success).toBe(true);
+      expect(f.committed).toHaveLength(1);
+      const postings = (
+        f.committed[0] as { item: { postings: Record<string, unknown>[] } }
+      ).item.postings;
+      expect(postings[0]).toMatchObject({ totalPrice: amount });
+      expect("total_price" in (postings[0] as object)).toBe(false);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("refuses a split pad pair without writing", async () => {
+    const f = await fixture();
+    try {
+      const result = await f.call(surface, splitPadBatch);
+      expect(result.success).toBe(false);
+      expect(f.committed).toEqual([]);
+      expect(f.write).not.toHaveBeenCalled();
+      const message =
+        "pass one source account, not sourceAccount and source_account with different values.";
+      if (surface === "rest") {
+        expect(result.result).toMatchObject({
+          ok: false,
+          error: {
+            code: "BAD_USER_INPUT",
+            message: expect.stringContaining(message),
+          },
+        });
+      } else if (surface === "gql") {
+        expect(
+          (result.errors ?? []).some((error) =>
+            String(error.message).includes(message),
+          ),
+        ).toBe(true);
+      } else {
+        expect(result.full).toMatchObject({
+          ok: false,
+          error: {
+            code: "BAD_USER_INPUT",
+            message: expect.stringContaining(message),
+          },
+        });
+      }
+    } finally {
+      await f.close();
+    }
+  });
+});
+
+// A second `open` for an account the ledger already opens: the ledger service
+// refuses it before committing, and every surface must say so the same way
+// (w0/m2). The refusal's source is the ledger client, so this proves the
+// adapters, not the engine's diagnosis (ledger `entries-new-errors.test.ts`).
+const duplicateOpenBatch = [
+  {
+    type: "open",
+    entry: { date, account: "Assets:Cash", currencies: ["USD"] },
+  },
+] as unknown as LedgerEntryInput[];
+
+describe.each(["rest", "gql", "mcp"])(
+  "entries that would break the ledger via %s",
+  (surface) => {
+    it("refuses them with VALIDATION_FAILED and writes nothing", async () => {
+      const f = await fixture();
+      f.state.wouldBreak = true;
+      try {
+        const result = await f.call(surface, duplicateOpenBatch);
+        expect(result.success).toBe(false);
+        expect(f.committed).toEqual([]);
+        const named = "Duplicate open directive for Assets:Cash (main.bean:74)";
+        if (surface === "rest") {
+          // Apps read the named errors from `newLedgerErrors`, not the prose.
+          expect(result.result).toMatchObject({
+            ok: false,
+            error: {
+              code: "VALIDATION_FAILED",
+              message: expect.stringContaining(named),
+              metadata: { field: "entries", newLedgerErrors: named },
+            },
+          });
+        } else if (surface === "gql") {
+          // Raw `graphql()` bypasses Apollo's formatError, which merges this
+          // metadata into `extensions`; the category mapping is proven by the
+          // REST and MCP envelopes above and below.
+          const refusal = (result.errors ?? []).find((error) =>
+            String(error.message).includes(named),
+          );
+          expect(
+            (refusal?.originalError as { metadata?: unknown } | undefined)
+              ?.metadata,
+          ).toMatchObject({ field: "entries", newLedgerErrors: named });
+        } else {
+          // MCP carries the same field (w23-routine/077), past its output schema.
+          expect(result.full).toMatchObject({
+            ok: false,
+            error: {
+              code: "VALIDATION_FAILED",
+              message: expect.stringContaining(named),
+              hint: expect.stringContaining("allowInvalid: true"),
+              newLedgerErrors: named,
+            },
+          });
+        }
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("records them with allowInvalid and reports the new error", async () => {
+      const f = await fixture(identity, [
+        [],
+        [
+          {
+            message: "Duplicate open directive for Assets:Cash",
+            source: { filename: "main.bean", lineno: 74 },
+          },
+        ],
+      ]);
+      f.state.wouldBreak = true;
+      try {
+        const result = await f.call(surface, duplicateOpenBatch, {
+          allowInvalid: true,
+        });
+        expect(result.success).toBe(true);
+        expect(f.committed).toHaveLength(1);
+        expect(f.write.mock.calls[0]?.[2]).toMatchObject({
+          allowInvalid: true,
+        });
+        if (surface === "mcp") {
+          expect(result.result).toMatchObject({
+            validation: {
+              errorsBefore: 0,
+              errorsAfter: 1,
+              newErrors: [
+                {
+                  message: "Duplicate open directive for Assets:Cash",
+                  source: "main.bean:74",
+                },
+              ],
+            },
+          });
+        }
+      } finally {
+        await f.close();
+      }
+    });
+  },
+);
+
+// w31-routine/252: since w31-routine/251 the check reports an account whose first part after
+// the root starts with a caseless or titlecase letter, as stock does, so the
+// ledger service refuses one in a structured entry before it reads anything.
+// Every surface must refuse it the same way, as bad input, on a preview too:
+// not as a preview whose validation comes back invalid. The refusal's wording
+// is the ledger's (`entry-tokens.test.ts` there pins the rule itself).
+describe.each(["rest", "gql", "mcp"])(
+  "an account name stock refuses via %s",
+  (surface) => {
+    const lunch = (account: string): LedgerEntryInput[] => [
+      {
+        type: "transaction",
+        entry: {
+          date,
+          flag: "*",
+          narration: "Lunch",
+          postings: [{ account: "Assets:Cash", units: amount }, { account }],
+        },
+      },
+    ];
+    const refusal =
+      'entry 0: postings[1].account "Expenses:食物" is not a valid account: stock Beancount reports it as an invalid account name, since the part after the root must start with an uppercase letter or a digit 0–9; a later part may also start with a caseless letter, as in Expenses:Food:食物';
+
+    it.each([{}, { dryRun: true, dry_run: true }])(
+      "refuses it as bad input, writing nothing (%j)",
+      async (opts) => {
+        const f = await fixture();
+        f.state.tokenRefusal = refusal;
+        try {
+          const outcome = await f.call(surface, lunch("Expenses:食物"), opts);
+          expect(outcome.success).toBe(false);
+          expect(f.committed).toEqual([]);
+          if (surface === "gql") {
+            expect(outcome.errors?.[0]?.originalError).toMatchObject({
+              category: "BAD_USER_INPUT",
+              message: refusal,
+            });
+          } else {
+            expect(
+              surface === "rest" ? outcome.result : outcome.full,
+            ).toMatchObject({
+              ok: false,
+              error: { code: "BAD_USER_INPUT", message: refusal },
+            });
+          }
+        } finally {
+          await f.close();
+        }
+      },
+    );
+
+    it("writes the name one part down", async () => {
+      const f = await fixture();
+      try {
+        const outcome = await f.call(surface, lunch("Expenses:Food:食物"));
+        expect(outcome.success).toBe(true);
+        expect(f.committed).toMatchObject([
+          {
+            item: {
+              postings: [
+                { account: "Assets:Cash" },
+                { account: "Expenses:Food:食物" },
+              ],
+            },
+          },
+        ]);
+      } finally {
+        await f.close();
+      }
+    });
+  },
+);
+
+// w23-routine/071: a budget for an account the ledger lacks was added with "no new
+// bean-check errors" and never applied.
+describe.each(["rest", "gql", "mcp"])(
+  "a budget's account via %s",
+  (surface) => {
+    const budget = (account: string): LedgerEntryInput => ({
+      type: "budget",
+      entry: { date, account, interval: "monthly", amount },
+    });
+    it("refuses one the ledger does not open, naming it", async () => {
+      const f = await fixture();
+      try {
+        const outcome = await f.call(surface, [budget("Expenses:NopeQa")]);
+        expect(outcome.success).toBe(false);
+        const refusal = {
+          code: "VALIDATION_FAILED",
+          message: expect.stringContaining(
+            "budget account Expenses:NopeQa is not opened in this ledger, nor is any account under it; nearest: Expenses:Food",
+          ),
+        };
+        if (surface === "rest")
+          expect(outcome.result).toMatchObject({ error: refusal });
+        if (surface === "mcp")
+          expect(outcome.full).toMatchObject({ error: refusal });
+        if (surface === "gql") {
+          expect(outcome.errors?.[0].originalError).toMatchObject({
+            category: "VALIDATION_FAILED",
+            message: refusal.message,
+          });
+        }
+        expect(f.write).not.toHaveBeenCalled();
+      } finally {
+        await f.close();
+      }
+    });
+    it.each(["Expenses:Food", "Expenses"])("accepts %s", async (account) => {
+      const f = await fixture();
+      try {
+        expect((await f.call(surface, [budget(account)])).success).toBe(true);
+        expect(f.write).toHaveBeenCalledTimes(1);
+      } finally {
+        await f.close();
+      }
+    });
+    it("records an unknown one with allowInvalid", async () => {
+      const f = await fixture();
+      try {
+        const outcome = await f.call(surface, [budget("Expenses:NopeQa")], {
+          allowInvalid: true,
+        });
+        expect(outcome.success).toBe(true);
+        expect(f.committed).toHaveLength(1);
+      } finally {
+        await f.close();
+      }
+    });
+  },
+);
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+// w1/444: `bea add custom` refuses a budget in a currency its account's open
+// forbids (w1/443); the hosted writes refuse it the same way, on every surface.
+describe.each(["rest", "gql", "mcp"])(
+  "a budget's currency via %s",
+  (surface) => {
+    const budget = (account: string, currency: string): LedgerEntryInput => ({
+      type: "budget",
+      entry: {
+        date,
+        account,
+        interval: "monthly",
+        amount: { number: "300.00", currency },
+      },
+    });
+    const CURRENCY_HINT =
+      "Budget in USD, or widen that open; or pass `allowInvalid: true` to record the budget anyway.";
+    const USD_FOOD =
+      "Expenses:Food is opened at main.bean:3 for USD only, so a USDD budget on Expenses:Food would match no spending: budget reports never convert currencies.";
+    const refusalOf = (outcome: Awaited<ReturnType<Fixture["call"]>>) =>
+      surface === "rest"
+        ? (outcome.result as { error: unknown }).error
+        : surface === "mcp"
+          ? (outcome.full as { error: unknown }).error
+          : outcome.errors?.[0].originalError;
+    it("refuses one no open under its account allows, naming the open and its currencies", async () => {
+      const f = await fixture();
+      f.state.openCurrencies = { "Expenses:Food": ["USD"] };
+      try {
+        const outcome = await f.call(surface, [
+          budget("Expenses:Food", "USDD"),
+        ]);
+        expect(outcome.success).toBe(false);
+        expect(refusalOf(outcome)).toMatchObject({
+          [surface === "gql" ? "category" : "code"]: "VALIDATION_FAILED",
+          message: expect.stringContaining(`entry 0: ${USD_FOOD}`),
+          // REST and GraphQL carry the hint in the error's metadata.
+          ...(surface === "mcp"
+            ? { hint: CURRENCY_HINT }
+            : { metadata: expect.objectContaining({ hint: CURRENCY_HINT }) }),
+        });
+        expect(f.write).not.toHaveBeenCalled();
+      } finally {
+        await f.close();
+      }
+    });
+    it("previews it as invalid, naming it among the new errors", async () => {
+      const f = await fixture();
+      f.state.openCurrencies = { "Expenses:Food": ["USD"] };
+      try {
+        const outcome = await f.call(
+          surface,
+          [budget("Expenses:Food", "USDD")],
+          surface === "mcp" ? { dry_run: true } : { dryRun: true },
+        );
+        expect(outcome.success).toBe(true);
+        const validation =
+          surface === "mcp"
+            ? (outcome.result as { validation: unknown }).validation
+            : outcome.result;
+        expect(validation).toMatchObject({
+          valid: false,
+          newErrors: [
+            { message: expect.stringContaining(`entry 0: ${USD_FOOD}`) },
+          ],
+        });
+        expect(f.committed).toHaveLength(0);
+      } finally {
+        await f.close();
+      }
+    });
+    it.each([
+      ["the open's own currency", "Expenses:Food", "USD", {}],
+      [
+        "a currency an opened child allows",
+        "Expenses",
+        "EUR",
+        { "Expenses:Food": ["USD"], "Expenses:Food:Abroad": ["EUR"] },
+      ],
+      ["any currency on an open that names none", "Expenses:Food", "GBP", {}],
+    ])("accepts %s", async (_case, account, currency, extra) => {
+      const f = await fixture();
+      f.state.accounts = [...f.state.accounts, "Expenses:Food:Abroad"];
+      f.state.openCurrencies = {
+        ...(currency === "GBP" ? {} : { "Expenses:Food": ["USD"] }),
+        ...extra,
+      };
+      try {
+        const outcome = await f.call(surface, [budget(account, currency)]);
+        expect(outcome.success).toBe(true);
+        expect(f.committed).toHaveLength(1);
+      } finally {
+        await f.close();
+      }
+    });
+    it("accepts a currency an open in the same call allows", async () => {
+      const f = await fixture();
+      f.state.openCurrencies = { "Expenses:Food": ["USD"] };
+      try {
+        const outcome = await f.call(surface, [
+          {
+            type: "open",
+            entry: {
+              date,
+              account: "Expenses:Food:Abroad",
+              currencies: ["EUR"],
+            },
+          },
+          budget("Expenses:Food", "EUR"),
+        ]);
+        expect(outcome.success).toBe(true);
+        expect(f.committed).toHaveLength(2);
+      } finally {
+        await f.close();
+      }
+    });
+    it("records it with allowInvalid", async () => {
+      const f = await fixture();
+      f.state.openCurrencies = { "Expenses:Food": ["USD"] };
+      try {
+        const outcome = await f.call(
+          surface,
+          [budget("Expenses:Food", "USDD")],
+          { allowInvalid: true },
+        );
+        expect(outcome.success).toBe(true);
+        expect(f.committed).toHaveLength(1);
+      } finally {
+        await f.close();
+      }
+    });
+  },
+);
+
+// w1/468: `bea add custom` refuses a budget dated on or after the close of its
+// account and of every account under it (w1/467): Beancount refuses every
+// posting after a close, so it read 0 actual forever. The hosted writes refuse
+// it the same way, on every surface.
+describe.each(["rest", "gql", "mcp"])(
+  "a budget on an account closed by its date via %s",
+  (surface) => {
+    const budget = (account: string, day: string): LedgerEntryInput => ({
+      type: "budget",
+      entry: { date: day, account, interval: "monthly", amount },
+    });
+    const CLOSED = (day: string) =>
+      `budget account Expenses:Food is closed on 2026-03-31 at main.bean:9, on or before the budget's date ${day}, so a budget report would match no spending to it: Beancount refuses every posting to a closed account.`;
+    const HINT = (day: string) =>
+      `Budget an account still open on ${day} (nearest open: Expenses:Home), or open a new one first; or pass \`allowInvalid: true\` to record the budget anyway.`;
+    const closedFood = async () => {
+      const f = await fixture();
+      f.state.accounts = [...f.state.accounts, "Expenses:Home"];
+      f.state.closes = [
+        { account: "Expenses:Food", date: "2026-03-31", lineno: 9 },
+      ];
+      return f;
+    };
+    const refusalOf = (outcome: Awaited<ReturnType<Fixture["call"]>>) =>
+      surface === "rest"
+        ? (outcome.result as { error: unknown }).error
+        : surface === "mcp"
+          ? (outcome.full as { error: unknown }).error
+          : outcome.errors?.[0].originalError;
+    const validationOf = (outcome: Awaited<ReturnType<Fixture["call"]>>) =>
+      surface === "mcp"
+        ? (outcome.result as { validation: unknown }).validation
+        : outcome.result;
+
+    it.each(["2026-04-01", "2026-03-31"])(
+      "refuses one dated %s, naming the close, where it is, and the accounts still open",
+      async (day) => {
+        const f = await closedFood();
+        try {
+          const outcome = await f.call(surface, [budget("Expenses:Food", day)]);
+          expect(outcome.success).toBe(false);
+          expect(refusalOf(outcome)).toMatchObject({
+            [surface === "gql" ? "category" : "code"]: "VALIDATION_FAILED",
+            message: expect.stringContaining(`entry 0: ${CLOSED(day)}`),
+            // REST and GraphQL carry the hint in the error's metadata.
+            ...(surface === "mcp"
+              ? { hint: HINT(day) }
+              : { metadata: expect.objectContaining({ hint: HINT(day) }) }),
+          });
+          expect(f.write).not.toHaveBeenCalled();
+        } finally {
+          await f.close();
+        }
+      },
+    );
+
+    it("previews it as invalid, naming it among the new errors", async () => {
+      const f = await closedFood();
+      try {
+        const outcome = await f.call(
+          surface,
+          [budget("Expenses:Food", "2026-04-01")],
+          surface === "mcp" ? { dry_run: true } : { dryRun: true },
+        );
+        expect(outcome.success).toBe(true);
+        expect(validationOf(outcome)).toMatchObject({
+          valid: false,
+          newErrors: [
+            {
+              message: expect.stringContaining(
+                `entry 0: ${CLOSED("2026-04-01")}`,
+              ),
+            },
+          ],
+        });
+        expect(f.committed).toHaveLength(0);
+      } finally {
+        await f.close();
+      }
+    });
+
+    it.each([
+      ["one dated before the close", "Expenses:Food", "2026-03-30"],
+      [
+        "a parent with an account under it still open",
+        "Expenses",
+        "2026-04-01",
+      ],
+    ])("accepts %s", async (_case, account, day) => {
+      const f = await closedFood();
+      try {
+        const outcome = await f.call(surface, [budget(account, day)]);
+        expect(outcome.success).toBe(true);
+        expect(f.committed).toHaveLength(1);
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("refuses one whose account the same call closes", async () => {
+      const f = await fixture();
+      try {
+        const outcome = await f.call(surface, [
+          {
+            type: "close",
+            entry: { date: "2026-03-31", account: "Expenses:Food" },
+          },
+          budget("Expenses:Food", "2026-04-01"),
+        ]);
+        expect(outcome.success).toBe(false);
+        expect(refusalOf(outcome)).toMatchObject({
+          message: expect.stringContaining(
+            "entry 1: budget account Expenses:Food is closed on 2026-03-31 at entry 0 of this call, on or before the budget's date 2026-04-01",
+          ),
+        });
+        expect(f.write).not.toHaveBeenCalled();
+      } finally {
+        await f.close();
+      }
+    });
+
+    // As for an unopened account: the override records it unread (w23-routine/071).
+    it("records it with allowInvalid", async () => {
+      const f = await closedFood();
+      try {
+        const outcome = await f.call(
+          surface,
+          [budget("Expenses:Food", "2026-04-01")],
+          { allowInvalid: true },
+        );
+        expect(outcome.success).toBe(true);
+        expect(f.committed).toHaveLength(1);
+      } finally {
+        await f.close();
+      }
+    });
+  },
+);
+
+describe.each(["rest", "gql", "mcp"])("elided postings via %s", (surface) => {
+  const elidedBatch = [
+    {
+      type: "transaction",
+      entry: {
+        date,
+        flag: "*",
+        narration: "Food",
+        postings: [
+          {
+            account: "Expenses:Food",
+            units: { number: "10.00", currency: "USD" },
+          },
+          { account: "Assets:Cash" },
+        ],
+      },
+    },
+  ] as unknown as LedgerEntryInput[];
+
+  it("accepts one elided posting and writes it elided", async () => {
+    const f = await fixture();
+    try {
+      const result = await f.call(surface, elidedBatch);
+      expect(result.success).toBe(true);
+      expect(f.committed).toHaveLength(1);
+      const committed = f.committed[0] as {
+        item: { postings: Record<string, unknown>[] };
+      };
+      expect(committed.item.postings[0]).toMatchObject({
+        account: "Expenses:Food",
+      });
+      expect(committed.item.postings[1]).not.toHaveProperty("units");
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("refuses two elided postings before committing", async () => {
+    const batch = [
+      {
+        type: "transaction",
+        entry: {
+          date,
+          flag: "*",
+          postings: [{ account: "Expenses:Food" }, { account: "Assets:Cash" }],
+        },
+      },
+    ] as unknown as LedgerEntryInput[];
+    const f = await fixture();
+    try {
+      const result = await f.call(surface, batch);
+      expect(result.success).toBe(false);
+      expect(f.write).not.toHaveBeenCalled();
+      expect(f.committed).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("refuses a price without units before committing (w23-routine/079)", async () => {
+    const batch = [
+      {
+        type: "transaction",
+        entry: {
+          date,
+          flag: "*",
+          narration: "px",
+          postings: [
+            {
+              account: "Assets:Cash",
+              price: { number: "1", currency: "USD" },
+            },
+            {
+              account: "Equity:Initial",
+              units: { number: "-10", currency: "USD" },
+            },
+          ],
+        },
+      },
+    ] as unknown as LedgerEntryInput[];
+    const f = await fixture();
+    try {
+      const result = await f.call(surface, batch);
+      expect(result.success).toBe(false);
+      expect(f.write).not.toHaveBeenCalled();
+      expect(f.committed).toEqual([]);
+      const text = JSON.stringify("errors" in result ? result.errors : result);
+      expect(text).toContain("entry 0: postings[0].price needs units");
+      expect(text).toContain("can't carry a price");
+    } finally {
+      await f.close();
+    }
+  });
+
+  // w23-routine/m6/t002: the note's repro — a dateless cost commits, with no date
+  // defaulted onto the wire (a defaulted date would change booking meaning).
+  it("writes a posting with a dateless cost", async () => {
+    const batch = [
+      {
+        type: "transaction",
+        entry: {
+          date,
+          flag: "*",
+          narration: "lot",
+          postings: [
+            {
+              account: "Assets:Broker",
+              units: { number: "10", currency: "HOOLI" },
+              cost: { number: "100", currency: "USD" },
+            },
+            {
+              account: "Assets:Cash",
+              units: { number: "-1000", currency: "USD" },
+            },
+          ],
+        },
+      },
+    ] as unknown as LedgerEntryInput[];
+    const f = await fixture();
+    try {
+      const result = await f.call(surface, batch);
+      expect(result.success).toBe(true);
+      expect(f.committed).toHaveLength(1);
+      const committed = f.committed[0] as {
+        item: { postings: Record<string, unknown>[] };
+      };
+      expect(committed.item.postings[0]).toMatchObject({
+        cost: { number: "100", currency: "USD" },
+      });
+      expect(committed.item.postings[0]?.cost).not.toHaveProperty("date");
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("writes a cost with date and label", async () => {
+    const batch = [
+      {
+        type: "transaction",
+        entry: {
+          date,
+          flag: "*",
+          narration: "lot",
+          postings: [
+            {
+              account: "Assets:Broker",
+              units: { number: "10", currency: "HOOLI" },
+              cost: {
+                number: "100",
+                currency: "USD",
+                date: "2024-01-15",
+                label: "lot-a",
+              },
+            },
+            {
+              account: "Assets:Cash",
+              units: { number: "-1000", currency: "USD" },
+            },
+          ],
+        },
+      },
+    ] as unknown as LedgerEntryInput[];
+    const f = await fixture();
+    try {
+      const result = await f.call(surface, batch);
+      expect(result.success).toBe(true);
+      expect(f.committed).toHaveLength(1);
+      const committed = f.committed[0] as {
+        item: { postings: Record<string, unknown>[] };
+      };
+      expect(committed.item.postings[0]).toMatchObject({
+        cost: {
+          number: "100",
+          currency: "USD",
+          date: "2024-01-15",
+          label: "lot-a",
+        },
+      });
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("refuses a cost without units before committing", async () => {
+    const batch = [
+      {
+        type: "transaction",
+        entry: {
+          date,
+          flag: "*",
+          narration: "lot",
+          postings: [
+            {
+              account: "Assets:Broker",
+              cost: { number: "100", currency: "USD" },
+            },
+            {
+              account: "Assets:Cash",
+              units: { number: "-1000", currency: "USD" },
+            },
+          ],
+        },
+      },
+    ] as unknown as LedgerEntryInput[];
+    const f = await fixture();
+    try {
+      const result = await f.call(surface, batch);
+      expect(result.success).toBe(false);
+      expect(f.write).not.toHaveBeenCalled();
+      expect(f.committed).toEqual([]);
+      const text = JSON.stringify("errors" in result ? result.errors : result);
+      expect(text).toContain("entry 0: postings[0].cost needs units");
+      expect(text).toContain("can't carry a cost");
+    } finally {
+      await f.close();
+    }
+  });
+});
+
+describe.each(["rest", "gql", "mcp"])("posting meta via %s", (surface) => {
+  // w23-routine/m6/t003: posting metadata commits on the wire row. Tags and
+  // links committed here too until w23-routine/171 proved the render
+  // stock-invalid — now they refuse before committing (next tests).
+  it("writes a posting with meta", async () => {
+    const batch = [
+      {
+        type: "transaction",
+        entry: {
+          date,
+          flag: "*",
+          narration: "annotated",
+          postings: [
+            {
+              account: "Expenses:Food",
+              units: { number: "10", currency: "USD" },
+              meta: { receipt: "r-1" },
+            },
+            {
+              account: "Assets:Cash",
+              units: { number: "-10", currency: "USD" },
+            },
+          ],
+        },
+      },
+    ] as unknown as LedgerEntryInput[];
+    const f = await fixture();
+    try {
+      const result = await f.call(surface, batch);
+      expect(result.success).toBe(true);
+      expect(f.committed).toHaveLength(1);
+      const committed = f.committed[0] as {
+        item: { postings: Record<string, unknown>[] };
+      };
+      expect(committed.item.postings[0]).toMatchObject({
+        meta: { receipt: "r-1" },
+      });
+      expect(committed.item.postings[0]?.tags).toBeUndefined();
+      expect(committed.item.postings[0]?.links).toBeUndefined();
+    } finally {
+      await f.close();
+    }
+  });
+
+  it.each([
+    ["tags", { tags: ["receipt"] }, "no tag slot"],
+    ["links", { links: ["order-1"] }, "no link slot"],
+  ])("refuses posting %s before committing", async (_name, extra, slot) => {
+    const batch = [
+      {
+        type: "transaction",
+        entry: {
+          date,
+          flag: "*",
+          narration: "tagged",
+          postings: [
+            {
+              account: "Expenses:Food",
+              units: { number: "10", currency: "USD" },
+              ...extra,
+            },
+            {
+              account: "Assets:Cash",
+              units: { number: "-10", currency: "USD" },
+            },
+          ],
+        },
+      },
+    ] as unknown as LedgerEntryInput[];
+    const f = await fixture();
+    try {
+      const result = await f.call(surface, batch);
+      expect(result.success).toBe(false);
+      expect(f.write).not.toHaveBeenCalled();
+      expect(f.committed).toEqual([]);
+      const text = JSON.stringify("errors" in result ? result.errors : result);
+      expect(text).toContain("postings[0]");
+      expect(text).toContain("refused");
+      expect(text).toContain(slot as string);
+    } finally {
+      await f.close();
+    }
+  });
+
+  // w1/220: GraphQL's JSON object took any value; `7` rendered as
+  // `qn: undefined undefined`, and `true` committed typed metadata.
+  it.each([
+    ["a number", 7],
+    ["an object", { a: 1 }],
+    ["an array", [1, 2]],
+    ["a boolean", true],
+    ["null", null],
+    ["an amount", { number: "5", currency: "USD" }],
+  ])("refuses %s as a posting meta value", async (_kind, value) => {
+    const batch = [
+      {
+        type: "transaction",
+        entry: {
+          date,
+          flag: "*",
+          narration: "typed",
+          postings: [
+            {
+              account: "Expenses:Food",
+              units: { number: "10", currency: "USD" },
+              meta: { qn: value },
+            },
+            {
+              account: "Assets:Cash",
+              units: { number: "-10", currency: "USD" },
+            },
+          ],
+        },
+      },
+    ] as unknown as LedgerEntryInput[];
+    const f = await fixture();
+    try {
+      for (const opts of [{}, { dryRun: true, dry_run: true }]) {
+        const result = await f.call(surface, batch, opts);
+        expect(result.success).toBe(false);
+        const text = JSON.stringify(
+          "errors" in result ? result.errors : result,
+        );
+        expect(text).toContain("qn");
+      }
+      expect(f.write).not.toHaveBeenCalled();
+      expect(f.committed).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("leaves plain postings without meta, tags, or links keys", async () => {
+    const batch = [
+      {
+        type: "transaction",
+        entry: {
+          date,
+          flag: "*",
+          narration: "plain",
+          postings: [
+            {
+              account: "Expenses:Food",
+              units: { number: "10", currency: "USD" },
+            },
+            {
+              account: "Assets:Cash",
+              units: { number: "-10", currency: "USD" },
+            },
+          ],
+        },
+      },
+    ] as unknown as LedgerEntryInput[];
+    const f = await fixture();
+    try {
+      const result = await f.call(surface, batch);
+      expect(result.success).toBe(true);
+      expect(f.committed).toHaveLength(1);
+      const committed = f.committed[0] as {
+        item: { postings: Record<string, unknown>[] };
+      };
+      expect(committed.item.postings[0]?.tags).toBeUndefined();
+      expect(committed.item.postings[0]?.links).toBeUndefined();
+      expect(committed.item.postings[0]?.meta).toBeUndefined();
+    } finally {
+      await f.close();
+    }
+  });
+});
+
+/**
+ * w23-routine/m43: every typed directive carries its own metadata. The wire row the
+ * ledger service receives holds `meta` on each type, and a value that is not a
+ * string is refused before anything is written, as it is on a posting.
+ */
+const DIRECTIVES: [string, Record<string, unknown>][] = [
+  ["open", { account: "Assets:Cash" }],
+  ["close", { account: "Assets:Old" }],
+  ["commodity", { currency: "AAPL" }],
+  ["price", { currency: "AAPL", amount: { number: "190.5", currency: "USD" } }],
+  [
+    "balance",
+    { account: "Assets:Cash", amount: { number: "10", currency: "USD" } },
+  ],
+  ["note", { account: "Assets:Cash", content: "hello" }],
+  ["event", { type: "location", description: "Paris" }],
+  ["document", { account: "Assets:Cash", filename: "docs/receipt.pdf" }],
+  ["pad", { account: "Assets:Cash", sourceAccount: "Equity:Opening-Balances" }],
+];
+
+describe.each(["rest", "gql", "mcp"])("directive meta via %s", (surface) => {
+  it.each(DIRECTIVES)("writes a %s directive with meta", async (type, body) => {
+    const batch = [
+      {
+        type,
+        entry: { date, ...body, meta: { source: "bank", ref: "00123" } },
+      },
+    ] as unknown as LedgerEntryInput[];
+    const f = await fixture();
+    try {
+      const result = await f.call(surface, batch);
+      expect(result.success).toBe(true);
+      expect(f.committed).toHaveLength(1);
+      expect(f.committed[0]).toMatchObject({
+        type,
+        item: { meta: { source: "bank", ref: "00123" } },
+      });
+    } finally {
+      await f.close();
+    }
+  });
+
+  it.each(DIRECTIVES)(
+    "leaves a %s directive without a meta key when none is sent",
+    async (type, body) => {
+      const batch = [
+        { type, entry: { date, ...body } },
+      ] as unknown as LedgerEntryInput[];
+      const f = await fixture();
+      try {
+        expect((await f.call(surface, batch)).success).toBe(true);
+        expect(
+          (f.committed[0] as { item: Record<string, unknown> }).item.meta,
+        ).toBeUndefined();
+      } finally {
+        await f.close();
+      }
+    },
+  );
+
+  it.each(DIRECTIVES)(
+    "refuses a non-string meta value on a %s directive, writing nothing",
+    async (type, body) => {
+      const batch = [
+        { type, entry: { date, ...body, meta: { qn: 7 } } },
+      ] as unknown as LedgerEntryInput[];
+      const f = await fixture();
+      try {
+        for (const opts of [{}, { dryRun: true, dry_run: true }]) {
+          const result = await f.call(surface, batch, opts);
+          expect(result.success).toBe(false);
+          expect(
+            JSON.stringify("errors" in result ? result.errors : result),
+          ).toContain("qn");
+        }
+        expect(f.write).not.toHaveBeenCalled();
+        expect(f.committed).toEqual([]);
+      } finally {
+        await f.close();
+      }
+    },
+  );
+});
+
+describe.each(["rest", "gql", "mcp"])(
+  "booking and tolerance via %s",
+  (surface) => {
+    // w23-routine/m6/t009: booking commits on the open wire row.
+    it("writes an open with a booking method", async () => {
+      const batch = [
+        {
+          type: "open",
+          entry: {
+            date,
+            account: "Assets:Broker",
+            currencies: ["HOOLI"],
+            booking: "FIFO",
+          },
+        },
+      ] as unknown as LedgerEntryInput[];
+      const f = await fixture();
+      try {
+        const result = await f.call(surface, batch);
+        expect(result.success).toBe(true);
+        expect(f.committed).toHaveLength(1);
+        expect(f.committed[0]).toMatchObject({
+          item: { booking: "FIFO" },
+        });
+      } finally {
+        await f.close();
+      }
+    });
+
+    // w23-routine/m6/t009: tolerance commits on the balance wire row.
+    it("writes a balance with a tolerance", async () => {
+      const batch = [
+        {
+          type: "balance",
+          entry: {
+            date,
+            account: "Assets:Cash",
+            amount: { number: "100", currency: "USD" },
+            tolerance: "0.01",
+          },
+        },
+      ] as unknown as LedgerEntryInput[];
+      const f = await fixture();
+      try {
+        const result = await f.call(surface, batch);
+        expect(result.success).toBe(true);
+        expect(f.committed).toHaveLength(1);
+        expect(f.committed[0]).toMatchObject({
+          item: { tolerance: "0.01" },
+        });
+      } finally {
+        await f.close();
+      }
+    });
+
+    // w31-routine/146: every method beancount books with is accepted, not only the
+    // four the first enum listed; a preview reaches the ledger, which renders
+    // and checks the quoted method, and the commit carries it.
+    it.each(["HIFO", "STRICT_WITH_SIZE"])(
+      "previews and writes an open booked %s",
+      async (booking) => {
+        const batch = [
+          {
+            type: "open",
+            entry: {
+              date,
+              account: "Assets:Broker",
+              currencies: ["VTI"],
+              booking,
+            },
+          },
+        ] as unknown as LedgerEntryInput[];
+        const f = await fixture();
+        try {
+          const preview = await f.call(
+            surface,
+            batch,
+            surface === "mcp" ? { dry_run: true } : { dryRun: true },
+          );
+          expect(preview.success).toBe(true);
+          expect(f.committed).toEqual([]);
+          expect(f.write.mock.calls[0]?.[2]).toMatchObject({
+            dryRun: true,
+            entries: [{ type: "open", item: { booking } }],
+          });
+          const body = preview.result as Record<string, any>;
+          expect(surface === "mcp" ? body.validation : body).toMatchObject({
+            valid: true,
+          });
+          const result = await f.call(surface, batch);
+          expect(result.success).toBe(true);
+          expect(f.committed).toHaveLength(1);
+          expect(f.committed[0]).toMatchObject({ item: { booking } });
+        } finally {
+          await f.close();
+        }
+      },
+    );
+
+    // w23-routine/m6/t009, w31-routine/146: the booking enum refuses any other method on every
+    // surface, AVERAGE included (stock cannot reduce a position booked that
+    // way), and the refusal names the six it takes.
+    it.each(["AVERAGE", "BOGUS"])(
+      "refuses booking %s before committing",
+      async (booking) => {
+        const batch = [
+          {
+            type: "open",
+            entry: {
+              date,
+              account: "Assets:Broker",
+              currencies: ["HOOLI"],
+              booking,
+            },
+          },
+        ] as unknown as LedgerEntryInput[];
+        const f = await fixture();
+        try {
+          const result = await f.call(surface, batch);
+          expect(result.success).toBe(false);
+          expect(f.write).not.toHaveBeenCalled();
+          expect(f.committed).toEqual([]);
+          const accepted = [
+            "STRICT",
+            "STRICT_WITH_SIZE",
+            "NONE",
+            "FIFO",
+            "LIFO",
+            "HIFO",
+          ];
+          if (surface === "gql") {
+            // GraphQL names the six through its enum, which a client reads
+            // by introspection; Apollo marks a variable it cannot coerce
+            // BAD_USER_INPUT, which raw `graphql()` leaves out.
+            expect(String(result.errors?.[0]?.message)).toContain(
+              `invalid value "${booking}" at "entries[0].open.booking"; Value "${booking}" does not exist in "BookingMethod" enum`,
+            );
+            const enumType = schema.getType("BookingMethod");
+            expect(
+              enumType && "getValues" in enumType
+                ? enumType.getValues().map(({ value }) => value)
+                : [],
+            ).toEqual(accepted);
+            return;
+          }
+          const refusal = (
+            surface === "rest" ? result.result : result.full
+          ) as {
+            error: { code: string; message: string };
+          };
+          expect(refusal.error.code).toBe(
+            surface === "rest" ? "VALIDATION_FAILED" : "BAD_USER_INPUT",
+          );
+          expect(refusal.error.message).toContain("entries.0.entry.booking");
+          for (const method of accepted)
+            expect(refusal.error.message).toContain(`"${method}"`);
+        } finally {
+          await f.close();
+        }
+      },
+    );
+  },
+);
+
+describe.each(["rest", "gql", "mcp"])(
+  "total price and pad via %s",
+  (surface) => {
+    // w23-routine/m6/t010: a total price commits on the posting wire row.
+    it("writes a posting with a total price", async () => {
+      const batch = [
+        {
+          type: "transaction",
+          entry: {
+            date,
+            flag: "*",
+            narration: "buy",
+            postings: [
+              {
+                account: "Assets:Broker",
+                units: { number: "10", currency: "HOOLI" },
+                totalPrice: { number: "1000", currency: "USD" },
+              },
+              {
+                account: "Assets:Cash",
+                units: { number: "-1000", currency: "USD" },
+              },
+            ],
+          },
+        },
+      ] as unknown as LedgerEntryInput[];
+      const f = await fixture();
+      try {
+        const result = await f.call(surface, batch);
+        expect(result.success).toBe(true);
+        expect(f.committed).toHaveLength(1);
+        const committed = f.committed[0] as {
+          item: { postings: Record<string, unknown>[] };
+        };
+        expect(committed.item.postings[0]).toMatchObject({
+          totalPrice: { number: "1000", currency: "USD" },
+        });
+      } finally {
+        await f.close();
+      }
+    });
+
+    // w23-routine/m6/t010: pad commits as its own wire row.
+    it("writes a pad entry", async () => {
+      const batch = [
+        {
+          type: "pad",
+          entry: {
+            date,
+            account: "Assets:Cash",
+            sourceAccount: "Equity:Opening-Balances",
+          },
+        },
+      ] as unknown as LedgerEntryInput[];
+      const f = await fixture();
+      try {
+        const result = await f.call(surface, batch);
+        expect(result.success).toBe(true);
+        expect(f.committed).toHaveLength(1);
+        expect(f.committed[0]).toMatchObject({
+          type: "pad",
+          item: {
+            account: "Assets:Cash",
+            sourceAccount: "Equity:Opening-Balances",
+          },
+        });
+      } finally {
+        await f.close();
+      }
+    });
+
+    // w23-routine/m6/t010: price and totalPrice exclude each other on every surface.
+    it("refuses a posting with both price and total price", async () => {
+      const batch = [
+        {
+          type: "transaction",
+          entry: {
+            date,
+            flag: "*",
+            narration: "buy",
+            postings: [
+              {
+                account: "Assets:Broker",
+                units: { number: "10", currency: "HOOLI" },
+                price: { number: "100", currency: "USD" },
+                totalPrice: { number: "1000", currency: "USD" },
+              },
+              {
+                account: "Assets:Cash",
+                units: { number: "-1000", currency: "USD" },
+              },
+            ],
+          },
+        },
+      ] as unknown as LedgerEntryInput[];
+      const f = await fixture();
+      try {
+        const result = await f.call(surface, batch);
+        expect(result.success).toBe(false);
+        expect(f.write).not.toHaveBeenCalled();
+        expect(f.committed).toEqual([]);
+        const text = JSON.stringify(
+          "errors" in result ? result.errors : result,
+        );
+        expect(text).toContain(
+          "entry 0: postings[0].totalPrice excludes price",
+        );
+        expect(text).toContain("can't carry both");
+      } finally {
+        await f.close();
+      }
+    });
+
+    // w23-routine/m6/t007: a total price needs units, like every other price.
+    it("refuses a total price without units before committing", async () => {
+      const batch = [
+        {
+          type: "transaction",
+          entry: {
+            date,
+            flag: "*",
+            narration: "buy",
+            postings: [
+              {
+                account: "Assets:Broker",
+                totalPrice: { number: "1000", currency: "USD" },
+              },
+              {
+                account: "Assets:Cash",
+                units: { number: "-1000", currency: "USD" },
+              },
+            ],
+          },
+        },
+      ] as unknown as LedgerEntryInput[];
+      const f = await fixture();
+      try {
+        const result = await f.call(surface, batch);
+        expect(result.success).toBe(false);
+        expect(f.write).not.toHaveBeenCalled();
+        expect(f.committed).toEqual([]);
+        const text = JSON.stringify(
+          "errors" in result ? result.errors : result,
+        );
+        expect(text).toContain("entry 0: postings[0].totalPrice needs units");
+        expect(text).toContain("can't carry a total price");
+      } finally {
+        await f.close();
+      }
+    });
+  },
+);
+
+describe.each(["rest", "gql", "mcp"])("typed add preview via %s", (surface) => {
+  // MCP spells the preview flag dry_run; REST and GraphQL dryRun (w23-routine/m7/t002).
+  const previewOpts = () =>
+    surface === "mcp" ? { dry_run: true } : { dryRun: true };
+
+  // w23-routine/m7/t002: a dry run previews without committing on every surface.
+  it("previews a batch without committing it", async () => {
+    const batch = [
+      {
+        type: "transaction",
+        entry: {
+          date,
+          flag: "*",
+          narration: "previewed",
+          postings: [
+            {
+              account: "Expenses:Food",
+              units: { number: "10", currency: "USD" },
+            },
+            {
+              account: "Assets:Cash",
+              units: { number: "-10", currency: "USD" },
+            },
+          ],
+        },
+      },
+    ] as unknown as LedgerEntryInput[];
+    const f = await fixture();
+    try {
+      const result = await f.call(surface, batch, previewOpts());
+      expect(result.success).toBe(true);
+      expect(f.committed).toEqual([]);
+      // The checks still ran ledger-side: the hop went out flagged dryRun.
+      expect(f.write).toHaveBeenCalled();
+      expect(f.write.mock.calls[0]?.[2]).toMatchObject({ dryRun: true });
+      const body = result.result as Record<string, unknown>;
+      if (surface === "mcp") {
+        expect(body).toMatchObject({
+          dry_run: true,
+          entryHashes: [],
+          wrote: [],
+          preview: [
+            {
+              path: "main.bean",
+              text: expect.stringContaining("# preview row 0: transaction"),
+            },
+          ],
+        });
+      } else {
+        expect(body).toMatchObject({
+          dryRun: true,
+          entryHashes: [],
+          preview: [
+            {
+              path: "main.bean",
+              text: expect.stringContaining("# preview row 0: transaction"),
+            },
+          ],
+        });
+      }
+    } finally {
+      await f.close();
+    }
+  });
+
+  // w23-routine/219: a preview reports an imbalance (valid:false, newErrors) instead
+  // of refusing; the same request without dry run is still refused.
+  it("previews an unbalanced batch as invalid and still refuses the commit", async () => {
+    const f = await fixture();
+    f.state.unbalanced = true;
+    try {
+      const result = await f.call(surface, unbalancedBatch, previewOpts());
+      expect(result.success).toBe(true);
+      expect(f.committed).toEqual([]);
+      const body = result.result as Record<string, any>;
+      // Every surface carries the engine's code, GraphQL too (w1/220).
+      const newErrors = [
+        {
+          message: "Transaction does not balance: residual 5 USD",
+          source: "main.bean:73",
+          code: "E3001",
+        },
+      ];
+      if (surface === "mcp") {
+        expect(body.validation).toMatchObject({ valid: false, newErrors });
+      } else {
+        expect(body).toMatchObject({ valid: false });
+        expect(body.newErrors).toEqual(newErrors);
+      }
+      const commit = await f.call(surface, unbalancedBatch);
+      expect(commit.success).toBe(false);
+      expect(f.committed).toEqual([]);
+      if (surface === "rest") {
+        expect(commit.result).toMatchObject({
+          ok: false,
+          error: { code: "UNBALANCED" },
+        });
+      } else if (surface === "mcp") {
+        expect(commit.full).toMatchObject({
+          ok: false,
+          error: { code: "UNBALANCED" },
+        });
+      }
+    } finally {
+      await f.close();
+    }
+  });
+
+  // w23-routine/219: entries that would add a bean-check error preview as invalid
+  // and only the commit is refused.
+  it("previews breaking entries as invalid and still refuses the commit", async () => {
+    const f = await fixture();
+    f.state.wouldBreak = true;
+    try {
+      const result = await f.call(surface, duplicateOpenBatch, previewOpts());
+      expect(result.success).toBe(true);
+      expect(f.committed).toEqual([]);
+      const body = result.result as Record<string, any>;
+      expect(surface === "mcp" ? body.validation : body).toMatchObject({
+        valid: false,
+      });
+      const named = "Duplicate open directive for Assets:Cash (main.bean:74)";
+      const commit = await f.call(surface, duplicateOpenBatch);
+      expect(commit.success).toBe(false);
+      expect(f.committed).toEqual([]);
+      if (surface === "rest") {
+        expect(commit.result).toMatchObject({
+          ok: false,
+          error: {
+            code: "VALIDATION_FAILED",
+            message: expect.stringContaining(named),
+            metadata: { field: "entries", newLedgerErrors: named },
+          },
+        });
+      } else if (surface === "gql") {
+        const refusal = (commit.errors ?? []).find((error) =>
+          String(error.message).includes(named),
+        );
+        expect(
+          (refusal?.originalError as { metadata?: unknown } | undefined)
+            ?.metadata,
+        ).toMatchObject({ field: "entries", newLedgerErrors: named });
+      } else {
+        expect(commit.full).toMatchObject({
+          ok: false,
+          error: { code: "VALIDATION_FAILED", newLedgerErrors: named },
+        });
+      }
+    } finally {
+      await f.close();
+    }
+  });
+
+  // w23-routine/161: a forced breaking preview reports the would-be errors instead
+  // of diffing a no-op write — the flag suppresses only the refusal.
+  it("reports the would-be errors on a forced breaking dry run", async () => {
+    const f = await fixture();
+    f.state.wouldBreak = true;
+    try {
+      const result = await f.call(surface, duplicateOpenBatch, {
+        ...previewOpts(),
+        allowInvalid: true,
+      });
+      expect(result.success).toBe(true);
+      expect(f.committed).toEqual([]);
+      const body = result.result as Record<string, any>;
+      const breaking = {
+        errorsBefore: 0,
+        errorsAfter: 1,
+        newErrors: [
+          {
+            message: "Duplicate open directive for Assets:Cash",
+            source: "main.bean:74",
+          },
+        ],
+        valid: false,
+      };
+      if (surface === "mcp") {
+        expect(body.validation).toEqual(breaking);
+        expect(body.summary).toContain(
+          "1 new bean-check error: Duplicate open directive for Assets:Cash (main.bean:74)",
+        );
+      } else {
+        expect(body).toMatchObject(breaking);
+      }
+    } finally {
+      await f.close();
+    }
+  });
+
+  // w23-routine/m7/t002: the preview message says what would happen, not what did.
+  it("says Would add on a dry run", async () => {
+    const batch = [
+      {
+        type: "open",
+        entry: { date, account: "Assets:New", currencies: ["USD"] },
+      },
+    ] as unknown as LedgerEntryInput[];
+    const f = await fixture();
+    try {
+      const result = await f.call(surface, batch, previewOpts());
+      expect(result.success).toBe(true);
+      const body = result.result as Record<string, unknown>;
+      const text = String(surface === "mcp" ? body.summary : body.message);
+      expect(text).toContain("Would add 1 entry");
+      expect(text).not.toContain("Added 1 entry");
+    } finally {
+      await f.close();
+    }
+  });
+
+  // w23-routine/m9/t002: MCP spells the flag dry_run, REST and GraphQL dryRun;
+  // each surface accepts the other's spelling as a twin that previews
+  // without writing.
+  it("accepts the other surface's preview spelling", async () => {
+    const f = await fixture();
+    try {
+      const batch = [
+        {
+          type: "open",
+          entry: { date, account: "Assets:New", currencies: ["USD"] },
+        },
+      ] as unknown as LedgerEntryInput[];
+      const result = await f.call(
+        surface,
+        batch,
+        surface === "mcp" ? { dryRun: true } : { dry_run: true },
+        true,
+      );
+      expect(result.success).toBe(true);
+      const body = result.result as Record<string, unknown>;
+      expect(body.dryRun ?? body.dry_run).toBe(true);
+      // The preview threads past the hop with the flag on, committing nothing.
+      expect(f.write).toHaveBeenCalledTimes(1);
+      expect(f.write).toHaveBeenCalledWith(
+        "alice",
+        "main",
+        expect.objectContaining({ dryRun: true }),
+        expect.anything(),
+      );
+      expect(f.committed).toEqual([]);
+    } finally {
+      await f.close();
+    }
+  });
+
+  // w23-routine/m9/t002: one true and one false is refused before the writer runs.
+  it("refuses one true and one false preview flag", async () => {
+    const f = await fixture();
+    try {
+      const batch = [
+        {
+          type: "open",
+          entry: { date, account: "Assets:New", currencies: ["USD"] },
+        },
+      ] as unknown as LedgerEntryInput[];
+      const result = await f.call(
+        surface,
+        batch,
+        { dry_run: true, dryRun: false },
+        true,
+      );
+      expect(result.success).toBe(false);
+      expect(f.committed).toEqual([]);
+      expect(f.write).not.toHaveBeenCalled();
+    } finally {
+      await f.close();
+    }
+  });
+});
+
+describe.each(["rest", "gql", "mcp"])(
+  "structured entries via %s",
+  (surface) => {
+    it("retains the whole batch when the ledger refuses the commit", async () => {
+      const f = await fixture();
+      f.state.failCommit = true;
+      try {
+        expect((await f.call(surface)).success).toBe(false);
+        expect(f.committed).toEqual([]);
+      } finally {
+        await f.close();
+      }
+    });
+    it("refuses revoked write access before the writer", async () => {
+      const f = await fixture();
+      f.state.writable = false;
+      try {
+        expect((await f.call(surface)).success).toBe(false);
+        expect(f.write).not.toHaveBeenCalled();
+        expect(f.createFile).not.toHaveBeenCalled();
+      } finally {
+        await f.close();
+      }
+    });
+  },
+);
+
+// Size 0 is refused on every surface (w31-routine/048, tested below); batches above
+// 100 still pass up to MAX_BULK_ENTRIES.
+it("preserves GraphQL batch size 101 on every surface", async () => {
+  const size = 101;
+  for (const surface of ["rest", "gql", "mcp"]) {
+    const f = await fixture();
+    try {
+      const batch = Array.from({ length: size }, () => entries[1]!);
+      expect((await f.call(surface, batch)).success).toBe(true);
+      expect(f.committed).toHaveLength(size);
+      expect(f.write).toHaveBeenCalledTimes(1);
+    } finally {
+      await f.close();
+    }
+  }
+});
+
+it("normalizes optional null values identically", async () => {
+  const batch = [
+    {
+      type: "transaction",
+      entry: {
+        date,
+        flag: "*",
+        payee: null,
+        narration: null,
+        tags: null,
+        links: null,
+        meta: null,
+        postings: [
+          { account: "Assets:Cash", units: amount, flag: null, price: null },
+        ],
+      },
+    },
+    {
+      type: "document",
+      entry: {
+        date,
+        account: "Assets:Cash",
+        filename: "receipt.pdf",
+        tags: null,
+        links: null,
+      },
+    },
+  ] as unknown as LedgerEntryInput[];
+  const results: unknown[][] = [];
+  for (const surface of ["rest", "gql", "mcp"]) {
+    const f = await fixture();
+    try {
+      expect((await f.call(surface, batch)).success).toBe(true);
+      results.push(f.committed);
+    } finally {
+      await f.close();
+    }
+  }
+  expect(results[1]).toEqual(results[0]);
+  expect(results[2]).toEqual(results[0]);
+});
+
+it("refuses non-string transaction metadata before writing", async () => {
+  const batch = [
+    {
+      type: "transaction",
+      entry: { date, flag: "*", postings: [], meta: { invalid: 123 } },
+    },
+  ] as unknown as LedgerEntryInput[];
+  for (const surface of ["rest", "gql", "mcp"]) {
+    const f = await fixture();
+    try {
+      expect((await f.call(surface, batch)).success).toBe(false);
+      expect(f.write).not.toHaveBeenCalled();
+    } finally {
+      await f.close();
+    }
+  }
+});
+
+describe.each(["rest", "gql", "mcp"])(
+  "malformed amounts via %s (w3-routine/641)",
+  (surface) => {
+    const posting = (number: string) => ({
+      account: "Expenses:Food",
+      units: { number, currency: "USD" },
+    });
+    const cases: Array<[string, LedgerEntryInput, string]> = [
+      [
+        "a parenthesized posting",
+        {
+          type: "transaction",
+          entry: {
+            date,
+            flag: "*",
+            narration: "Food",
+            postings: [posting("(12.50)"), { account: "Assets:Cash" }],
+          },
+        } as LedgerEntryInput,
+        'entry 0: postings[0].units.number "(12.50)" is not a decimal number',
+      ],
+      [
+        "a grouped posting",
+        {
+          type: "transaction",
+          entry: {
+            date,
+            flag: "*",
+            narration: "Food",
+            postings: [posting("-1,234.56"), posting("1,234.56")],
+          },
+        } as LedgerEntryInput,
+        'entry 0: postings[0].units.number "-1,234.56" is not a decimal number',
+      ],
+      [
+        "a balance",
+        {
+          type: "balance",
+          entry: {
+            date,
+            account: "Assets:Cash",
+            amount: { number: "abc", currency: "USD" },
+          },
+        } as LedgerEntryInput,
+        'entry 0: amount.number "abc" is not a decimal number',
+      ],
+      [
+        "a price",
+        {
+          type: "price",
+          entry: {
+            date,
+            currency: "XYZ",
+            amount: { number: "$4.50", currency: "USD" },
+          },
+        } as LedgerEntryInput,
+        'entry 0: amount.number "$4.50" is not a decimal number',
+      ],
+      [
+        "a budget",
+        {
+          type: "budget",
+          entry: {
+            date,
+            account: "Expenses:Food",
+            interval: "monthly",
+            amount: { number: "1.000,00", currency: "EUR" },
+          },
+        } as unknown as LedgerEntryInput,
+        'entry 0: amount.number "1.000,00" is not a decimal number',
+      ],
+      // w23-routine/m6/t007: cost numbers ride the same decimal refusal.
+      [
+        "a cost",
+        {
+          type: "transaction",
+          entry: {
+            date,
+            flag: "*",
+            narration: "Buy",
+            postings: [
+              {
+                account: "Assets:Broker",
+                units: { number: "10", currency: "HOOLI" },
+                cost: { number: "abc", currency: "USD" },
+              },
+              {
+                account: "Assets:Cash",
+                units: { number: "-1000", currency: "USD" },
+              },
+            ],
+          },
+        } as LedgerEntryInput,
+        'entry 0: postings[0].cost.number "abc" is not a decimal number',
+      ],
+      // w23-routine/m6/t010: total-price numbers ride the same decimal refusal.
+      [
+        "a total price",
+        {
+          type: "transaction",
+          entry: {
+            date,
+            flag: "*",
+            narration: "Buy",
+            postings: [
+              {
+                account: "Assets:Broker",
+                units: { number: "10", currency: "HOOLI" },
+                totalPrice: { number: "abc", currency: "USD" },
+              },
+              {
+                account: "Assets:Cash",
+                units: { number: "-1000", currency: "USD" },
+              },
+            ],
+          },
+        } as unknown as LedgerEntryInput,
+        'entry 0: postings[0].totalPrice.number "abc" is not a decimal number',
+      ],
+      // w23-routine/m6/t009: tolerance rides the same decimal refusal.
+      [
+        "a balance tolerance",
+        {
+          type: "balance",
+          entry: {
+            date,
+            account: "Assets:Cash",
+            amount: { number: "100", currency: "USD" },
+            tolerance: "abc",
+          },
+        } as LedgerEntryInput,
+        'entry 0: tolerance "abc" is not a decimal number',
+      ],
+    ];
+
+    it.each(cases)(
+      "refuses %s as bad input naming the field, writing nothing",
+      async (_name, entry, message) => {
+        const f = await fixture();
+        try {
+          const result = await f.call(surface, [entry]);
+          expect(result.success).toBe(false);
+          expect(f.write).not.toHaveBeenCalled();
+          expect(f.committed).toEqual([]);
+          const text = JSON.stringify(
+            "errors" in result ? result.errors : result,
+          );
+          expect(text).toContain(JSON.stringify(message).slice(1, -1));
+          expect(text).not.toMatch(
+            /SERVICE_UNAVAILABLE|temporarily unavailable/,
+          );
+        } finally {
+          await f.close();
+        }
+      },
+    );
+
+    it.each(["-3.21", "1e-7"])("still writes %s", async (number) => {
+      const f = await fixture();
+      try {
+        const result = await f.call(surface, [
+          {
+            type: "transaction",
+            entry: {
+              date,
+              flag: "*",
+              narration: "Food",
+              postings: [posting(number), { account: "Assets:Cash" }],
+            },
+          } as LedgerEntryInput,
+        ]);
+        expect(result.success).toBe(true);
+        expect(f.committed).toHaveLength(1);
+      } finally {
+        await f.close();
+      }
+    });
+  },
+);
+
+/** w4/m38: years 0001–0099 are real dates, not 1900s, on every surface. */
+describe.each(["rest", "gql", "mcp"])(
+  "early-year entries via %s",
+  (surface) => {
+    const open = (date: string) => [
+      {
+        type: "open" as const,
+        entry: {
+          date,
+          account: "Assets:Qa-20261020:Date",
+          currencies: ["USD"],
+        },
+      },
+    ];
+
+    it.each([
+      ["0001-01-01", "accounts/0001.bean"],
+      ["0099-01-01", "accounts/0099.bean"],
+      ["0100-01-01", "accounts/0100.bean"],
+    ])("writes %s exactly once, routed to %s", async (date, filename) => {
+      const f = await fixture();
+      f.state.accountFile = "accounts/{year}.bean";
+      try {
+        expect((await f.call(surface, open(date))).success).toBe(true);
+        expect(f.write).toHaveBeenCalledTimes(1);
+        expect(f.committed).toEqual([
+          expect.objectContaining({
+            type: "open",
+            filename,
+            item: expect.objectContaining({ date }),
+          }),
+        ]);
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("refuses year 0000 atomically, with the rest of its batch", async () => {
+      const f = await fixture();
+      try {
+        const result = await f.call(surface, [
+          ...open("0099-01-01"),
+          ...open("0000-01-01"),
+        ]);
+        expect(result.success).toBe(false);
+        expect(JSON.stringify(result)).toContain("0000-01-01");
+        expect(f.write).not.toHaveBeenCalled();
+        expect(f.committed).toEqual([]);
+      } finally {
+        await f.close();
+      }
+    });
+  },
+);
+
+// w23-routine/062: the ledger includes a routed file nothing loaded; every surface
+// says so, and MCP lists the entry point among the files written.
+describe.each(["rest", "gql", "mcp"])(
+  "a routed file the ledger includes via %s",
+  (surface) => {
+    it("names the include in the result", async () => {
+      const f = await fixture();
+      f.state.accountFile = "accounts/{year}.bean";
+      f.state.includedFiles = ["accounts/2028.bean"];
+      try {
+        const result = await f.call(surface, [
+          {
+            type: "open" as const,
+            entry: {
+              date: "2028-01-04",
+              account: "Assets:Qa-20261022:Routed",
+              currencies: ["USD"],
+            },
+          },
+        ]);
+        expect(result.success).toBe(true);
+        const note = "main.bean now includes accounts/2028.bean";
+        const data = result.result as {
+          message?: string;
+          summary?: string;
+          wrote?: { path: string }[];
+        };
+        expect(data.message).toBe(`Added 1 entry successfully; ${note}`);
+        if (surface === "mcp") {
+          expect(data.summary).toContain(
+            `Added 1 entry to accounts/2028.bean; ${note}`,
+          );
+          expect(data.wrote).toEqual([
+            { path: "accounts/2028.bean" },
+            { path: "main.bean" },
+          ]);
+        }
+      } finally {
+        await f.close();
+      }
+    });
+
+    // w31-routine/104: a preview names the include it would add, but writes nothing,
+    // so MCP's `wrote` stays empty — the entry point included.
+    it("names the include a preview would add, and writes nothing", async () => {
+      const f = await fixture();
+      f.state.accountFile = "accounts/{year}.bean";
+      f.state.includedFiles = ["accounts/2028.bean"];
+      try {
+        const result = await f.call(
+          surface,
+          [
+            {
+              type: "open" as const,
+              entry: {
+                date: "2028-01-04",
+                account: "Assets:Qa-20261022:Routed",
+                currencies: ["USD"],
+              },
+            },
+          ],
+          surface === "mcp" ? { dry_run: true } : { dryRun: true },
+        );
+        expect(result.success).toBe(true);
+        expect(f.committed).toEqual([]);
+        const note = "main.bean would include accounts/2028.bean";
+        const data = result.result as {
+          message?: string;
+          summary?: string;
+          wrote?: { path: string }[];
+        };
+        expect(data.message).toBe(`Would add 1 entry successfully; ${note}`);
+        if (surface === "mcp") {
+          expect(data.summary).toContain(`Would add 1 entry; ${note}`);
+          expect(data.wrote).toEqual([]);
+        }
+      } finally {
+        await f.close();
+      }
+    });
+  },
+);
+
+// w31-routine/152: Beancount reads a routing option's `./txns/{year}.bean` as
+// `txns/{year}.bean`. Sent as written, each entry's `filename` failed the
+// ledger service's path check, so every routed transaction was refused.
+describe.each(["rest", "gql", "mcp"])(
+  "a routing option written with a leading ./ via %s",
+  (surface) => {
+    const previewOpts = () =>
+      surface === "mcp" ? { dry_run: true } : { dryRun: true };
+    const coffee = [
+      {
+        type: "transaction",
+        entry: {
+          date: "2026-09-02",
+          flag: "*",
+          payee: "CAFE",
+          narration: "coffee",
+          postings: [
+            {
+              account: "Expenses:Food",
+              units: { number: "4.50", currency: "USD" },
+            },
+            { account: "Assets:Cash" },
+          ],
+        },
+      },
+    ] as unknown as LedgerEntryInput[];
+
+    it("previews and commits to the file Beancount reads", async () => {
+      const f = await fixture();
+      f.state.transactionFile = "./txns/{year}.bean";
+      f.state.missingFiles.add("txns/2026.bean");
+      try {
+        const dry = await f.call(surface, coffee, previewOpts());
+        expect(dry.success).toBe(true);
+        expect(
+          (dry.result as { preview: { path: string }[] }).preview.map(
+            ({ path }) => path,
+          ),
+        ).toEqual(["txns/2026.bean"]);
+        expect(f.createFile).not.toHaveBeenCalled();
+        expect(f.committed).toEqual([]);
+
+        expect((await f.call(surface, coffee)).success).toBe(true);
+        expect(f.committed).toEqual([
+          expect.objectContaining({ filename: "txns/2026.bean" }),
+        ]);
+        expect(f.createFile).toHaveBeenCalledTimes(1);
+        expect(f.createFile.mock.calls[0]?.[2]).toMatchObject({
+          path: "txns/2026.bean",
+        });
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("updates an existing txns/2026.bean without creating it again", async () => {
+      const f = await fixture();
+      f.state.transactionFile = "./txns/{year}.bean";
+      try {
+        expect((await f.call(surface, coffee)).success).toBe(true);
+        expect(f.committed).toEqual([
+          expect.objectContaining({ filename: "txns/2026.bean" }),
+        ]);
+        expect(f.createFile).not.toHaveBeenCalled();
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("refuses an option that leads outside the ledger, naming the option", async () => {
+      const f = await fixture();
+      f.state.transactionFile = "../x.bean";
+      try {
+        for (const opts of [previewOpts(), {}]) {
+          const result = await f.call(surface, coffee, opts);
+          expect(result.success).toBe(false);
+          const message =
+            'The ledger\'s `transaction_file` option routes this entry to "../x.bean", which is outside the ledger';
+          if (surface === "gql") {
+            const gqlError = result.errors![0];
+            const formatted = formatError(gqlError.toJSON(), gqlError);
+            expect(formatted).toMatchObject({
+              message,
+              extensions: { code: "BAD_USER_INPUT" },
+            });
+            expect(formatted.extensions).not.toHaveProperty("field");
+          } else {
+            const { error } = (
+              surface === "rest" ? result.result : result.full
+            ) as {
+              error: {
+                code: string;
+                message: string;
+                hint?: string;
+                metadata?: { field?: string; hint?: string };
+              };
+            };
+            expect(error).toMatchObject({ code: "BAD_USER_INPUT", message });
+            expect(error.metadata?.field).toBeUndefined();
+            expect(error.hint ?? error.metadata?.hint).toContain(
+              'custom "beancountio-option" "transaction_file"',
+            );
+          }
+        }
+        expect(f.write).not.toHaveBeenCalled();
+        expect(f.createFile).not.toHaveBeenCalled();
+      } finally {
+        await f.close();
+      }
+    });
+  },
+);
+
+const overCapBatch = Array.from({ length: MAX_BULK_ENTRIES + 1 }, () => ({
+  type: "note",
+  entry: { date, account: "Assets:Cash", content: "bulk" },
+})) as unknown as LedgerEntryInput[];
+
+describe.each(["rest", "gql", "mcp"])(
+  "over-cap entry batches via %s",
+  (surface) => {
+    // w23-routine/103: one call carries at most MAX_BULK_ENTRIES entries; the
+    // refusal names the cap and tells the caller to chunk.
+    it("refuses 1001 entries and writes nothing", async () => {
+      const f = await fixture();
+      try {
+        const result = await f.call(surface, overCapBatch);
+        expect(result.success).toBe(false);
+        expect(f.committed).toEqual([]);
+        expect(f.write).not.toHaveBeenCalled();
+        if (surface === "rest") {
+          // Schema refusals leave as VALIDATION_FAILED on REST — the REST
+          // dialect of the same refusal (validation-middleware).
+          expect(result.result).toMatchObject({
+            ok: false,
+            error: {
+              code: "VALIDATION_FAILED",
+              message: expect.stringContaining(
+                "at most 1000 entries per call; split into several calls",
+              ),
+            },
+          });
+        } else if (surface === "gql") {
+          expect(
+            (result.errors ?? []).some(
+              (error) =>
+                String(error.message).includes("entries holds 1001 entries") &&
+                String(error.message).includes("Split into several calls"),
+            ),
+          ).toBe(true);
+        } else {
+          expect(result.full).toMatchObject({
+            ok: false,
+            error: {
+              code: "BAD_USER_INPUT",
+              message: expect.stringContaining("at most 1000 entries"),
+            },
+          });
+        }
+      } finally {
+        await f.close();
+      }
+    });
+  },
+);
+
+// w31-routine/420: the boundary guard's refusal inside a batch names the
+// member by index, as the schema and entry checks of the same call do, with
+// the same code on every surface. GraphQL spells the entry as its type.
+describe.each(["rest", "gql", "mcp"])(
+  "a hostile value in entry 2 of a batch via %s",
+  (surface) => {
+    const noteWith = (content: string) => ({
+      type: "note",
+      entry: { date, account: "Assets:Cash", content },
+    });
+    const field =
+      surface === "gql" ? "entries.2.note.content" : "entries.2.entry.content";
+    const previewOpts = () =>
+      surface === "mcp" ? { dry_run: true } : { dryRun: true };
+
+    it.each([
+      ["a NUL", `a${String.fromCharCode(0)}b`, "must not contain a NUL"],
+      [
+        "a lone surrogate",
+        `a${String.fromCharCode(0xd800)}b`,
+        "must be well-formed Unicode text",
+      ],
+    ])(
+      "refuses %s naming the member, and writes nothing",
+      async (_name, hostile, rule) => {
+        const f = await fixture();
+        try {
+          const batch = [
+            noteWith("ok"),
+            noteWith("ok"),
+            noteWith(hostile),
+            noteWith("ok"),
+          ] as unknown as LedgerEntryInput[];
+          const result = await f.call(surface, batch, previewOpts());
+          expect(result.success).toBe(false);
+          const message = expect.stringMatching(
+            new RegExp(`^${field.replace(/\./g, "\\.")} ${rule}`),
+          );
+          if (surface === "gql") {
+            const gqlError = result.errors![0];
+            expect(formatError(gqlError.toJSON(), gqlError)).toMatchObject({
+              message,
+              extensions: { code: "BAD_USER_INPUT", field },
+            });
+          } else if (surface === "rest") {
+            expect(result.result).toMatchObject({
+              ok: false,
+              error: { code: "BAD_USER_INPUT", message, metadata: { field } },
+            });
+          } else {
+            expect(result.full).toMatchObject({
+              ok: false,
+              error: { code: "BAD_USER_INPUT", message },
+            });
+          }
+          expect(f.write).not.toHaveBeenCalled();
+        } finally {
+          await f.close();
+        }
+      },
+    );
+  },
+);
+
+// The cap boundary itself still commits: MAX_BULK_ENTRIES notes through
+// the schema max and the service assert on one surface.
+it("commits exactly 1000 entries on REST", async () => {
+  const f = await fixture();
+  try {
+    const batch = Array.from({ length: MAX_BULK_ENTRIES }, () => ({
+      type: "note",
+      entry: { date, account: "Assets:Cash", content: "bulk" },
+    })) as unknown as LedgerEntryInput[];
+    const result = await f.call("rest", batch);
+    expect(result.success).toBe(true);
+    expect(f.write).toHaveBeenCalled();
+  } finally {
+    await f.close();
+  }
+});
+
+// w23-routine/105: the four types with no typed form refuse naming the exclusion
+// and the raw-text way out, instead of just listing the accepted set.
+it.each(["custom", "query", "option", "plugin"])(
+  "refuses %s naming the deliberate exclusion on REST and MCP",
+  async (type) => {
+    const f = await fixture();
+    try {
+      const batch = [{ type, entry: {} }] as never;
+      const rest = await f.call("rest", batch);
+      expect(rest.success).toBe(false);
+      expect(rest.result).toMatchObject({
+        ok: false,
+        error: {
+          code: "VALIDATION_FAILED",
+          message: expect.stringContaining("deliberately excluded"),
+        },
+      });
+      expect(
+        String((rest.result as { error: { message: string } }).error.message),
+      ).toContain("raw text via file writes");
+      const mcp = await f.call("mcp", batch);
+      expect(mcp.success).toBe(false);
+      expect(mcp.full).toMatchObject({
+        ok: false,
+        error: {
+          code: "BAD_USER_INPUT",
+          message: expect.stringContaining("deliberately excluded"),
+        },
+      });
+      expect(f.write).not.toHaveBeenCalled();
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+// w23-routine/106: stock beancount accepts a currency-less open; the typed path
+// used to invent the requirement. Absent renders bare (currencies []).
+it.each(["rest", "gql", "mcp"])(
+  "accepts a currency-less open on %s",
+  async (surface) => {
+    const f = await fixture();
+    try {
+      const batch = [
+        { type: "open", entry: { date, account: "Assets:New" } },
+      ] as unknown as LedgerEntryInput[];
+      const result = await f.call(surface, batch);
+      expect(result.success).toBe(true);
+      expect(f.write).toHaveBeenCalled();
+      expect(f.committed).toHaveLength(1);
+      expect(f.committed[0]).toMatchObject({
+        type: "open",
+        item: { account: "Assets:New", currencies: [] },
+      });
+    } finally {
+      await f.close();
+    }
+  },
+);
+
+// w1/220: each surface built the request in its own key order (GraphQL's
+// posting input puts `units` before `account`), so a replay of the same
+// transaction from another surface was refused as a different request.
+describe.each([
+  ["gql", "mcp"],
+  ["mcp", "gql"],
+  ["gql", "rest"],
+  ["rest", "gql"],
+])("a requestId first sent on %s and replayed on %s", (first, replay) => {
+  beforeEach(() => fakeRedisIdempotencyState.reset());
+
+  it("returns the first result and commits once", async () => {
+    const f = await fixture({
+      ...identity,
+      userId: `usr_cross_replay_${first}_${replay}`,
+    });
+    try {
+      const sent = await f.call(first, entries, { requestId: "cross-1" });
+      const again = await f.call(replay, entries, { requestId: "cross-1" });
+      expect(sent.success).toBe(true);
+      expect(again.success).toBe(true);
+      expect(f.write).toHaveBeenCalledTimes(1);
+    } finally {
+      await f.close();
+    }
+  });
+});
+
+// w23-routine/m38, w1/234: host usernames are case-insensitive, so the same write
+// retried with the owner spelled in another case is a retry, not a second
+// write. The unpinned credential matters: a pinned one is resolved to the
+// pin's spelling before it gets here.
+describe.each([
+  ["rest", "rest"],
+  ["gql", "gql"],
+  ["mcp", "mcp"],
+  ["mcp", "gql"],
+  ["rest", "mcp"],
+])(
+  "a requestId first sent on %s and retried on %s with the owner in another case",
+  (first, replay) => {
+    beforeEach(() => fakeRedisIdempotencyState.reset());
+
+    it.each(["ALICE/main", "Alice/main"])(
+      "commits once for %s",
+      async (spelling) => {
+        const f = await fixture({
+          ...identity,
+          ledgerScope: undefined,
+          userId: `usr_case_replay_${first}_${replay}_${spelling.replace("/", "_")}`,
+        });
+        try {
+          const sent = await f.call(first, entries, { requestId: "case-1" });
+          const again = await f.call(replay, entries, {
+            requestId: "case-1",
+            ledger: spelling,
+          });
+          expect(sent.success).toBe(true);
+          expect(again.success).toBe(true);
+          expect(f.write).toHaveBeenCalledTimes(1);
+        } finally {
+          await f.close();
+        }
+      },
+    );
+  },
+);
+
+// w23-routine/m42: an agent that adds entries can name the commit it made, to undo it.
+// GraphQL's shared selections stay untouched, so it is asked for `commit` here.
+describe.each(["rest", "gql", "mcp"])(
+  "the commit of an entry write via %s",
+  (surface) => {
+    let n = 0;
+    const commitOf = async (
+      f: Awaited<ReturnType<typeof fixture>>,
+      opts: { dryRun?: boolean; dry_run?: boolean },
+    ): Promise<string | null | undefined> => {
+      if (surface !== "gql") {
+        const answer = await f.call(surface, entries, opts);
+        return (answer.result as { commit?: string }).commit;
+      }
+      const response = await graphql({
+        schema,
+        source:
+          'mutation($entries:[AddEntryInput!]!,$dryRun:Boolean) { bulkEntries(ledgerId:"alice/main",entries:$entries,dryRun:$dryRun) { success commit } }',
+        variableValues: {
+          entries: entries.map(({ type, entry }) => ({
+            type: type.toUpperCase(),
+            [type]:
+              type === "budget" ? { ...entry, interval: "MONTHLY" } : entry,
+          })),
+          dryRun: opts.dryRun,
+        },
+        contextValue: {
+          identity,
+          getCurrentIdentity: () => identity,
+          platform: "web",
+        },
+      });
+      return (
+        response.data?.bulkEntries as { commit?: string | null } | undefined
+      )?.commit;
+    };
+
+    it("is the sha the ledger reports for a commit, and absent for a preview", async () => {
+      const f = await fixture({
+        ...identity,
+        userId: `usr_commit_${surface}_${n++}`,
+      });
+      try {
+        f.state.commit = "abc123def";
+        expect(await commitOf(f, {})).toBe("abc123def");
+        // A preview makes no commit, so the ledger names none.
+        f.state.commit = undefined;
+        expect(
+          (await commitOf(
+            f,
+            surface === "mcp" ? { dry_run: true } : { dryRun: true },
+          )) ?? undefined,
+        ).toBeUndefined();
+      } finally {
+        await f.close();
+      }
+    });
+  },
+);
+
+describe.each(["rest", "gql", "mcp"])("requestId via %s", (surface) => {
+  beforeEach(() => fakeRedisIdempotencyState.reset());
+  // Each case writes as its own user: the per-user MCP write budget is shared
+  // with every earlier case in this file.
+  let n = 0;
+  const writer = () => ({
+    ...identity,
+    userId: `usr_request_id_${surface}_${n++}`,
+  });
+
+  /** The refusal's code as each surface reports it. */
+  function refusalCode(result: {
+    result?: unknown;
+    errors?: readonly { message: string }[];
+    full?: unknown;
+  }) {
+    if (surface === "rest")
+      return (result.result as { error?: { code?: string } }).error?.code;
+    if (surface === "mcp")
+      return (result.full as { error?: { code?: string } }).error?.code;
+    return result.errors?.[0]?.message;
+  }
+
+  it("returns the first result to a retry and commits once", async () => {
+    const f = await fixture(writer());
+    try {
+      const first = await f.call(surface, entries, { requestId: "rent-1" });
+      const retry = await f.call(surface, entries, { requestId: "rent-1" });
+
+      expect(first.success).toBe(true);
+      expect(f.write).toHaveBeenCalledTimes(1);
+      expect(f.committed).toHaveLength(entries.length);
+      // MCP re-reads validation after every call, so compare the write itself.
+      const {
+        validation: _v1,
+        summary: _s1,
+        ...firstWrite
+      } = first.result as Record<string, unknown>;
+      const {
+        validation: _v2,
+        summary: _s2,
+        ...retryWrite
+      } = retry.result as Record<string, unknown>;
+      expect(retryWrite).toEqual(firstWrite);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("refuses the same id with different entries and writes nothing more", async () => {
+    const f = await fixture(writer());
+    try {
+      await f.call(surface, entries, { requestId: "rent-2" });
+      const changed = await f.call(surface, entries.slice(1), {
+        requestId: "rent-2",
+      });
+
+      expect(changed.success).toBe(false);
+      expect(f.write).toHaveBeenCalledTimes(1);
+      if (surface === "gql") {
+        expect(refusalCode(changed)).toContain(
+          "requestId was already used with a different write request",
+        );
+      } else {
+        expect(refusalCode(changed)).toBe("VALIDATION_FAILED");
+      }
+    } finally {
+      await f.close();
+    }
+  });
+
+  // w31-routine/136: a preview answers as the commit it previews would.
+  const preview = surface === "mcp" ? { dry_run: true } : { dryRun: true };
+
+  it("refuses a preview of different entries under a committed id, as their commit is refused (w31-routine/136)", async () => {
+    const f = await fixture(writer());
+    try {
+      await f.call(surface, entries, { requestId: "rent-4" });
+      const previewed = await f.call(surface, entries.slice(1), {
+        ...preview,
+        requestId: "rent-4",
+      });
+      const committed = await f.call(surface, entries.slice(1), {
+        requestId: "rent-4",
+      });
+
+      for (const outcome of [previewed, committed]) {
+        expect(outcome.success).toBe(false);
+        if (surface === "gql") {
+          expect(refusalCode(outcome)).toContain(
+            "requestId was already used with a different write request",
+          );
+        } else {
+          expect(refusalCode(outcome)).toBe("VALIDATION_FAILED");
+        }
+      }
+      expect(f.write).toHaveBeenCalledTimes(1);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("says a preview of the committed entries would replay them, not add them again (w31-routine/136)", async () => {
+    const f = await fixture(writer());
+    f.state.commit = "c0ffee1";
+    try {
+      await f.call(surface, entries, { requestId: "rent-5" });
+      const previewed = await f.call(surface, entries, {
+        ...preview,
+        requestId: "rent-5",
+      });
+
+      expect(previewed.success).toBe(true);
+      const result = previewed.result as Record<string, unknown>;
+      expect(surface === "mcp" ? result.summary : result.message).toMatch(
+        /^Would add nothing: this requestId already made this write in commit c0ffee1, so the commit returns that result/,
+      );
+      expect(result).toMatchObject({
+        ...(surface === "mcp"
+          ? { dry_run: true, wrote: [] }
+          : { dryRun: true, valid: true }),
+        preview: [],
+        entryHashes: [],
+      });
+      expect(result).not.toHaveProperty("replayed");
+      expect(result).not.toHaveProperty("commit");
+      // No projection ran: the ledger saw only the first commit.
+      expect(f.write).toHaveBeenCalledTimes(1);
+
+      const retried = await f.call(surface, entries, { requestId: "rent-5" });
+      expect(retried.success).toBe(true);
+      expect(f.write).toHaveBeenCalledTimes(1);
+      expect(f.committed).toHaveLength(entries.length);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("answers a repeat during the first attempt with a retryable CONFLICT", async () => {
+    const f = await fixture(writer());
+    let release!: () => void;
+    f.state.hold = new Promise<void>((resolve) => (release = resolve));
+    try {
+      const first = f.call(surface, entries, { requestId: "rent-3" });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      const repeat = await f.call(surface, entries, { requestId: "rent-3" });
+      release();
+      await first;
+
+      expect(repeat.success).toBe(false);
+      expect(f.write).toHaveBeenCalledTimes(1);
+      if (surface === "gql") {
+        expect(refusalCode(repeat)).toContain("still in progress");
+      } else {
+        expect(refusalCode(repeat)).toBe("CONFLICT");
+      }
+    } finally {
+      release?.();
+      await f.close();
+    }
+  });
+
+  it("still commits, unprotected, when Redis is down", async () => {
+    const f = await fixture(writer());
+    fakeRedisIdempotencyState.down = true;
+    try {
+      expect((await f.call(surface, entries, { requestId: "x" })).success).toBe(
+        true,
+      );
+      expect((await f.call(surface, entries, { requestId: "x" })).success).toBe(
+        true,
+      );
+      expect(f.write).toHaveBeenCalledTimes(2);
+    } finally {
+      await f.close();
+    }
+  });
+
+  it("refuses a whitespace-only requestId on preview and commit without touching Redis (w31-routine/044)", async () => {
+    const f = await fixture(writer());
+    try {
+      for (const requestId of ["   ", "\t\n"]) {
+        for (const dryRun of [true, false]) {
+          const outcome = await f.call(surface, entries, {
+            ...(dryRun
+              ? surface === "mcp"
+                ? { dry_run: true }
+                : { dryRun: true }
+              : {}),
+            requestId,
+          });
+          expect(outcome.success).toBe(false);
+          if (surface === "gql") {
+            const gqlError = outcome.errors![0];
+            expect(
+              formatError(gqlError.toJSON(), gqlError).extensions,
+            ).toMatchObject({
+              code: "VALIDATION_FAILED",
+              field: "requestId",
+            });
+          } else if (surface === "rest") {
+            expect(outcome.result).toMatchObject({
+              error: {
+                code: "VALIDATION_FAILED",
+                metadata: { field: "requestId" },
+              },
+            });
+          } else {
+            expect(outcome.full).toMatchObject({
+              ok: false,
+              error: {
+                code: "VALIDATION_FAILED",
+                message: expect.stringContaining("requestId"),
+              },
+            });
+          }
+        }
+      }
+      expect(f.write).not.toHaveBeenCalled();
+      expect(f.committed).toHaveLength(0);
+      expect(fakeRedisIdempotencyState.records.size).toBe(0);
+    } finally {
+      await f.close();
+    }
+  });
+});
+
+describe.each(["rest", "gql", "mcp"])(
+  "empty entries via %s (w31-routine/048)",
+  (surface) => {
+    beforeEach(() => fakeRedisIdempotencyState.reset());
+    let n = 0;
+
+    it.each([false, true])(
+      "refuses empty entries with BAD_USER_INPUT without touching Redis or upstream ledger (dryRun: %s)",
+      async (dryRun) => {
+        const f = await fixture({
+          ...identity,
+          userId: `usr_empty_entries_${surface}_${n++}`,
+        });
+        try {
+          const outcome = await f.call(surface, [], {
+            ...(dryRun
+              ? surface === "mcp"
+                ? { dry_run: true }
+                : { dryRun: true }
+              : {}),
+            requestId: `empty-${surface}-${dryRun}`,
+          });
+          expect(outcome.success).toBe(false);
+          expect(f.write).not.toHaveBeenCalled();
+          expect(f.getBcioOptions).not.toHaveBeenCalled();
+          expect(f.ledgerData.getErrors).not.toHaveBeenCalled();
+          expect(f.committed).toEqual([]);
+          expect(fakeRedisIdempotencyState.records.size).toBe(0);
+
+          if (surface === "rest") {
+            expect(outcome.result).toMatchObject({
+              ok: false,
+              error: {
+                code: "BAD_USER_INPUT",
+                message: "entries must contain at least one entry",
+                metadata: { field: "entries" },
+              },
+            });
+          } else if (surface === "gql") {
+            const gqlError = outcome.errors![0];
+            expect(formatError(gqlError.toJSON(), gqlError)).toMatchObject({
+              message: "entries must contain at least one entry",
+              extensions: {
+                code: "BAD_USER_INPUT",
+                field: "entries",
+              },
+            });
+          } else {
+            expect(outcome.full).toMatchObject({
+              ok: false,
+              error: {
+                code: "BAD_USER_INPUT",
+                message: "entries must contain at least one entry",
+              },
+            });
+          }
+        } finally {
+          await f.close();
+        }
+      },
+    );
+  },
+);
+
+// w21/683 + w31-routine/092: w23-routine/219 set allowInvalid: true on every dryRun hop,
+// disabling the missing-routed-file pre-write guard so refused writes created
+// empty routed files and "chore: create file" commits before failing.
+describe.each(["rest", "gql", "mcp"])(
+  "missing routed file pre-write guard via %s (w21/683, w31-routine/092)",
+  (surface) => {
+    const routedTx: LedgerEntryInput[] = [
+      {
+        type: "transaction",
+        entry: {
+          date: "2099-01-15",
+          flag: "*",
+          narration: "Unbalanced routed write",
+          postings: [
+            {
+              account: "Expenses:Food",
+              units: { number: "10.00", currency: "USD" },
+            },
+            {
+              account: "Assets:Cash",
+              units: { number: "-5.00", currency: "USD" },
+            },
+          ],
+        },
+      },
+    ];
+
+    it("refuses unbalanced entries before creating a missing routed file", async () => {
+      const f = await fixture();
+      f.state.transactionFile = "qa-route/{year}.bean";
+      f.state.missingFiles.add("qa-route/2099.bean");
+      f.state.unbalanced = true;
+      try {
+        const outcome = await f.call(surface, routedTx);
+        expect(outcome.success).toBe(false);
+        expect(f.createFile).not.toHaveBeenCalled();
+        expect(f.committed).toEqual([]);
+        expect(f.write).toHaveBeenCalledTimes(1);
+        expect(f.write.mock.calls[0]?.[2]).toMatchObject({
+          dryRun: true,
+          allowInvalid: false,
+        });
+        if (surface === "rest") {
+          expect(outcome.result).toMatchObject({
+            ok: false,
+            error: { code: "UNBALANCED" },
+          });
+        } else if (surface === "gql") {
+          const gqlError = outcome.errors![0];
+          expect(
+            formatError(gqlError.toJSON(), gqlError).extensions,
+          ).toMatchObject({ code: "UNBALANCED" });
+        } else {
+          expect(outcome.full).toMatchObject({
+            ok: false,
+            error: { code: "UNBALANCED" },
+          });
+        }
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("refuses breaking entries before creating a missing routed file", async () => {
+      const f = await fixture();
+      f.state.transactionFile = "qa-route/{year}.bean";
+      f.state.missingFiles.add("qa-route/2099.bean");
+      f.state.wouldBreak = true;
+      try {
+        const outcome = await f.call(surface, routedTx);
+        expect(outcome.success).toBe(false);
+        expect(f.createFile).not.toHaveBeenCalled();
+        expect(f.committed).toEqual([]);
+        expect(f.write).toHaveBeenCalledTimes(1);
+        expect(f.write.mock.calls[0]?.[2]).toMatchObject({
+          dryRun: true,
+          allowInvalid: false,
+        });
+        if (surface === "rest") {
+          expect(outcome.result).toMatchObject({
+            ok: false,
+            error: { code: "VALIDATION_FAILED" },
+          });
+        } else if (surface === "gql") {
+          const gqlError = outcome.errors![0];
+          expect(
+            formatError(gqlError.toJSON(), gqlError).extensions,
+          ).toMatchObject({ code: "VALIDATION_FAILED" });
+        } else {
+          expect(outcome.full).toMatchObject({
+            ok: false,
+            error: { code: "VALIDATION_FAILED" },
+          });
+        }
+      } finally {
+        await f.close();
+      }
+    });
+
+    it("keeps caller dry-run previews non-refusing on a missing routed file (w23-routine/219)", async () => {
+      const f = await fixture();
+      f.state.transactionFile = "qa-route/{year}.bean";
+      f.state.missingFiles.add("qa-route/2099.bean");
+      f.state.unbalanced = true;
+      try {
+        const outcome = await f.call(
+          surface,
+          routedTx,
+          surface === "mcp" ? { dry_run: true } : { dryRun: true },
+        );
+        expect(outcome.success).toBe(true);
+        expect(f.createFile).not.toHaveBeenCalled();
+        expect(f.committed).toEqual([]);
+        expect(f.write).toHaveBeenCalledTimes(1);
+        expect(f.write.mock.calls[0]?.[2]).toMatchObject({
+          dryRun: true,
+          allowInvalid: true,
+        });
+        const body = outcome.result as Record<string, unknown>;
+        expect(surface === "mcp" ? body.validation : body).toMatchObject({
+          valid: false,
+        });
+      } finally {
+        await f.close();
+      }
+    });
+  },
+);

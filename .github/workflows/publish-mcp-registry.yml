@@ -1,0 +1,176 @@
+name: Publish (mcp registry)
+
+# Keeps Beancount.io's listing on the official MCP Registry
+# (registry.modelcontextprotocol.io) in step with
+# backend-cluster/backend-v2/server.json:
+# - Every run validates server.json with mcp-publisher. Pull requests, and
+#   pushes that touch only this workflow, validate and stop.
+# - A push to main whose commits changed server.json, or a manual dispatch with
+#   `publish` set, publishes.
+# - A published version is immutable, so the publish job refuses a version the
+#   registry already has: a listing change must bump `version`.
+# - Authentication is the registry's domain proof. MCP_REGISTRY_PRIVATE_KEY,
+#   an environment secret on `mcp-registry-publish`, signs the login; the
+#   registry checks the matching public record. The job uses the HTTP proof when
+#   production backend-v2 serves it at
+#   https://beancount.io/.well-known/mcp-registry-auth (MCP_REGISTRY_AUTH_PROOF),
+#   and otherwise the TXT record at the beancount.io apex in Cloudflare DNS.
+#   See backend-cluster/backend-v2/docs/mcp.md.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend-cluster/backend-v2/server.json"
+      - ".github/workflows/publish-mcp-registry.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "backend-cluster/backend-v2/server.json"
+      - ".github/workflows/publish-mcp-registry.yml"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish to the registry (unset: validate only)"
+        type: boolean
+        default: false
+
+permissions: {}
+
+# One publish at a time; never cancel one mid-flight.
+concurrency:
+  group: mcp-registry-publish
+  cancel-in-progress: false
+
+env:
+  SERVER_JSON: backend-cluster/backend-v2/server.json
+  REGISTRY_URL: https://registry.modelcontextprotocol.io
+  PROOF_DOMAIN: beancount.io
+  PROOF_URL: https://beancount.io/.well-known/mcp-registry-auth
+  # The latest release on purpose: the registry rejects stale publisher
+  # binaries with "invalid audience", so a pin would be the first thing to
+  # break. Both jobs run on ubuntu-latest, so the platform is fixed.
+  PUBLISHER_URL: https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz
+
+jobs:
+  validate:
+    name: validate server.json
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      name: ${{ steps.listing.outputs.name }}
+      version: ${{ steps.listing.outputs.version }}
+      server_changed: ${{ steps.changed.outputs.server_changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Detect actual listing changes
+        id: changed
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          changed=false
+          if [[ "$EVENT_NAME" == push ]]; then
+            if [[ "$BEFORE_SHA" == 0000000000000000000000000000000000000000 ]]; then
+              BEFORE_SHA=$(git hash-object -t tree /dev/null)
+            fi
+            paths=$(git diff --name-only "$BEFORE_SHA" "$AFTER_SHA" -- "$SERVER_JSON")
+            if [[ -n "$paths" ]]; then changed=true; fi
+          fi
+          echo "server_changed=$changed" >> "$GITHUB_OUTPUT"
+
+      - name: Install mcp-publisher
+        run: curl -sSfL "$PUBLISHER_URL" | tar xz mcp-publisher
+
+      - name: Validate the listing
+        run: ./mcp-publisher validate "$SERVER_JSON"
+
+      - name: Read the listing's name and version
+        id: listing
+        run: |
+          echo "name=$(jq -r '.name' "$SERVER_JSON")" >> "$GITHUB_OUTPUT"
+          echo "version=$(jq -r '.version' "$SERVER_JSON")" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: publish to the registry
+    needs: validate
+    # Compare the pushed Git range rather than optional commit-path payload
+    # fields. Workflow-only pushes still validate and stop; environment approval
+    # remains mandatory for actual publication.
+    if: >-
+      (github.event_name == 'push' && needs.validate.outputs.server_changed == 'true')
+      || (github.event_name == 'workflow_dispatch' && inputs.publish)
+    runs-on: ubuntu-latest
+    # The private key lives only on this environment. In the repository
+    # settings, restrict it to `main` and add a required reviewer; the
+    # `environment:` key alone protects nothing.
+    environment: mcp-registry-publish
+    permissions:
+      contents: read
+    env:
+      NAME: ${{ needs.validate.outputs.name }}
+      VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install mcp-publisher
+        run: curl -sSfL "$PUBLISHER_URL" | tar xz mcp-publisher
+
+      - name: Resolve this version's registry URL
+        run: echo "VERSION_URL=${REGISTRY_URL}/v0.1/servers/$(jq -rn --arg n "$NAME" '$n | @uri')/versions/${VERSION}" >> "$GITHUB_ENV"
+
+      - name: Find the served domain proof
+        id: proof
+        run: |
+          # HTTP first; the apex TXT record (read over DNS-over-HTTPS) otherwise.
+          if record=$(curl -sSf "$PROOF_URL" 2>/dev/null) && [[ "$record" == "v=MCPv1; k="* ]]; then
+            echo "method=http" >> "$GITHUB_OUTPUT"
+            echo "domain proof is served at ${PROOF_URL}"
+          elif curl -sSf -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=${PROOF_DOMAIN}&type=TXT" \
+              | jq -e '[.Answer[]?.data | gsub("\""; "")] | any(startswith("v=MCPv1; k="))' >/dev/null; then
+            echo "method=dns" >> "$GITHUB_OUTPUT"
+            echo "domain proof is the ${PROOF_DOMAIN} TXT record"
+          else
+            echo "::error::no domain proof — serve MCP_REGISTRY_AUTH_PROOF at ${PROOF_URL} or add the TXT record at the ${PROOF_DOMAIN} apex (backend-cluster/backend-v2/docs/mcp.md)"
+            exit 1
+          fi
+
+      - name: Refuse to republish an existing version
+        run: |
+          status=$(curl -s -o /dev/null -w '%{http_code}' "$VERSION_URL")
+          case "$status" in
+            404) echo "${NAME} ${VERSION} is not published yet" ;;
+            200) echo "::error::${NAME} ${VERSION} is already published and registry versions are immutable — bump \`version\` in ${SERVER_JSON}"; exit 1 ;;
+            *) echo "::error::registry answered HTTP ${status} for ${NAME} ${VERSION}"; exit 1 ;;
+          esac
+
+      - name: Sign in with the domain proof
+        env:
+          MCP_REGISTRY_PRIVATE_KEY: ${{ secrets.MCP_REGISTRY_PRIVATE_KEY }}
+          PROOF_METHOD: ${{ steps.proof.outputs.method }}
+        run: |
+          if [ -z "$MCP_REGISTRY_PRIVATE_KEY" ]; then
+            echo "::error::MCP_REGISTRY_PRIVATE_KEY is not set on the mcp-registry-publish environment"
+            exit 1
+          fi
+          ./mcp-publisher login "$PROOF_METHOD" --domain "$PROOF_DOMAIN" --private-key "$MCP_REGISTRY_PRIVATE_KEY"
+
+      - name: Publish
+        run: ./mcp-publisher publish "$SERVER_JSON"
+
+      - name: Verify the published version
+        run: |
+          expected_url=$(jq -r '.remotes[0].url' "$SERVER_JSON")
+          curl -sSf "$VERSION_URL" \
+            | jq -e --arg n "$NAME" --arg v "$VERSION" --arg url "$expected_url" \
+              '.server.name == $n and .server.version == $v and .server.remotes[0].url == $url' >/dev/null
+          echo "published ${NAME} ${VERSION} → ${expected_url}"

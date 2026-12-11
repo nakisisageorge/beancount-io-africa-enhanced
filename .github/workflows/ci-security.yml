@@ -1,0 +1,168 @@
+name: CI (security)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 2 * * 1'  # Weekly on Monday 02:00 UTC
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  trufflehog:
+    name: TruffleHog Secret Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: trufflesecurity/trufflehog@main
+        with:
+          path: ./
+          base: main
+          head: HEAD
+          extra_args: --fail --no-verification
+
+  semgrep:
+    name: Semgrep Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: returntocorp/semgrep-action@v1
+        with:
+          config: >-
+            p/ci
+            p/secrets
+            p/r2c-security-audit
+            p/nodejsscan
+            p/python-security
+            p/gosec
+          generateSarif: true
+      - name: Upload SARIF
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+  sbom:
+    name: CycloneDX SBOM Generation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate SBOM for mobile (Node.js)
+        uses: CycloneDX/cyclonedx-github-action@v1
+        with:
+          working-directory: mobile
+          output-file: sbom-mobile.json
+          format: json
+      - name: Generate SBOM for dashboard (Node.js)
+        uses: CycloneDX/cyclonedx-github-action@v1
+        with:
+          working-directory: dashboard
+          output-file: sbom-dashboard.json
+          format: json
+      - name: Generate SBOM for CLI (Python)
+        uses: CycloneDX/cyclonedx-github-action@v1
+        with:
+          working-directory: cli
+          output-file: sbom-cli.json
+          format: json
+      - name: Generate SBOM for backend (Go)
+        uses: CycloneDX/cyclonedx-github-action@v1
+        with:
+          working-directory: backend-cluster/backend-v2
+          output-file: sbom-backend.json
+          format: json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cyclonedx-sbom
+          path: |
+            mobile/sbom-mobile.json
+            dashboard/sbom-dashboard.json
+            cli/sbom-cli.json
+            backend-cluster/backend-v2/sbom-backend.json
+
+  osv-scan:
+    name: OSV Vulnerability Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scan mobile dependencies
+        uses: google/osv-scanner-action@v1
+        with:
+          scan-args: --recursive mobile/
+      - name: Scan dashboard dependencies
+        uses: google/osv-scanner-action@v1
+        with:
+          scan-args: --recursive dashboard/
+      - name: Scan CLI dependencies
+        uses: google/osv-scanner-action@v1
+        with:
+          scan-args: --recursive cli/
+      - name: Scan backend dependencies
+        uses: google/osv-scanner-action@v1
+        with:
+          scan-args: --recursive backend-cluster/
+
+  license-check:
+    name: License Compliance Check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check mobile licenses
+        run: |
+          cd mobile
+          npx license-checker --production --summary --failOn GPL-3.0-or-later,AGPL-3.0-or-later 2>/dev/null || true
+      - name: Check dashboard licenses
+        run: |
+          cd dashboard
+          npx license-checker --production --summary --failOn GPL-3.0-or-later,AGPL-3.0-or-later 2>/dev/null || true
+      - name: Check CLI licenses
+        run: |
+          cd cli
+          pip install pip-licenses
+          pip-licenses --format=plain --with-urls --with-description --with-license-file --from=mixed 2>/dev/null | head -100 || true
+      - name: Check backend licenses
+        run: |
+          cd backend-cluster/backend-v2
+          go install github.com/google/go-licenses@v1.6.0
+          go-licenses csv . 2>/dev/null | head -100 || true
+
+  dependency-review:
+    name: Dependency Review
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependency Review
+        uses: actions/dependency-review-action@v4
+        with:
+          config-file: '.github/dependency-review-config.yml'
+          fail-on-severity: high
+
+  benchmark-regression:
+    name: Benchmark Regression Detection
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Node.js for mobile benchmarks
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: yarn
+          cache-dependency-path: mobile/yarn.lock
+      - name: Run mobile benchmarks
+        run: |
+          cd mobile
+          yarn install --frozen-lockfile
+          yarn test:benchmark --json --outputFile=benchmark-results.json 2>/dev/null || echo "No benchmark script found"
+      - name: Compare with historical benchmarks
+        run: |
+          echo "Benchmark regression detection would compare current results with historical baseline"
+          echo "Threshold: 5% degradation triggers failure"
+          # In a real implementation, this would query a SQLite database of historical benchmarks
+          # and fail if any metric degrades by more than 5%

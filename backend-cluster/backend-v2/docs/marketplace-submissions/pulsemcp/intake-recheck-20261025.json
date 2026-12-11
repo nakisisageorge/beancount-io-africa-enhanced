@@ -1,0 +1,62 @@
+{
+  "target": "PulseMCP",
+  "checkedAtUTC": "2026-10-25T07:34:40Z",
+  "status": "paused",
+  "officialSubmitURL": "https://www.pulsemcp.com/submit",
+  "officialNoticeUpdatedDate": "2026-09-03",
+  "notice": "Not accepting new server/client submissions or changes to existing listings; no reopening date promised.",
+  "supportedInterimAction": "Publish to the Official MCP Registry; PulseMCP says it will pick records up automatically once back.",
+  "interimActionAlreadySatisfied": true,
+  "registry": {
+    "url": "https://registry.modelcontextprotocol.io/v0.1/servers/io.beancount%2Fbeancount/versions/latest",
+    "name": "io.beancount/beancount",
+    "version": "1.0.0",
+    "status": "active",
+    "isLatest": true,
+    "publishedAtUTC": "2026-10-05T22:32:08.196577Z",
+    "endpoint": "https://beancount.io/api-gateway/mcp",
+    "transport": "streamable-http"
+  },
+  "publicSearch": {
+    "url": "https://www.pulsemcp.com/servers?q=beancount",
+    "query": "beancount",
+    "completeVisibleResultCount": 1,
+    "displayedRange": "Showing1-1of1servers",
+    "result": {
+      "name": "Beanquery (Beancount Ledger)",
+      "author": "Tammo van Lessen",
+      "url": "https://www.pulsemcp.com/servers/vanto-beanquery"
+    },
+    "canonicalHostedMatchObserved": false,
+    "limit": "One complete name query inspected; no claim about inaccessible moderation queues or every possible catalog identifier."
+  },
+  "githubRouteAudit": {
+    "repository": "https://github.com/pulsemcp/mcp-servers",
+    "description": "PulseMCP-authored and maintained server implementations, not a documented external-directory submission source.",
+    "result": "No supported catalog PR route established by the inspected official source; no speculative PR/issue sent."
+  },
+  "next": "PulseMCP resumes/auto-ingests the already active registry record or exposes a supported correction/intake route; worker verifies public canonical metadata and actual native setup. Manual follow-up2026-11-01UTC or earlier actual reopening/import event.",
+  "operatorInputNeededNow": false,
+  "submissionSentToPulseMCP": false,
+  "privacy": "Public registry/directory/notice metadata only. No login, credential, payment, private account or raw ledger contents.",
+  "routeFollowup20261027": {
+    "recordedAtUTC": "2026-10-27T07:08:43Z",
+    "observationWindowUTC": {
+      "from": "2026-10-27T06:55:25Z",
+      "through": "2026-10-27T07:08:43Z"
+    },
+    "trigger": "Owner requested continuation of unsubmitted work.",
+    "url": "https://www.pulsemcp.com/submit",
+    "actualBrowserRead": true,
+    "heading": "Apologies, submissions and changes are temporarily paused",
+    "finding": "Official page still pauses both new server/client submissions and changes, with no reopening date. It names Official MCP Registry publication as the interim action and promises ingestion once back.",
+    "noticeDisplayedUpdatedDate": "September 3, 2026",
+    "interimRegistryPublicationAlreadyRecorded": true,
+    "freshRegistryOrPublicQueryPerformed": false,
+    "historicalQueryAndRegistryTimestampsPreserved": true,
+    "newSubmissionPerformed": false,
+    "newEmailOrPr": false,
+    "operatorInputNeeded": false,
+    "unblock": "Platform reopens supported intake/correction or imports the existing registry record, then worker verifies public/native availability. Preserve next manual review November1 or an actual earlier change."
+  }
+}

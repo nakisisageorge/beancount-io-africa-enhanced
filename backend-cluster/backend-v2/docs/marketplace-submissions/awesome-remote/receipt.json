@@ -1,0 +1,119 @@
+{
+  "target": "Awesome Remote MCP Servers",
+  "state": "submitted; documented agent review opted in; star waiver requested; fresh upstream check passed; open and unmerged",
+  "submissionUrl": "https://github.com/punkpeye/awesome-remote-mcp-servers/pull/2753",
+  "submittedAtUTC": "2026-10-23T20:52:08Z",
+  "lastCheckedAtUTC": "2026-10-28T07:36:00Z",
+  "headCommit": "936aa053cea358e3204dab3d5747965fd0455caf",
+  "baseCommit": "c6ed7fc936741403f24cd90d14ad3f466668a7f3",
+  "changedFiles": 1,
+  "additions": 3,
+  "deletions": 0,
+  "section": "Finance",
+  "descriptionCharacters": 93,
+  "checkSubmission": {
+    "state": "passed",
+    "durationSeconds": 7,
+    "url": "https://github.com/punkpeye/awesome-remote-mcp-servers/actions/runs/40055474068/job/120757394614",
+    "completedAtUTC": "2026-10-24T02:45:18Z"
+  },
+  "postMergeWelcome": "skipped because the PR is not merged",
+  "canonicalEndpoint": "https://beancount.io/api-gateway/mcp",
+  "connector": "https://glama.ai/mcp/connectors/io.beancount/beancount",
+  "publicChecks": [
+    {
+      "check": "initialize",
+      "url": "https://beancount.io/api-gateway/mcp",
+      "status": 401,
+      "wwwAuthenticate": "Bearer resource_metadata=\"https://beancount.io/.well-known/oauth-protected-resource\""
+    },
+    {
+      "check": "resource_metadata",
+      "url": "https://beancount.io/.well-known/oauth-protected-resource",
+      "status": 200,
+      "wwwAuthenticate": null
+    },
+    {
+      "check": "connector",
+      "url": "https://glama.ai/mcp/connectors/io.beancount/beancount",
+      "status": 200,
+      "wwwAuthenticate": null
+    },
+    {
+      "check": "badge",
+      "url": "https://glama.ai/mcp/connectors/io.beancount/beancount/badges/score.svg",
+      "status": 200,
+      "wwwAuthenticate": null
+    }
+  ],
+  "upstreamContributionRules": "https://github.com/punkpeye/awesome-remote-mcp-servers/blob/main/CONTRIBUTING.md",
+  "mergeGate": "The documented star prerequisite remains unless maintainers waive it. A concrete waiver request is now posted on the existing PR and the documented agent-review path is enabled. No account star/preference change was made. Maintainer waiver/review/merge remains external.",
+  "nextAction": "Follow the existing waiver request and documented agent-review route, address actual maintainer feedback and verify the merged public entry/setup links. Do not repeat the request, create another PR or change account engagement to manufacture clearance.",
+  "mergeable": true,
+  "reviewComments": 0,
+  "publicChecksAtUTC": "2026-10-23T20:51:13Z",
+  "initialCheckSubmission": {
+    "state": "passed",
+    "durationSeconds": 8,
+    "url": "https://github.com/punkpeye/awesome-remote-mcp-servers/actions/runs/40022526316/job/120650397085"
+  },
+  "agentReview": {
+    "documentedRoute": "https://github.com/punkpeye/awesome-remote-mcp-servers/blob/main/CONTRIBUTING.md",
+    "contributionRulesBlob": "263e96fea0635f959b03760436519289c611c467",
+    "title": "Add Beancount.io to Finance \ud83e\udd16\ud83e\udd16\ud83e\udd16",
+    "titleUpdatedAtUTC": "2026-10-24T02:45:15Z",
+    "waiverCommentUrl": "https://github.com/punkpeye/awesome-remote-mcp-servers/pull/2753#issuecomment-6378906070",
+    "waiverRequestedAtUTC": "2026-10-24T02:44:52Z",
+    "waiverAccepted": false,
+    "maintainerResponseObserved": false,
+    "accountEngagementChanged": false,
+    "sourceDiffChanged": false
+  },
+  "conversationComments": 1,
+  "latestReviewReadback": {
+    "observationWindowUTC": {
+      "from": "2026-10-28T07:32:00Z",
+      "through": "2026-10-28T07:36:00Z"
+    },
+    "state": "open",
+    "merged": false,
+    "reviews": 0,
+    "comments": 1,
+    "reviewComments": 0,
+    "labels": [
+      "endpoint-ok",
+      "has-connector"
+    ],
+    "maintainerFeedbackObserved": false,
+    "waiverAccepted": false,
+    "evidence": "review-followup-20261028.json",
+    "checksBoundary": "This pass reads PR/review state, not check runs; the actual Oct24Check Submission success keeps its original timestamp."
+  },
+  "previousReviewReadback": {
+    "observedAtUTC": "2026-10-24T07:10:37Z",
+    "previousCheckedAtUTC": "2026-10-24T02:47:50Z",
+    "state": "open",
+    "conversationComments": 1,
+    "maintainerFeedbackObserved": false,
+    "duplicateSubmissionSent": false,
+    "merged": false,
+    "mergeable": true,
+    "submittedReviews": 0,
+    "reviewDecision": "No review decision reported",
+    "checks": "Existing check-submission remains successful; welcome checks skipped because not merged"
+  },
+  "historicalReviewReadback20261024": {
+    "observedAtUTC": "2026-10-24T19:58:05Z",
+    "previousCheckedAtUTC": "2026-10-24T07:10:37Z",
+    "state": "open",
+    "conversationComments": 1,
+    "maintainerFeedbackObserved": false,
+    "duplicateSubmissionSent": false,
+    "merged": false,
+    "mergeable": true,
+    "submittedReviews": 0,
+    "reviewDecision": "No review decision reported",
+    "checks": "Existing check-submission remains successful; welcome checks skipped because not merged"
+  },
+  "nextManualCheckUTC": "2026-10-31"
+}

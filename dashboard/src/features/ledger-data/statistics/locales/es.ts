@@ -1,0 +1,93 @@
+export interface TranslationEntry {
+  message: string;
+  description: string;
+}
+
+const esStatistics: Record<string, TranslationEntry> = {
+  "page.statistics.accountLastEntries": {
+    message: "Últimas entradas de la cuenta",
+    description: "Title for account last entries section",
+  },
+  "page.statistics.accountLastEntriesDescription": {
+    message: "Fecha de última entrada y saldo por cuenta ({count})",
+    description:
+      "Description for account last entries section. {count} is replaced with the number of accounts, {accounts} is replaced with the translated word for accounts.",
+  },
+  "page.statistics.count": {
+    message: "Recuento",
+    description: "Count column or label",
+  },
+  "page.statistics.entriesCountByType": {
+    message: "Conteo de entradas por tipo",
+    description: "Title for entries count by type section",
+  },
+  "page.statistics.postingsPerAccountSummary": {
+    message: "Conteo de asientos por cuenta ({count})",
+    description:
+      "Postings per Account summary; {count} is the number of accounts listed",
+  },
+  "page.statistics.entriesByTypeSummary": {
+    message: "Entradas: {entries} · Tipos: {types}",
+    description:
+      "Entries Count by Type summary; {entries} is the total entry count, {types} the number of entry types",
+  },
+  "page.statistics.entryType": {
+    message: "Tipo de entrada",
+    description: "Table column header for entry type",
+  },
+  "page.statistics.error": {
+    message: "Error",
+    description: "Generic error title",
+  },
+  "page.statistics.failedToLoadAccountEntries": {
+    message: "Error al cargar las entradas de la cuenta",
+    description: "Error message for account entries",
+  },
+  "page.statistics.failedToLoadEntriesStatistics": {
+    message: "Error al cargar las estadísticas de entradas",
+    description: "Error message for entries statistics",
+  },
+  "page.statistics.failedToLoadPostingsData": {
+    message: "Error al cargar los datos de asientos",
+    description: "Error message for postings data",
+  },
+  "page.statistics.lastEntryDate": {
+    message: "Fecha de última entrada",
+    description: "Table column header for last entry date",
+  },
+  "page.statistics.loadingEntryStatistics": {
+    message: "Cargando estadísticas de entradas...",
+    description: "Loading message for entry statistics",
+  },
+  "page.statistics.loadingQueryResults": {
+    message: "Cargando resultados de consulta...",
+    description: "Loading message for query results",
+  },
+  "page.statistics.noDataAvailableForQuery": {
+    message: "No hay datos disponibles",
+    description: "Message when no data available for query",
+  },
+  "page.statistics.noResultsFromQuery": {
+    message: "No se obtuvieron resultados de la consulta",
+    description: "Message when query returns no results",
+  },
+  "page.statistics.percentage": {
+    message: "Porcentaje",
+    description: "Table column header for percentage",
+  },
+  "page.statistics.percentageNotApplicable": {
+    message: "No aplicable",
+    description:
+      "Accessible label shown instead of a percentage when the period has no entries",
+  },
+  "page.statistics.postingsPerAccount": {
+    message: "Asientos por cuenta",
+    description: "Title for the postings-per-account section",
+  },
+  "page.statistics.statistics": {
+    message: "Estadísticas",
+    description: "Statistics about the ledger",
+  },
+};
+
+export default esStatistics;

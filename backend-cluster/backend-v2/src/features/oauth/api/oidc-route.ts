@@ -1,0 +1,845 @@
+import { ledgerPinClaims } from "@/features/oauth/utils/ledger-pin-claims";
+import { resolveLedgerPin } from "@/server/api/identity";
+import type { IncomingMessage } from "node:http";
+import Router from "@koa/router";
+import { errors, Provider } from "oidc-provider";
+import type { KoaContextWithOIDC } from "oidc-provider";
+import {
+  type DatabaseLayer,
+  type ClientFactoryLayer,
+} from "@/foundation/composition";
+import type { AppConfig } from "@/config/config";
+import { MemoryAdapter } from "../data/memory-adapter";
+import { withRefreshReuseGrace } from "../data/refresh-reuse-grace";
+import { createPostgresAdapterFactory } from "../data/oauth-adapter-model";
+import { resolveAuthUser } from "@/features/ai-agent/utils/route-guards";
+import { assertLedgerAccess } from "@/features/ledger/utils/ledger-access-check";
+import { API_SCOPES, assertSessionIdentity } from "@/server/api/identity";
+import { CATEGORY_HTTP_STATUS, DomainError } from "@/shared/errors";
+import { logger } from "@/shared/logger";
+import {
+  OAUTH_CONFIG,
+  buildStaticOAuthClients,
+  isIdentityOAuthClient,
+  isMobileOAuthClient,
+  isThirdPartyOAuthClient,
+  oauthLifetimes,
+  oauthResources,
+  shouldRotateRefreshToken,
+} from "@/features/oauth/data/config";
+
+/** Every scope this server grants; `scopes_supported` advertises the same. */
+const SUPPORTED_SCOPES: readonly string[] = [
+  "openid",
+  "offline_access",
+  "profile",
+  "email",
+  ...API_SCOPES,
+];
+
+/**
+ * The requested scopes this server supports, in request order (w23-routine/021).
+ *
+ * oidc-provider leaves a value it does not know in `params.scope`, and the
+ * grant below was built from that string, so `scope=ledger.read
+ * ledger.superuser` was shown to the person approving and signed into the
+ * token. Unknown values are dropped (RFC 6749 §3.3 lets the server grant less
+ * than was asked) everywhere the request's scope is shown or granted.
+ */
+function supportedScope(scope: unknown): string {
+  const kept =
+    typeof scope === "string"
+      ? scope.split(" ").filter((value) => SUPPORTED_SCOPES.includes(value))
+      : [];
+  return kept.length > 0 ? kept.join(" ") : "openid";
+}
+
+const oidcLogger = logger.child({ module: "oidc-provider" });
+
+/** The `screen_hint` values this server forwards to the interaction page. */
+const FORWARDED_SCREEN_HINTS: ReadonlySet<unknown> = new Set([
+  OAUTH_CONFIG.interaction.signupScreenHint,
+  OAUTH_CONFIG.interaction.selectAccountScreenHint,
+]);
+const AUTHORIZATION_ROUTE = "/api-gateway/oauth/auth";
+
+interface IdentityClaims {
+  sub: string;
+  email?: string;
+  email_verified?: boolean;
+  preferred_username?: string;
+  name?: string;
+  picture?: string;
+  [key: string]: unknown;
+}
+
+/**
+ * An https redirect, or plain http to a loopback address. An unparseable
+ * value passes here so oidc-provider's own check names it.
+ */
+function isHttpsOrLoopback(uri: string): boolean {
+  const parsed = URL.parse(uri);
+  if (!parsed) return true;
+  if (parsed.protocol === "https:") return true;
+  return (
+    parsed.protocol === "http:" &&
+    ["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname)
+  );
+}
+
+export function oauthWellKnownPath(kind: string, absoluteUrl: string): string {
+  const path = new URL(absoluteUrl).pathname.replace(/^\/|\/$/g, "");
+  return `/.well-known/${kind}${path ? `/${path}` : ""}`;
+}
+
+/** Select one audience when a persisted grant contains multiple resources. */
+export function selectOAuthResource(
+  configuredResource: string | undefined,
+  oneOf?: readonly string[],
+): string {
+  if (!configuredResource) return "";
+  if (!oneOf) return configuredResource;
+  if (oneOf.includes(configuredResource)) return configuredResource;
+  throw new errors.InvalidTarget(
+    "the grant does not contain the client's configured resource",
+  );
+}
+
+/** The CIMD draft this deployment has reviewed (ADR 019 D6). */
+export const CIMD_DRAFT = "draft-03";
+
+/**
+ * The domain publishing a CIMD client's metadata, or null for any other client.
+ * oidc-provider marks every client it builds from a metadata document with a
+ * non-enumerable `clientIdMetadataDocument`, so this never guesses from the
+ * shape of the id.
+ */
+function cimdHost(
+  client: { clientId: string; clientIdMetadataDocument?: boolean } | undefined,
+): string | null {
+  return client?.clientIdMetadataDocument
+    ? new URL(client.clientId).host
+    : null;
+}
+
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+/**
+ * Every registered redirect lands on this machine. Any local process can bind
+ * a loopback port, so the MCP spec asks for a warning (ADR 019 D4).
+ */
+function isLoopbackOnly(redirectUris: readonly string[]): boolean {
+  return (
+    redirectUris.length > 0 &&
+    redirectUris.every((uri) => {
+      try {
+        const url = new URL(uri);
+        return url.protocol === "http:" && LOOPBACK_HOSTS.has(url.hostname);
+      } catch {
+        return false;
+      }
+    })
+  );
+}
+
+export function setOidcRoutes(
+  router: Router,
+  layers: { database: DatabaseLayer; clients: ClientFactoryLayer },
+  config: AppConfig,
+): void {
+  const jwks = config.oauth.jwks;
+  if (!jwks) {
+    const unavailable: Router.Middleware = (ctx) => {
+      ctx.status = 503;
+      ctx.body = {
+        error: "oauth_not_configured",
+        error_description:
+          "OAuth is unavailable because this server has no valid signing-key configuration.",
+      };
+    };
+    oidcLogger.warn("OAuth routes are disabled", {
+      reason: config.oauth.unavailableReason ?? "signing keys unavailable",
+    });
+    router.all("/api-gateway/oauth/{*path}", unavailable);
+    router.all(
+      oauthWellKnownPath("oauth-authorization-server", config.oauth.issuer),
+      unavailable,
+    );
+    router.all("/.well-known/oauth-protected-resource", unavailable);
+    router.all(
+      oauthWellKnownPath(
+        "oauth-protected-resource",
+        oauthResources(config.oauth.issuer)[
+          OAUTH_CONFIG.resourceBindings.applicationApi
+        ],
+      ),
+      unavailable,
+    );
+    return;
+  }
+
+  const resources = oauthResources(config.oauth.issuer);
+  const lifetimes = oauthLifetimes();
+  const resourceForClient = (clientId: unknown): string | undefined => {
+    if (isIdentityOAuthClient(clientId)) return undefined;
+    const resource = isMobileOAuthClient(clientId)
+      ? OAUTH_CONFIG.clients.mobile.resource
+      : OAUTH_CONFIG.dynamicRegistration.resource;
+    return resources[resource];
+  };
+
+  const provider = new Provider(config.oauth.issuer, {
+    jwks,
+    // Postgres in every environment except automated tests — dev/staging both have
+    // a real Postgres available (docker-compose), and this app's Environment type
+    // has no "staging" value, so a production-only gate would silently leave a
+    // staging deploy on in-memory storage, losing all OAuth state on every restart.
+    adapter: withRefreshReuseGrace(
+      config.env === "test"
+        ? (name: string) => new MemoryAdapter(name)
+        : createPostgresAdapterFactory(layers.database.db),
+    ),
+
+    clients: buildStaticOAuthClients({
+      apiScopes: API_SCOPES,
+      discourseClientSecret: config.oauth.discourseClientSecret,
+    }),
+    responseTypes: ["code"],
+
+    // `screen_hint=signup` lets the native app say "the user tapped Sign Up" so
+    // the interaction page can open on registration instead of the login form;
+    // `screen_hint=select_account` asks it for an explicit account choice
+    // after the app signed out (w21/153). oidc-provider discards any authorization parameter it does not know, so
+    // the name has to be whitelisted here. Values are not validated: it is a
+    // display hint, and an app one release ahead of a self-hosted server must
+    // still get a login form, not an error. `interactions.url` forwards only
+    // the values it understands.
+    extraParams: ["screen_hint"],
+
+    features: {
+      devInteractions: { enabled: false },
+      registration: { enabled: OAUTH_CONFIG.dynamicRegistration.enabled },
+      // ADR 019 D6: Client ID Metadata Documents — the registration the MCP
+      // spec prefers over (deprecated) DCR, and the one Claude, ChatGPT, and
+      // VS Code choose once discovery advertises it. A host identifies itself
+      // by an https URL instead of registering a new client per connection.
+      // Safe only because D3 (native default) and D4 (consent names the
+      // requester and the vouching domain) are in place: Claude Code's
+      // document states no application_type and needs any-port loopback.
+      // oidc-provider ships it as experimental; when an upgrade moves the
+      // draft, construction fails until this ack is re-reviewed. DCR stays on.
+      clientIdMetadataDocument: { enabled: true, ack: CIMD_DRAFT },
+      resourceIndicators: {
+        enabled: true,
+        // The identity client (Discourse) never gets a resource — leaving it
+        // undefined here makes oidc-provider issue a plain userinfo-scoped access
+        // token instead of one bound to the MCP resource (see oidc-provider's own
+        // resourceIndicators docs: "if ... no resource parameter is present — an
+        // Access Token for the UserInfo Endpoint is returned").
+        defaultResource: (_ctx, client, oneOf) => {
+          // Falsy (not just literally undefined) reads as "no resource" —
+          // see oidc-provider's checkResource/emptyResource.
+          const configuredResource = resourceForClient(client.clientId);
+          return selectOAuthResource(configuredResource, oneOf);
+        },
+        // Released hosts such as Docker Gateway omit resource on refresh.
+        // With openid present, the provider otherwise issues a UserInfo token
+        // instead of the API JWT. Reuse only the resource already in the
+        // refresh grant; normal resource validation still enforces its audience.
+        // Authorization-code exchanges and identity clients keep their behavior.
+        useGrantedResource: (ctx) =>
+          ctx.oidc.params?.grant_type === "refresh_token" &&
+          Boolean(resourceForClient(ctx.oidc.client?.clientId)),
+        getResourceServerInfo: (_ctx, resourceIndicator, client) => {
+          const configuredResource = resourceForClient(client.clientId);
+          if (!configuredResource) {
+            throw new errors.InvalidTarget(
+              "identity clients cannot request an API resource",
+            );
+          }
+          if (resourceIndicator !== configuredResource) {
+            throw new errors.InvalidTarget(
+              isMobileOAuthClient(client.clientId)
+                ? "the native client must use the API resource"
+                : "dynamic clients must use the MCP resource",
+            );
+          }
+          return {
+            scope: `openid offline_access ${API_SCOPES.join(" ")}`,
+            accessTokenFormat: "jwt",
+          };
+        },
+      },
+      revocation: { enabled: true },
+    },
+
+    pkce: {
+      required: () => true,
+    },
+
+    routes: {
+      authorization: AUTHORIZATION_ROUTE,
+      token: "/api-gateway/oauth/token",
+      registration: "/api-gateway/oauth/reg",
+      revocation: "/api-gateway/oauth/revoke",
+      jwks: "/api-gateway/oauth/jwks",
+      end_session: "/api-gateway/oauth/logout",
+      // userinfo and PAR are enabled by oidc-provider's defaults; remap them under
+      // the gateway namespace so the advertised discovery endpoints are reachable
+      // (the catch-all delegate + dashboard proxy only cover /api-gateway/oauth/*).
+      userinfo: "/api-gateway/oauth/me",
+      pushed_authorization_request: "/api-gateway/oauth/request",
+    },
+
+    interactions: {
+      url: (_ctx, interaction) => {
+        const path = isIdentityOAuthClient(interaction.params.client_id)
+          ? "/oauth/identity-consent"
+          : isMobileOAuthClient(interaction.params.client_id)
+            ? "/oauth/mobile-consent"
+            : "/oauth/consent";
+        const consentUrl = new URL(
+          path.replace(/^\//, ""),
+          `${config.oauth.interactionUrl}/`,
+        );
+        consentUrl.searchParams.set("uid", interaction.uid);
+        if (!isIdentityOAuthClient(interaction.params.client_id)) {
+          consentUrl.searchParams.set(
+            "scope",
+            supportedScope(interaction.params.scope),
+          );
+        }
+        if (isMobileOAuthClient(interaction.params.client_id)) {
+          // The app marker: a sign-in the app started never reaches pricing
+          // or Checkout (ADR 001 D14).
+          consentUrl.searchParams.set("beancount_app", "1");
+          // Only the native client's interaction page knows what to do with
+          // the hint; MCP and identity clients never see it, and a value this
+          // server does not recognise is simply not forwarded.
+          const hint = interaction.params.screen_hint;
+          if (typeof hint === "string" && FORWARDED_SCREEN_HINTS.has(hint)) {
+            consentUrl.searchParams.set("screen_hint", hint);
+          }
+        }
+        return consentUrl.toString();
+      },
+    },
+
+    // accountId (this function's `sub` param) is "userId:ledgerId" for MCP grants,
+    // bare "userId" for identity grants. oidc-provider always uses accountId
+    // itself, verbatim, as the id_token/userinfo `sub` claim — the `sub` key
+    // returned from claims() below is required by the IdentityClaims type but is
+    // not actually consulted for that purpose; look up the real user by the bare
+    // userId regardless of which shape accountId has.
+    findAccount: async (_ctx, sub) => {
+      const userId = sub.split(":")[0];
+      const user = await layers.database.models.user.getById(
+        layers.database.db,
+        userId,
+      );
+      return {
+        accountId: sub,
+        claims: (_use, scope): IdentityClaims => {
+          const claims: IdentityClaims = { sub };
+          if (!user) return claims;
+          const scopes = new Set(scope.split(" "));
+          if (scopes.has("email")) {
+            claims.email = user.email;
+            // Every account is created through a magic-link or OTP flow that
+            // already proves address ownership — no separate verified flag exists.
+            claims.email_verified = true;
+          }
+          if (scopes.has("profile")) {
+            claims.preferred_username = user.ledger_username;
+            const name = [user.firstName, user.lastName]
+              .filter(Boolean)
+              .join(" ");
+            if (name) claims.name = name;
+            if (user.avatarUrl) claims.picture = user.avatarUrl;
+          }
+          return claims;
+        },
+      };
+    },
+
+    // accountId is "userId:ledgerId" for MCP grants — split into a clean ledger_id
+    // claim; identity grants have no ledger suffix, so this resolves to undefined.
+    extraTokenClaims: (_ctx, token) =>
+      ledgerPinClaims(
+        "accountId" in token ? (token.accountId ?? "") : "",
+        resolveLedgerPin,
+      ),
+
+    // Not extra metadata: listing `redirect_uris` runs the validator over it
+    // for every client — DCR registrations, CIMD documents and stored clients.
+    // oidc-provider's web rules allow a plain `http` redirect to any host; the
+    // MCP authorization spec, OAuth 2.1 and the security BCP allow only https
+    // or loopback, as native rules already enforce (w23-routine/040).
+    extraClientMetadata: {
+      properties: ["redirect_uris"],
+      validator: (_ctx, key, value, metadata) => {
+        if (key !== "redirect_uris" || metadata.application_type !== "web")
+          return;
+        for (const uri of (value as string[] | undefined) ?? []) {
+          if (!isHttpsOrLoopback(uri)) {
+            throw new errors.InvalidClientMetadata(
+              "redirect_uris must use https unless they are loopback",
+            );
+          }
+        }
+      },
+    },
+
+    clientDefaults: {
+      id_token_signed_response_alg: "ES256",
+      // ADR 019 D3: a registration that states no `application_type` is
+      // native. OIDC's default is `web`, which refuses Cursor's private-use
+      // redirect and matches loopback redirects only on the registered port,
+      // so Cursor fails before consent and VS Code fails whenever its
+      // preferred port is busy. Native clients always see consent
+      // (oidc-provider's `native_client_prompt`); a client that states `web`
+      // keeps web rules, and so does the Discourse static client.
+      application_type: "native",
+    },
+
+    cookies: { keys: [config.jwt.secret] },
+    scopes: [...SUPPORTED_SCOPES],
+    claims: {
+      openid: ["sub"],
+      email: ["email", "email_verified"],
+      profile: ["name", "preferred_username", "picture"],
+    },
+
+    ttl: {
+      AccessToken: OAUTH_CONFIG.ttl.accessTokenSeconds,
+      AuthorizationCode: OAUTH_CONFIG.ttl.authorizationCodeSeconds,
+      RefreshToken: (_ctx, token, client) =>
+        lifetimes.refreshToken(client?.clientId ?? token.clientId),
+      Interaction: OAUTH_CONFIG.ttl.interactionSeconds,
+      // The authorization server's own browser SSO cookie — deliberately short
+      // and unrelated to how long an app stays signed in. It only decides
+      // whether a *new* authorization has to re-enter credentials.
+      Session: OAUTH_CONFIG.ttl.authorizationServerSessionSeconds,
+      Grant: (_ctx, grant) => lifetimes.grant(grant.clientId, grant.iat),
+    },
+
+    rotateRefreshToken: (ctx) => {
+      const { RefreshToken: refreshToken, Client: client } = ctx.oidc.entities;
+      if (!refreshToken || !client) return false;
+      return shouldRotateRefreshToken(client, refreshToken);
+    },
+
+    ...(config.env !== "production"
+      ? { dangerouslyAllowInsecureHttpToo: true }
+      : {}),
+  });
+
+  // Provider extends Koa — proxy=true makes it read X-Forwarded-Host/Proto when
+  // building absolute URLs (discovery endpoints, auth-flow redirects).
+  provider.proxy = true;
+
+  // ADR 019 D5: oidc-provider follows OIDC and drops `offline_access` from an
+  // authorization request whose `prompt` lacks `consent`, and then issues no
+  // refresh token. A host that asks for it without that prompt (Hermes Agent)
+  // would be signed out when its first access token expires. A third-party
+  // host always sees the consent page, which lists "stay signed in" once the
+  // scope survives, so ask for that consent explicitly. `prompt=none` is a
+  // silent request and is left alone. Hosts authorize with GET (POST is not
+  // mounted); a pushed authorization request (PAR) is not rewritten, and no
+  // MCP SDK sends one.
+  provider.use(async (ctx, next) => {
+    if (ctx.method === "GET" && ctx.path === AUTHORIZATION_ROUTE) {
+      const { client_id: clientId, scope, prompt = "" } = ctx.query;
+      // A repeated `prompt` arrives as an array; oidc-provider refuses it.
+      if (
+        isThirdPartyOAuthClient(clientId) &&
+        typeof scope === "string" &&
+        scope.split(" ").includes("offline_access") &&
+        typeof prompt === "string"
+      ) {
+        const prompts = prompt.split(" ").filter(Boolean);
+        if (!prompts.includes("consent") && !prompts.includes("none")) {
+          ctx.query = {
+            ...ctx.query,
+            prompt: [...prompts, "consent"].join(" "),
+          };
+        }
+      }
+    }
+    await next();
+  });
+
+  // oidc-provider writes a Grant only at authorization time, and every refresh
+  // runs `validateGrant` first — so the Grant's expiry, not the refresh token's,
+  // is what actually caps a session. Re-save the grant after a successful
+  // refresh so its expiry slides forward with the rotated token; without this
+  // an actively used phone, or a connector used every month (ADR 019 D5), would
+  // still be signed out a fixed term after it last authorized. Third-party
+  // grants slide only up to one year after authorization (`ttl.Grant` caps the
+  // term), then the host re-authorizes. Discourse never slides. `provider.use`
+  // inserts ahead of the provider's own dispatch, so `next()` here is the token
+  // endpoint itself.
+  provider.use(async (ctx, next) => {
+    await next();
+    const { oidc } = ctx as unknown as KoaContextWithOIDC;
+    if (oidc?.route !== "token" || ctx.status !== 200) return;
+    const refreshToken = oidc.entities.RefreshToken;
+    const clientId = refreshToken?.clientId;
+    if (!refreshToken?.grantId || !lifetimes.slides(clientId)) return;
+
+    try {
+      const grant = await provider.Grant.find(refreshToken.grantId);
+      if (!grant) return;
+      // An active app refreshes hourly; rewriting the row every time buys
+      // nothing. Skip while the grant still outlives a freshly rotated refresh
+      // token. Compare the two policies directly rather than assuming a fixed
+      // amount of slack between independently configured lifetimes.
+      const now = Math.floor(Date.now() / 1000);
+      if (grant.exp && grant.exp - now > lifetimes.refreshToken(clientId))
+        return;
+      // Past the yearly ceiling there is nothing left to extend.
+      if (lifetimes.grant(clientId, grant.iat, now) <= 0) return;
+      // `save()` persists `remainingTTL`, which is whatever is *left* once exp
+      // is set. Clearing both cached values makes it compute a fresh full term
+      // from `ttl.Grant` instead of re-saving the time already served.
+      delete grant.exp;
+      delete (grant as { expiresIn?: number }).expiresIn;
+      await grant.save();
+    } catch (error) {
+      // The refresh itself already succeeded — the client keeps its new tokens
+      // and the grant simply does not slide this time. Never turn a bookkeeping
+      // failure into a failed sign-in.
+      oidcLogger.warn("could not extend the grant lifetime", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
+  const cb = provider.callback();
+
+  // The discovery document and every redirect must reflect the configured issuer
+  // — the same value that signs token `iss` — NOT whatever Host/X-Forwarded-* the
+  // current proxy chain happens to send. Without this, oidc-provider derives those
+  // absolute URLs from the request host, so a change in upstream network topology
+  // (new LB hop dropping X-Forwarded-Host, a client hitting the backend directly,
+  // a missing X-Forwarded-Proto) makes the endpoints drift away from `issuer` and
+  // breaks OIDC/MCP clients that enforce same-origin metadata. Pin the forwarded
+  // headers to the issuer so OIDC responses stay deterministic across topologies.
+  const issuerUrl = new URL(config.oauth.issuer);
+  function pinRequestToIssuer(req: IncomingMessage): void {
+    req.headers.host = issuerUrl.host;
+    req.headers["x-forwarded-host"] = issuerUrl.host;
+    req.headers["x-forwarded-proto"] = issuerUrl.protocol.slice(0, -1); // "https"
+    // The public reverse proxy strips an issuer path prefix before Koa routing.
+    // oidc-provider normally learns that mount path from `originalUrl`; restore
+    // it here so discovery and resume URLs retain the configured public prefix.
+    const issuerPath = issuerUrl.pathname.replace(/\/$/, "");
+    if (issuerPath) {
+      (req as IncomingMessage & { originalUrl?: string }).originalUrl =
+        `${issuerPath}${req.url ?? ""}`;
+    }
+  }
+
+  // --- Interaction endpoints (registered BEFORE catch-all) ---
+
+  router.get("/api-gateway/oauth/interaction/:uid", async (ctx) => {
+    try {
+      pinRequestToIssuer(ctx.req);
+      const interaction = await provider.interactionDetails(ctx.req, ctx.res);
+      // The provider selects by signed cookie; another tab may have replaced it
+      // after this page loaded. Never use that cookie for a different URL UID.
+      if (interaction.uid !== ctx.params.uid) {
+        throw new errors.InvalidRequest("authorization interaction mismatch");
+      }
+      const clientId = String(interaction.params.client_id ?? "");
+      const client = clientId
+        ? await provider.Client.find(clientId)
+        : undefined;
+      ctx.body = {
+        uid: interaction.uid,
+        client: interaction.params.client_id,
+        scope: supportedScope(interaction.params.scope),
+        resource: interaction.params.resource,
+        // ADR 019 D4: what the consent page shows so a person can tell who is
+        // asking. The redirect host is the one thing a requester cannot choose
+        // freely — the code goes there; the name is whatever the app called
+        // itself; a CIMD client's id host is the domain vouching for it.
+        redirect_uri: interaction.params.redirect_uri ?? null,
+        client_name: client?.clientName ?? null,
+        client_id_host: cimdHost(client),
+        loopback_only: isLoopbackOnly(client?.redirectUris ?? []),
+      };
+    } catch (err) {
+      oidcLogger.warn("Failed to get interaction details", {
+        uid: ctx.params.uid,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      ctx.status = 400;
+      ctx.body = { error: "interaction_not_found" };
+    }
+  });
+
+  router.post("/api-gateway/oauth/interaction/:uid/login", async (ctx) => {
+    try {
+      pinRequestToIssuer(ctx.req);
+      const interaction = await provider.interactionDetails(ctx.req, ctx.res);
+      if (interaction.uid !== ctx.params.uid) {
+        throw new errors.InvalidRequest("authorization interaction mismatch");
+      }
+      const { params, prompt } = interaction;
+
+      const interactionBody = ctx.request.body as {
+        decision?: string;
+        ledgerId?: string;
+        accountWide?: boolean | string;
+        scope?: string;
+      };
+      if (interactionBody.decision === "cancel") {
+        await provider.interactionFinished(
+          ctx.req,
+          ctx.res,
+          { error: "access_denied", error_description: "User cancelled" },
+          { mergeWithLastSubmission: false },
+        );
+        ctx.respond = false;
+        return;
+      }
+
+      const { user, identity } = await resolveAuthUser(ctx, {
+        models: layers.database.models,
+        db: layers.database.db,
+        config,
+      });
+
+      // Consent is an authorization decision, not merely an authenticated one.
+      // Everything below derives the new grant's authority from the REQUEST —
+      // `params.scope` for the scopes, `interactionBody.ledgerId` for the pin —
+      // so whoever approves here hands out power they were never asked to hold.
+      // Without this, a `ledger.read` API key pinned to one ledger could approve
+      // an account-wide `ledger.admin` grant for a client it registered itself
+      // via open DCR, and walk away with a 30-day refresh token: escalation in
+      // two hops, no browser, no user interaction.
+      //
+      // A delegated scope cannot express "this person agreed", so the credential
+      // must be the product's own session — the same rule CLI device approval
+      // applies (`cli-auth-service.authorizeSession`). This route sits outside
+      // the op-class gate by necessity (always-public.ts: requiring a token to
+      // obtain a token closes the only door in), which is exactly why the check
+      // has to live here.
+      assertSessionIdentity(identity, "Approving an OAuth authorization");
+
+      // oidc-provider v9 requires an explicit Grant document to issue an auth code.
+      // Without grantId in the consent result, the resumed auth endpoint finds no grant
+      // and re-enters the interaction loop.
+      // Use params.scope for OIDC scopes: prompt.details.missingOIDCScope is only
+      // populated when prompt.name === "consent", but the initial interaction is
+      // prompt.name === "login". params.scope is always present.
+      const requestedScope = supportedScope(params.scope);
+
+      let accountId: string;
+      let grantId: string;
+
+      if (isIdentityOAuthClient(params.client_id)) {
+        // Identity-only login (e.g. the Discourse forum) — no ledger concept, no
+        // resource scope: this client never gets a resource (see defaultResource).
+        accountId = user.id;
+        const grant = new provider.Grant({
+          accountId,
+          clientId: params.client_id as string,
+        });
+        grant.addOIDCScope(requestedScope);
+        grantId = await grant.save();
+      } else {
+        const { ledgerId } = interactionBody;
+
+        if (isMobileOAuthClient(params.client_id) && ledgerId) {
+          throw new errors.InvalidRequest(
+            "the native client grant must be account-wide",
+          );
+        }
+        if (
+          isMobileOAuthClient(params.client_id) &&
+          interactionBody.scope !== requestedScope
+        ) {
+          throw new errors.InvalidRequest(
+            "the displayed native-client scopes do not match the interaction",
+          );
+        }
+
+        // Third-party clients must explicitly distinguish a restricted grant
+        // from access across the user's ledgers. Missing form fields cannot
+        // silently remove the ledger restriction.
+        if (!isMobileOAuthClient(params.client_id)) {
+          const accountWide =
+            interactionBody.accountWide === true ||
+            interactionBody.accountWide === "true";
+          if ((!ledgerId && !accountWide) || (ledgerId && accountWide)) {
+            throw new errors.InvalidRequest(
+              "select either one ledger or explicit account-wide access",
+            );
+          }
+          if (accountWide && interactionBody.scope !== requestedScope) {
+            throw new errors.InvalidRequest(
+              "the displayed account-wide scopes do not match the interaction",
+            );
+          }
+        }
+
+        if (ledgerId) {
+          await assertLedgerAccess(ledgerId, user.id, {
+            models: layers.database.models,
+            db: layers.database.db,
+            favaClientFactory: layers.clients.favaClientFactory,
+          });
+        }
+
+        accountId = ledgerId ? `${user.id}:${ledgerId}` : user.id;
+
+        const grant = new provider.Grant({
+          accountId,
+          clientId: params.client_id as string,
+        });
+        grant.addOIDCScope(requestedScope);
+
+        // Resource scopes: missingResourceScopes is populated only for "consent"
+        // prompts. For "login" prompts, fall back to params.resource or the
+        // configured default.
+        const details = prompt.details as {
+          missingResourceScopes?: Record<string, string[]>;
+        };
+        if (
+          details.missingResourceScopes &&
+          Object.keys(details.missingResourceScopes).length > 0
+        ) {
+          // These details are a delta against the previous SSO grant. This
+          // grant is new, so it needs the complete approved request; copying
+          // only the delta loses existing scopes and resumes into consent.
+          for (const indicator of Object.keys(details.missingResourceScopes)) {
+            grant.addResourceScope(indicator, requestedScope);
+          }
+        } else {
+          const paramResources = Array.isArray(params.resource)
+            ? params.resource.filter(
+                (resource): resource is string => typeof resource === "string",
+              )
+            : typeof params.resource === "string"
+              ? [params.resource]
+              : [];
+          const selectedResources =
+            paramResources.length > 0
+              ? paramResources
+              : isMobileOAuthClient(params.client_id)
+                ? [resources[OAUTH_CONFIG.clients.mobile.resource]]
+                : [resources[OAUTH_CONFIG.dynamicRegistration.resource]];
+          // oidc-provider separates the OIDC and resource portions when the
+          // grant is evaluated. Passing the original request here is required
+          // for it to retain `offline_access` and avoid a second consent loop;
+          // unsupported values were already dropped by `supportedScope`.
+          for (const resource of selectedResources) {
+            grant.addResourceScope(resource, requestedScope);
+          }
+        }
+
+        grantId = await grant.save();
+      }
+
+      await provider.interactionFinished(
+        ctx.req,
+        ctx.res,
+        {
+          login: { accountId },
+          consent: { grantId },
+        },
+        { mergeWithLastSubmission: false },
+      );
+
+      ctx.respond = false;
+    } catch (err) {
+      oidcLogger.warn("Interaction login failed", {
+        uid: ctx.params.uid,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      // A refused credential is not a malformed request: this handler runs
+      // outside the REST error middleware (it owns `ctx.respond` for the
+      // provider's redirects), so map the category here rather than reporting
+      // every failure as 400 and leaving a caller unable to tell "your consent
+      // was rejected" from "your form was wrong".
+      ctx.status =
+        err instanceof DomainError
+          ? (err.httpStatusHint ?? CATEGORY_HTTP_STATUS[err.category])
+          : 400;
+      ctx.body = {
+        error: err instanceof Error ? err.message : "Login failed",
+      };
+    }
+  });
+
+  // Delegate /api-gateway/oauth/* to oidc-provider (no koa-mount, path preserved)
+  router.all("/api-gateway/oauth/{*path}", async (ctx) => {
+    try {
+      pinRequestToIssuer(ctx.req);
+      ctx.respond = false;
+      await cb(ctx.req, ctx.res);
+    } catch (err) {
+      oidcLogger.error("oidc-provider error", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      if (!ctx.res.headersSent) {
+        ctx.res.writeHead(500, { "Content-Type": "application/json" });
+        ctx.res.end(JSON.stringify({ error: "Internal server error" }));
+      }
+    }
+  });
+
+  // oidc-provider serves its discovery document at this path (proxied by dashboard)
+  const authorizationServerMetadataPath = oauthWellKnownPath(
+    "oauth-authorization-server",
+    config.oauth.issuer,
+  );
+  const serveAuthorizationServerMetadata: Router.Middleware = async (ctx) => {
+    try {
+      // oidc-provider is mounted at the backend root. A public path prefix is
+      // represented in the configured issuer and reverse proxy, not in its
+      // internal router, so normalize the RFC 8414 derived URL before delegating.
+      ctx.req.url = "/.well-known/oauth-authorization-server";
+      pinRequestToIssuer(ctx.req);
+      ctx.respond = false;
+      await cb(ctx.req, ctx.res);
+    } catch (err) {
+      oidcLogger.error("Well-known endpoint error", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      if (!ctx.res.headersSent) {
+        ctx.res.writeHead(500, { "Content-Type": "application/json" });
+        ctx.res.end(JSON.stringify({ error: "Internal server error" }));
+      }
+    }
+  };
+  router.get(authorizationServerMetadataPath, serveAuthorizationServerMetadata);
+
+  // RFC 9728: Protected Resource Metadata. Advertises the closed API scope
+  // vocabulary so a discovery-driven client requests exactly those
+  // (ADR 0006 D3).
+  router.get("/.well-known/oauth-protected-resource", async (ctx) => {
+    ctx.body = {
+      resource: resources[OAUTH_CONFIG.dynamicRegistration.resource],
+      authorization_servers: [config.oauth.issuer],
+      scopes_supported: ["openid", "offline_access", ...API_SCOPES],
+      bearer_methods_supported: ["header"],
+    };
+  });
+
+  const canonicalResource =
+    resources[OAUTH_CONFIG.resourceBindings.applicationApi];
+  router.get(
+    oauthWellKnownPath("oauth-protected-resource", canonicalResource),
+    async (ctx) => {
+      ctx.body = {
+        resource: canonicalResource,
+        authorization_servers: [config.oauth.issuer],
+        scopes_supported: [...API_SCOPES],
+        bearer_methods_supported: ["header"],
+      };
+    },
+  );
+}

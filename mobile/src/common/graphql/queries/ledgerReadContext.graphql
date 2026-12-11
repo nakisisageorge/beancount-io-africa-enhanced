@@ -1,0 +1,18 @@
+query LedgerReadContext($ledgerId: String!) {
+  getLedger(ledgerId: $ledgerId) {
+    id
+    private
+    attributes {
+      accounts
+      currencies
+    }
+    options {
+      nameAssets
+      nameExpenses
+      nameIncome
+      nameLiabilities
+      nameEquity
+      operatingCurrency
+    }
+  }
+}

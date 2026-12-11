@@ -1,0 +1,438 @@
+import http from "node:http";
+import Koa from "koa";
+import Router from "@koa/router";
+import bodyParser from "koa-bodyparser";
+import { setEntriesHandler } from "@/api/entries";
+import { restErrorMiddleware } from "@/server/error-middleware";
+
+// The bulk endpoint now checks its projection before committing, the order
+// the text-append route uses (w0/m2). The engine's diagnosis is scripted here
+// (unit tests are WASM-free); what is under test is the handler: baseline vs
+// projection, the refusal envelope, allowInvalid, and that a refusal commits
+// nothing.
+const DEFAULT_MAIN =
+  "2026-01-01 open Assets:Cash USD\n2026-01-01 open Equity:Opening\n";
+let mainContent = DEFAULT_MAIN;
+const b64 = (text: string) => Buffer.from(text, "utf8").toString("base64");
+const fromB64 = (text: string) => Buffer.from(text, "base64").toString("utf8");
+
+let baselineErrors: {
+  message: string;
+  source?: { filename: string; lineno: number };
+}[] = [];
+const committed: { files: { path: string; content: string }[] }[] = [];
+let fileReads = 0;
+
+jest.mock("@/server/auth", () => ({
+  authMiddleware: async (_ctx: unknown, next: () => Promise<void>) => next(),
+  directiveLimitExempt: () => true,
+  giteaClientForRequest: () => ({
+    repos: {
+      repoGetContents: async (_owner: string, _repo: string, path: string) => {
+        fileReads += 1;
+        const decoded = decodeURIComponent(path);
+        if (decoded === "main.bean")
+          return { data: { content: b64(mainContent), sha: "sha-main" } };
+        if (Object.hasOwn(extraFiles, decoded))
+          return {
+            data: { content: b64(extraFiles[decoded]), sha: `sha-${decoded}` },
+          };
+        throw Object.assign(new Error("404"), { status: 404 });
+      },
+      repoChangeFiles: async (
+        _owner: string,
+        _repo: string,
+        body: { files: { path: string; content: string }[] },
+      ) => {
+        committed.push(body);
+        return { data: {} };
+      },
+    },
+  }),
+}));
+
+jest.mock("@/core/directive-limit", () => ({
+  checkDirectiveLimitForFileChanges: async () => undefined,
+}));
+
+// A stand-in for bean-check: a second `open` of one account is the engine's
+// duplicate-open error on the line that repeats it, and a year-end assertion
+// in main.bean fails once a routed file opens its account (w31-routine/116).
+function errorsOf(text: string, routed = "") {
+  const seen = new Set<string>();
+  const errors = [...baselineErrors];
+  text.split("\n").forEach((line, index) => {
+    const asserted = /^2026-12-31 balance (\S+)/.exec(line)?.[1];
+    if (asserted && routed.includes(`open ${asserted}`)) {
+      errors.push({
+        message: `Balance failed for ${asserted}: expected 5.00 USD, got 0 USD`,
+        source: { filename: "main.bean", lineno: index + 1 },
+      });
+    }
+    const account = /\bopen (\S+)/.exec(line)?.[1];
+    if (!account) return;
+    if (seen.has(account)) {
+      errors.push({
+        message: `Duplicate open directive for ${account}`,
+        source: { filename: "main.bean", lineno: index + 1 },
+      });
+    }
+    seen.add(account);
+  });
+  return errors;
+}
+
+let baselineReads = 0;
+let unloadedPaths = new Set<string>();
+let extraFiles: Record<string, string> = {};
+
+jest.mock("../service-context", () => ({
+  ...jest.requireActual("../service-context"),
+  servicesForRequest: () => ({
+    data: {
+      // A ledger that sets no `currency-column`: Fava's 61.
+      getFavaOptions: async () => ({ currency_column: 61 }),
+      getErrors: async () => {
+        baselineReads += 1;
+        return errorsOf(mainContent);
+      },
+      checkProjectedErrors: async ({
+        overlays,
+      }: {
+        overlays: { path: string; content: string }[];
+      }) => {
+        const main = overlays.find((overlay) => overlay.path === "main.bean");
+        const routed = overlays
+          .filter((overlay) => overlay.path !== "main.bean")
+          .map((overlay) => fromB64(overlay.content))
+          .join("\n");
+        return errorsOf(main ? fromB64(main.content) : mainContent, routed);
+      },
+      // Every file the write touches is already included unless marked unloaded.
+      projectedSourceFiles: async ({
+        overlays,
+      }: {
+        overlays: { path: string }[];
+      }) =>
+        overlays
+          .map((overlay) => overlay.path)
+          .filter((path) => !unloadedPaths.has(path)),
+    },
+  }),
+}));
+
+async function listen(server: http.Server): Promise<string> {
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  return `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+}
+
+describe("bulk entries refuse a write that adds ledger errors", () => {
+  let server: http.Server;
+  let url: string;
+
+  beforeAll(async () => {
+    const app = new Koa();
+    const router = new Router();
+    setEntriesHandler(router);
+    app.use(restErrorMiddleware());
+    app.use(bodyParser());
+    app.use(router.routes());
+    server = http.createServer(app.callback());
+    url = await listen(server);
+  });
+
+  afterAll(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+  beforeEach(() => {
+    mainContent = DEFAULT_MAIN;
+    baselineErrors = [];
+    baselineReads = 0;
+    fileReads = 0;
+    committed.length = 0;
+    unloadedPaths = new Set();
+    extraFiles = {};
+  });
+
+  const post = (body: Record<string, unknown>) =>
+    fetch(`${url}/entries/alice/books/bulk`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  const open = (account: string) => ({
+    type: "open",
+    item: { date: "2026-10-17", account, currencies: ["USD"] },
+  });
+
+  it("refuses a second open of an open account and commits nothing", async () => {
+    const response = await post({ entries: [open("Assets:Cash")] });
+    const body = (await response.json()) as Record<string, any>;
+    expect(response.status).toBe(400);
+    expect(body.success).toBe(false);
+    expect(body.code).toBe("NEW_LEDGER_ERRORS");
+    expect(body.details.count).toBe(1);
+    expect(body.details.detail).toMatch(
+      /^Duplicate open directive for Assets:Cash \(main\.bean:\d+\)$/,
+    );
+    expect(body.error).toMatch(/would introduce 1 new bean-check error/);
+    expect(committed).toEqual([]);
+  });
+
+  it("records the same entry when allowInvalid asks for it", async () => {
+    const response = await post({
+      entries: [open("Assets:Cash")],
+      allowInvalid: true,
+    });
+    expect(response.status).toBe(200);
+    expect(committed).toHaveLength(1);
+    expect(fromB64(committed[0].files[0].content)).toMatch(/open Assets:Cash/);
+  });
+
+  it("commits a write that adds no error", async () => {
+    const response = await post({ entries: [open("Assets:Savings")] });
+    expect(response.status).toBe(200);
+    expect(committed).toHaveLength(1);
+    // The baseline is read for the reported counts even when the projection
+    // is clean (w23-routine/161).
+    expect(baselineReads).toBe(1);
+  });
+
+  // w31-routine/400: the check reads the file without its byte-order mark, as the
+  // load does; the bytes committed keep it.
+  it("keeps a marked file's byte-order mark in the bytes it commits", async () => {
+    mainContent = `\uFEFF${DEFAULT_MAIN}`;
+    const response = await post({ entries: [open("Assets:Savings")] });
+    expect(response.status).toBe(200);
+    const bytes = Buffer.from(committed[0].files[0].content, "base64");
+    expect([...bytes.subarray(0, 4)]).toEqual([0xef, 0xbb, 0xbf, 0x32]);
+    expect(fromB64(committed[0].files[0].content)).toMatch(
+      /^\uFEFF2026-01-01 open Assets:Cash USD\n[^]*\n2026-10-17 open Assets:Savings +USD\n/u,
+    );
+  });
+
+  it("does not blame the write for errors the ledger already had", async () => {
+    baselineErrors = [
+      {
+        message: "Balance failed for Assets:Cash",
+        source: { filename: "main.bean", lineno: 2 },
+      },
+    ];
+    const response = await post({ entries: [open("Assets:Savings")] });
+    expect(response.status).toBe(200);
+    expect(committed).toHaveLength(1);
+  });
+
+  // w23-routine/161: allowInvalid suppresses only the refusal. The projection is
+  // checked and reported either way — a forced write names what it adds.
+  it("reports the projection on a forced commit", async () => {
+    const response = await post({
+      entries: [open("Assets:Cash")],
+      allowInvalid: true,
+    });
+    const body = (await response.json()) as Record<string, any>;
+    expect(response.status).toBe(200);
+    expect(committed).toHaveLength(1);
+    expect(body.data.errors_before).toBe(0);
+    expect(body.data.errors_after).toBe(1);
+    expect(body.data.new_errors).toEqual([
+      {
+        message: "Duplicate open directive for Assets:Cash",
+        source: { filename: "main.bean", lineno: 4 },
+      },
+    ]);
+  });
+
+  it("reports the would-be errors on a forced dry run", async () => {
+    const response = await post({
+      entries: [open("Assets:Cash")],
+      allowInvalid: true,
+      dryRun: true,
+    });
+    const body = (await response.json()) as Record<string, any>;
+    expect(response.status).toBe(200);
+    expect(committed).toEqual([]);
+    expect(body.data.errors_before).toBe(0);
+    expect(body.data.errors_after).toBe(1);
+    expect(body.data.new_errors).toEqual([
+      {
+        message: "Duplicate open directive for Assets:Cash",
+        source: { filename: "main.bean", lineno: 4 },
+      },
+    ]);
+  });
+
+  it("refuses breaking entries on a dry run without the flag", async () => {
+    const response = await post({
+      entries: [open("Assets:Cash")],
+      dryRun: true,
+    });
+    const body = (await response.json()) as Record<string, any>;
+    expect(response.status).toBe(400);
+    expect(body.code).toBe("NEW_LEDGER_ERRORS");
+    expect(committed).toEqual([]);
+  });
+
+  it("reports a clean projection on a clean dry run", async () => {
+    const response = await post({
+      entries: [open("Assets:Savings")],
+      dryRun: true,
+    });
+    const body = (await response.json()) as Record<string, any>;
+    expect(response.status).toBe(200);
+    expect(committed).toEqual([]);
+    expect(body.data.errors_before).toBe(0);
+    expect(body.data.errors_after).toBe(0);
+    expect(body.data.new_errors).toEqual([]);
+  });
+
+  // w31-routine/048: empty entries must be refused before reading Gitea or loading
+  // ledger errors, on both commit and dry-run paths.
+  it.each([false, true])(
+    "refuses empty entries with 400 without reading files or errors (dryRun: %s)",
+    async (dryRun) => {
+      const response = await post({ entries: [], dryRun });
+      const body = (await response.json()) as Record<string, any>;
+      expect(response.status).toBe(400);
+      expect(body.success).toBe(false);
+      expect(body.error).toBe("entries must contain at least one entry");
+      expect(fileReads).toBe(0);
+      expect(baselineReads).toBe(0);
+      expect(committed).toEqual([]);
+    },
+  );
+
+  // w31-routine/082: non-ASCII component starts rustledger cannot lex must be refused
+  // upfront with 400 before reading files or committing, even under dryRun or
+  // allowInvalid.
+  it.each([
+    { account: "Assets:Bank:épargne", dryRun: true, allowInvalid: false },
+    { account: "Assets:Bank:épargne", dryRun: false, allowInvalid: false },
+    { account: "Assets:Bank:😀", dryRun: false, allowInvalid: true },
+  ])(
+    "refuses non-ASCII invalid component start $account upfront (dryRun=$dryRun, allowInvalid=$allowInvalid)",
+    async ({ account, dryRun, allowInvalid }) => {
+      const response = await post({
+        entries: [open(account)],
+        dryRun,
+        allowInvalid,
+      });
+      const body = (await response.json()) as Record<string, any>;
+      expect(response.status).toBe(400);
+      expect(body.success).toBe(false);
+      expect(body.error).toBe(
+        `entry 0: account ${JSON.stringify(account)} is not a valid account`,
+      );
+      expect(fileReads).toBe(0);
+      expect(baselineReads).toBe(0);
+      expect(committed).toEqual([]);
+    },
+  );
+
+  // w31-routine/093: an unloaded routed target containing `[` cannot be added via an
+  // `include` line without being expanded as a glob pattern.
+  it.each([false, true])(
+    "refuses adding an include for an unloaded bracketed filename (dryRun=%s)",
+    async (dryRun) => {
+      extraFiles["txns/q[1].bean"] = "";
+      unloadedPaths.add("txns/q[1].bean");
+      const response = await post({
+        entries: [{ ...open("Assets:Savings"), filename: "txns/q[1].bean" }],
+        dryRun,
+      });
+      const body = (await response.json()) as Record<string, any>;
+      expect(response.status).toBe(400);
+      expect(body.success).toBe(false);
+      expect(body.error).toMatch(/filename.*glob metacharacter/);
+      expect(committed).toEqual([]);
+    },
+  );
+
+  // w31-routine/116: a routed entry adds its file's include after main.bean's last
+  // include, so every main.bean line below sits one lower in the text the
+  // check reads. The refusal and the preview name the line the reader has; a
+  // forced commit names the line after the write.
+  describe("an include line routed in above a new error", () => {
+    const ASSERTION = "2026-12-31 balance Assets:Savings 5.00 USD";
+    const routedOpen = (flags: Record<string, boolean> = {}) =>
+      post({
+        entries: [{ ...open("Assets:Savings"), filename: "txns/2026.bean" }],
+        ...flags,
+      });
+
+    beforeEach(() => {
+      mainContent = `include "prior.bean"\n${DEFAULT_MAIN}${ASSERTION}\n`;
+      extraFiles["txns/2026.bean"] = "";
+      unloadedPaths.add("txns/2026.bean");
+    });
+    const current = () => mainContent.split("\n").indexOf(ASSERTION) + 1;
+    const failed = (lineno: number) => ({
+      message:
+        "Balance failed for Assets:Savings: expected 5.00 USD, got 0 USD",
+      source: { filename: "main.bean", lineno },
+    });
+
+    it.each([false, true])(
+      "is refused at its current line (dryRun: %s)",
+      async (dryRun) => {
+        const response = await routedOpen({ dryRun });
+        const body = (await response.json()) as Record<string, any>;
+        expect(response.status).toBe(400);
+        expect(body.details.detail).toBe(
+          `${failed(0).message} (main.bean:${current()})`,
+        );
+        expect(committed).toEqual([]);
+      },
+    );
+
+    it("is previewed at its current line", async () => {
+      const response = await routedOpen({ dryRun: true, allowInvalid: true });
+      const body = (await response.json()) as Record<string, any>;
+      expect(response.status).toBe(200);
+      expect(body.data.included_files).toEqual(["txns/2026.bean"]);
+      expect(body.data.new_errors).toEqual([failed(current())]);
+      expect(committed).toEqual([]);
+    });
+
+    it("is reported at the line after the write on a forced commit", async () => {
+      const response = await routedOpen({ allowInvalid: true });
+      const body = (await response.json()) as Record<string, any>;
+      expect(response.status).toBe(200);
+      const main = committed[0].files.find((file) => file.path === "main.bean");
+      const written = fromB64(main!.content).split("\n");
+      expect(written[1]).toBe('include "txns/2026.bean"');
+      expect(body.data.new_errors).toEqual([
+        failed(written.indexOf(ASSERTION) + 1),
+      ]);
+      expect(written.indexOf(ASSERTION) + 1).toBe(current() + 1);
+    });
+  });
+
+  // w31-routine/097: an auto-routed bulk entry adding an include to main.bean must not
+  // splice inside a multiline narration containing an `include ...` line.
+  it("appends a routed include outside a multiline string in main.bean", async () => {
+    const multilineMain = [
+      DEFAULT_MAIN.trimEnd(),
+      '2026-08-30 * "Landlord" "Monthly rent',
+      "include qa-sub.bean",
+      'end of memo"',
+      "  Expenses:Food  1.00 USD",
+      "  Assets:Cash",
+      "",
+    ].join("\n");
+    mainContent = multilineMain;
+    extraFiles["txns/2026.bean"] = "";
+    unloadedPaths.add("txns/2026.bean");
+
+    const response = await post({
+      entries: [{ ...open("Assets:Savings"), filename: "txns/2026.bean" }],
+    });
+    expect(response.status).toBe(200);
+    expect(committed).toHaveLength(1);
+    const mainCommit = committed[0].files.find(
+      (file) => file.path === "main.bean",
+    );
+    expect(fromB64(mainCommit!.content)).toBe(
+      `${multilineMain}include "txns/2026.bean"\n`,
+    );
+  });
+});

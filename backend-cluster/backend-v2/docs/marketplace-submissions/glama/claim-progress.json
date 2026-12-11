@@ -1,0 +1,143 @@
+{
+  "target": "Glama existing Beancount.io connector",
+  "observedAtUTC": "2026-10-25T07:27:41.741369Z",
+  "adminUrl": "https://glama.ai/mcp/connectors/io.beancount/beancount/admin",
+  "accountProfileComplete": true,
+  "termsAccepted": true,
+  "connectorClaimVerified": true,
+  "dnsProofRecordName": "_glama-claim.beancount.io",
+  "dnsProofValue": "Published account-bound domain verification value; omitted here, with SHA-256 retained below.",
+  "dnsProofValueSHA256": "4eaff609b57f793da5c479c26525e0f3dd0af7d43f1a4eabc60d18db4ccacce3",
+  "dnsReadback": "Exact prepared value matches Cloudflare API, authoritative ajay.ns.cloudflare.com and public recursive1.1.1.1; value SHA-256 retained above.",
+  "httpProofStatus": 404,
+  "dnsProviderEntry": "https://dash.cloudflare.com/login",
+  "currentGate": "Original after-a-day health recheck completed under w2/088; existing native accounting proof retained. No setup/health-day approval or wait remains.",
+  "testProfileConfigured": true,
+  "health": "Healthy, ownership verified,44tools. Public historical uptime6.1%over21days; a new scheduled successful check follows the first success by24h19m42s.",
+  "nextAction": "Health follow-up w2/088 and Glama metadata/native work w6/m8/t003/t009 are archived. Retain DNS proof and private read-only monitor; assess renewal by2026-11-20UTC or actual failure. Smithery remains separate.",
+  "limit": "Only the latest ten records are exposed on the inspected Test Profile UI; earlier recorded cohorts and the first successful check are retained in claim-progress.json. This is the original after-a-day health follow-up, not an exhaustive export, continuous availability proof or a24-hour100%uptime SLA. No unseen check is marked successful.",
+  "history": [
+    {
+      "observedAtUTC": "2026-10-24T00:53:46Z",
+      "connectorClaimVerified": false,
+      "dnsReadback": "Current public TXT query returns no value",
+      "currentGate": "Existing saved Google identity requires normal Cloudflare sign-in; its newly displayed subscription/privacy/cookie agreement awaits a concrete action-time decision, or the publisher adds the prepared TXT record."
+    },
+    {
+      "observedAtUTC": "2026-10-24T06:21:30Z",
+      "connectorClaimVerified": true,
+      "currentGate": "Domain ownership is verified. The private Test Profile still needs dedicated synthetic-only authentication and a full healthy day.",
+      "testProfileConfigured": false,
+      "health": "Unhealthy;0.0% over 20 days at this observation. Private test history confirms unauthenticated HTTP401.",
+      "testProfileAuthenticationType": "OAuth 2.0 selected through the actual admin UI",
+      "testProfileAuthenticated": false,
+      "testProfileState": "Not Authenticated; the automatic connection test returns HTTP401. No OAuth grant, API key or ledger credential has been supplied to Glama."
+    },
+    {
+      "observedAtUTC": "2026-10-24T07:05:54Z",
+      "health": "Healthy; public connector exposes 44 tools. Historical uptime is 0.1% over 20 days, not a full successful day.",
+      "currentGate": "Authenticated monitoring now succeeds. Observe a full healthy day starting at 2026-10-24T07:01:01Z; original native accounting journey remains separate."
+    },
+    {
+      "observedAtUTC": "2026-10-24T19:56:22Z",
+      "health": "Healthy; public connector retains44tools. Historical uptime is3.2% over20days; full healthy day not yet observed.",
+      "currentGate": "Authenticated monitoring now succeeds. Observe a full healthy day starting at 2026-10-24T07:01:01Z; original native accounting journey remains separate.",
+      "latestMonitoringObservation": {
+        "observedAtUTC": "2026-10-24T19:56:22Z",
+        "latestCheckAtUTC": "2026-10-24T19:53:19Z",
+        "latestDurationMs": 1197,
+        "recentDisplayedChecks": 10,
+        "allRecentDisplayedChecksHealthy": true,
+        "oldestDisplayedCheckAtUTC": "2026-10-24T14:19:00Z",
+        "oldestDisplayedCheckPrecision": "minute",
+        "historicalUptimePercent": 3.2,
+        "historicalWindowDays": 20,
+        "fullHealthyDayObserved": false,
+        "limit": "Only the ten displayed recent history entries were inspected; the complete earlier interval is not inferred from this page."
+      },
+      "fullHealthyDayObserved": false
+    }
+  ],
+  "claimResult": "The actual existing connector displays Ownership verified and exposes its Admin/Test Profile controls.",
+  "dnsProofPublished": true,
+  "dnsSetupMethod": "Existing authenticated Cloudflare cf CLI 0.15.0; no additional browser login or agreement acceptance.",
+  "dnsCreatedAtUTC": "2026-10-24T06:11:16.775195Z",
+  "dnsRecordType": "TXT",
+  "dnsTTL": 1,
+  "dnsRecordCount": 1,
+  "dnsProofRetention": "Keep published; Glama rechecks domain verification daily.",
+  "testProfileAuthenticationType": "API Key with Bearer Authentication; saved in Glama private Test Profile",
+  "testProfileAuthenticated": true,
+  "testProfileState": "API Key Configured survives reload. Native connection test succeeds in 1348ms; first-party token metadata confirms use at the same time.",
+  "testProfileSupportedTypes": [
+    "OAuth 2.0",
+    "API Key"
+  ],
+  "oauthRequestedScopes": [
+    "openid",
+    "offline_access",
+    "ledger.read",
+    "ledger.write",
+    "ledger.admin"
+  ],
+  "firstHealthyCheckAtUTC": "2026-10-24T07:01:01Z",
+  "firstHealthyCheckDurationMs": 1348,
+  "fullHealthyDayEarliestRecheckAtUTC": "2026-10-25T07:01:01Z",
+  "fullHealthyDayObserved": true,
+  "publicToolCount": 44,
+  "testProfilePersistenceVerified": true,
+  "monitoringCredential": {
+    "name": "glama-mcp-health-readonly",
+    "account": "Dedicated QA account verified against local QA identity configuration",
+    "scopes": [
+      "ledger.read"
+    ],
+    "ledgerRestriction": "Dedicated synthetic mcp-agent-eval ledger only",
+    "expiresDateUTC": "2026-11-23",
+    "expiryPolicy": "End of selected UTC date",
+    "renewBeforeDateUTC": "2026-11-23",
+    "storage": "Glama private Test Profile; plaintext omitted from public files and cleared from browser automation memory after persistence verification",
+    "retained": true,
+    "assessmentDueDateUTC": "2026-11-20",
+    "renewalOwner": "Repository worker through w2/088 and w6/m8/t003 / existing connector maintenance"
+  },
+  "latestMonitoringObservation": {
+    "observedAtUTC": "2026-10-25T07:27:41.741369Z",
+    "latestCheckAtUTC": "2026-10-25T07:20:43.866904Z",
+    "latestDurationMs": 1252,
+    "recentDisplayedChecks": 10,
+    "allRecentDisplayedChecksHealthy": true,
+    "historicalUptimePercent": 6.1,
+    "historicalWindowDays": 21,
+    "fullDayFollowUpComplete": true,
+    "historyExhaustive": false,
+    "evidence": "health-followup-20261025.json"
+  },
+  "monitoringCredentialMetadataRecheck": {
+    "observedAtUTC": "2026-10-25T01:58:28Z",
+    "source": "https://beancount.io/settings/api-keys",
+    "state": "Active",
+    "scopes": [
+      "ledger.read"
+    ],
+    "ledgerRestriction": "Same dedicated synthetic QA ledger",
+    "expiresAtUTCEndOfDate": "2026-11-23",
+    "localDisplay": "Nov23,2026,15:59PST; minute precision",
+    "lastUsedAtUTC": "2026-10-25T01:53Z",
+    "lastUsedPrecision": "minute; actual UI Oct24,18:53PDT",
+    "limit": "Metadata use is not a new Glama health outcome or a full healthy-day observation."
+  },
+  "monitoringCredentialRenewalPlan": {
+    "assessmentDueDateUTC": "2026-11-20",
+    "earlierTrigger": "Actual scheduled-monitor access failure",
+    "owner": "Worker / existing Glama listing and monitor maintenance; w6/045 retains the assessed dates/private route.",
+    "issuerSettingsURL": "https://beancount.io/settings/api-keys",
+    "privateUpdateURL": "https://glama.ai/mcp/connectors/io.beancount/beancount/admin/test-profile",
+    "supportedUI": "Existing API Key / Bearer Authentication Test Profile; replace private value only when renewal is needed, save and verify its actual test/history plus persistence",
+    "condition": "If monitoring still needs access beyond end2026-11-23UTC, renew before expiry within the same synthetic-ledger/ledger.read-only boundary. If not needed, allow natural expiry. Keep the daily DNS ownership proof.",
+    "verification": "Saved key metadata/pin/scope/expiry; actual private profile check and later scheduled result. A new failed check restarts the full healthy-day condition after repair.",
+    "performedThisChange": "Coordination and read-only metadata; no new key, rotation, grant revocation or automation."
+  },
+  "fullDayFollowUpObserved": true,
+  "fullHealthyDayObservationMeaning": "Original after-a-day follow-up: first and current scheduled success are more than24hours apart, current public status is Healthy and all ten displayed recent checks succeed. The historyBoundary explicitly excludes a claim about every unseen check or100%continuous uptime."
+}

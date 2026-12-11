@@ -1,0 +1,59 @@
+name: CI (cli)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "cli/**"
+      # The CLI gate checks its pinned snapshot against this backend contract.
+      - "backend-cluster/backend-v2/docs/openapi/v1.json"
+      - ".github/workflows/ci-cli.yml"
+      - ".github/workflows/cli-install.yml"
+      - ".github/workflows/release-cli.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "cli/**"
+      - "backend-cluster/backend-v2/docs/openapi/v1.json"
+      - ".github/workflows/ci-cli.yml"
+      - ".github/workflows/cli-install.yml"
+      - ".github/workflows/release-cli.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  cli:
+    name: cli
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: cli
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: cli/uv.lock
+      - name: Install dependencies
+        run: uv sync --all-groups --locked
+      - name: Run all checks
+        run: make check-all
+
+      - name: Build installation artifacts
+        run: make release-artifacts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-install
+          path: |
+            cli/dist/*.whl
+            cli/dist/*.tar.gz
+
+  installation:
+    needs: cli
+    uses: ./.github/workflows/cli-install.yml
+    with:
+      artifact: cli-install
+    permissions:
+      contents: read

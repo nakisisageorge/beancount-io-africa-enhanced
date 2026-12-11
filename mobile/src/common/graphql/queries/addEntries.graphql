@@ -1,0 +1,14 @@
+mutation addEntries(
+  $entriesInput: [EntryInput!]!
+  $ledgerId: String
+  $requestId: String
+) {
+  addEntries(
+    entriesInput: $entriesInput
+    ledgerId: $ledgerId
+    requestId: $requestId
+  ) {
+    data
+    success
+  }
+}

@@ -1,0 +1,738 @@
+import fs from "fs";
+import path from "path";
+import { BadUserInputError } from "@/shared/errors";
+import {
+  assertDashedEntryDate,
+  assertEntryTokens,
+  assertNoControlCharacters,
+  assertNoNewControlCharacters,
+  assertSingleEntryText,
+  isSingleDirective,
+} from "@/features/ledger/utils/entry-tokens";
+
+const txn = (item: Record<string, unknown>) => ({ type: "transaction", item });
+
+describe("assertEntryTokens", () => {
+  it.each([
+    "Assets:Cash",
+    "Assets:Bank:Checking-2",
+    "Assets:Café",
+    "Assets:Bank:Épargne",
+    "Assets:Bank:Café",
+    "Assets:Bank:日本",
+    "Assets:Bank:ǅ",
+    "Épargne:Bank",
+    // w31-routine/252: a non-Latin name loads one part below the first, or after a
+    // capital or a digit in the first, as stock Beancount reads it.
+    "Expenses:Food:食物",
+    "Expenses:Ölkosten",
+    "Expenses:Еда",
+    "Expenses:1食物",
+    "Expenses:F食物",
+    "Liabilities:CreditCard:2026",
+    "Assets:Bank:1",
+    "Assets:Bank:A١",
+    "Assets:Bank:Foo—Bar",
+    // w21/649: ZWNJ and ZWJ, as Persian and Indic words carry them.
+    "Assets:Bank:خانه\u200cها",
+    "Assets:Bank:क्\u200dष",
+  ])("accepts account %p", (account) => {
+    expect(() =>
+      assertEntryTokens([
+        { type: "close", item: { date: "2026-01-01", account } },
+      ]),
+    ).not.toThrow();
+  });
+
+  it.each([
+    "Assets",
+    "assets:Cash",
+    "Assets:Cash Box",
+    "Assets:Cash\u00a0Box",
+    "Assets:Cash\u2028x",
+    "Assets:Ca;sh",
+    'Assets:Ca"sh',
+    // Other format characters stay refused (w21/649): ZWSP, LRM, word joiner.
+    "Assets:Bank:خانه\u200bها",
+    "Assets:Bank:خانه\u200eها",
+    "Assets:Bank:خانه\u2060ها",
+    // w31-routine/082: non-ASCII component starts rustledger cannot lex intact
+    // (Ll, Sc, So, Pd, Ps, Cf ZWNJ/ZWJ at start, Lm, Nl, No, Mn, non-ASCII Nd).
+    "Assets:Bank:épargne",
+    "Assets:épargne",
+    "épargne:Bank",
+    "Assets:Bank:€",
+    "Assets:Bank:😀",
+    "Assets:Bank:—",
+    "Assets:Bank:「Foo」",
+    "Assets:Bank:\u200cFoo",
+    "Assets:Bank:\u200dFoo",
+    "Assets:Bank:ʰ",
+    "Assets:Bank:Ⅱ",
+    "Assets:Bank:²",
+    "Assets:Bank:\u0301Foo",
+    "Assets:Bank:١",
+    "Assets:١",
+    "1Assets:Bank",
+    "١:Bank",
+    "€:Bank",
+    "😀:Bank",
+  ])("refuses account %p", (account) => {
+    const call = () =>
+      assertEntryTokens([
+        { type: "open", item: { date: "2026-11-24", account } },
+      ]);
+    expect(call).toThrow(BadUserInputError);
+    expect(call).toThrow(
+      `entry 0: account ${JSON.stringify(account)} is not a valid account`,
+    );
+  });
+
+  // w31-routine/252: the engine reads these, and stock Beancount, and so the hosted
+  // check since w31-routine/251, reports each line that writes one. The structured
+  // write refuses them up front, on every field an account stands in, saying
+  // why, instead of previewing an invalid line.
+  it.each([
+    ["Expenses:食物", "first part"],
+    ["Expenses:식비", "first part"],
+    ["Expenses:אוכל", "first part"],
+    ["Expenses:ǅx", "first part"],
+    ["Assets:日本:Bank", "first part"],
+    ["资产:现金", "root"],
+    ["ǅ:Bank", "root"],
+    ["Assets\u200cX:Bank", "root"],
+  ])("refuses %p, which stock Beancount reports (%s)", (account, part) => {
+    const why =
+      part === "root"
+        ? "since a root is an uppercase letter followed by letters, digits or hyphens"
+        : "since the part after the root must start with an uppercase letter or a digit 0–9; a later part may also start with a caseless letter, as in Expenses:Food:食物";
+    for (const [row, field] of [
+      [{ type: "open", item: { date: "2026-11-24", account } }, "account"],
+      [
+        txn({
+          postings: [{ account: "Assets:Cash" }, { account }],
+        }),
+        "postings[1].account",
+      ],
+      [
+        {
+          type: "pad",
+          item: { account: "Assets:Cash", sourceAccount: account },
+        },
+        "sourceAccount",
+      ],
+      [
+        {
+          type: "custom",
+          item: {
+            type: "budget",
+            values: [{ kind: "account", value: account }],
+          },
+        },
+        "account",
+      ],
+    ] as const) {
+      expect(() => assertEntryTokens([row])).toThrow(
+        new BadUserInputError(
+          `entry 0: ${field} ${JSON.stringify(account)} is not a valid account: stock Beancount reports it as an invalid account name, ${why}`,
+          field,
+        ),
+      );
+    }
+  });
+
+  // w21/652: any capital letter, not only P, S, T, C, U, R and M.
+  it.each(["*", "!", "txn", "P", "A", "Z"])(
+    "accepts transaction flag %p",
+    (flag) => {
+      expect(() => assertEntryTokens([txn({ flag })])).not.toThrow();
+    },
+  );
+
+  it.each(["A", "Z", "!"])("accepts posting flag %p", (flag) => {
+    expect(() =>
+      assertEntryTokens([
+        txn({ postings: [{ account: "Assets:Cash", flag }] }),
+      ]),
+    ).not.toThrow();
+  });
+
+  // w21/653: a quoted flag is not Beancount syntax; the entry dropped.
+  it.each(["**", "x", "* ", "txn\n", "'X"])(
+    "refuses transaction flag %p",
+    (flag) => {
+      expect(() => assertEntryTokens([txn({ flag })])).toThrow(
+        /transaction flag/,
+      );
+    },
+  );
+
+  it.each([
+    ["USD", true],
+    ["V", true],
+    ["BRK.B", true],
+    ["usd", false],
+    ["US D", false],
+    ["USD-", false],
+    // w21/651: futures, as both engines read them as written.
+    ["/ESZ24", true],
+    ["/NQH21_QNEG21C13100", true],
+    ["/6.3", false],
+    ["/E_", false],
+    // Valid Beancount, but rustledger reads `1 /6E` as 1/6 of `E`.
+    ["/6E", false],
+    ["/", false],
+    // w31-routine/378: Beancount 3's lexer has no length cap, and neither does the
+    // engine; 24 characters was Beancount 2's.
+    ["A".repeat(24), true],
+    ["A".repeat(25), true],
+    ["QA20261205RLONGCURRENCYTOKEN", true],
+    ["ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789ABCD", true],
+    ["/QAESZ26", true],
+    [`/${"A".repeat(39)}`, true],
+    [`${"A".repeat(39)}-`, false],
+    [`/6${"A".repeat(30)}`, false],
+  ])("currency %p is accepted: %p", (currency, ok) => {
+    const call = () =>
+      assertEntryTokens([
+        { type: "commodity", item: { date: "2026-01-01", currency } },
+      ]);
+    if (ok) expect(call).not.toThrow();
+    else expect(call).toThrow(/is not a valid currency/);
+  });
+
+  // w31-routine/378: a price, a commodity and a sale in a currency longer than 24
+  // characters or a futures contract were refused, though `appendLedgerText`
+  // wrote the same directives clean.
+  it.each(["QA20261205RLONGCURRENCYTOKEN", "/QAESZ26"])(
+    "accepts a price, a commodity, an open and a sale at cost in %p",
+    (currency) => {
+      expect(() =>
+        assertEntryTokens([
+          { type: "commodity", item: { date: "2026-08-25", currency } },
+          {
+            type: "open",
+            item: {
+              date: "2026-08-25",
+              account: "Assets:Broker",
+              currencies: [currency, "USD"],
+            },
+          },
+          {
+            type: "price",
+            item: {
+              date: "2026-08-26",
+              currency,
+              amount: { number: "2.60", currency: "USD" },
+            },
+          },
+          txn({
+            date: "2026-08-27",
+            postings: [
+              {
+                account: "Assets:Broker",
+                units: { number: "-1", currency },
+                cost: { number: "2.00", currency: "USD" },
+                price: { number: "2.60", currency: "USD" },
+              },
+              { account: "Assets:Cash" },
+            ],
+          }),
+          {
+            type: "balance",
+            item: {
+              date: "2026-08-28",
+              account: "Assets:Broker",
+              amount: { number: "2", currency },
+            },
+          },
+        ]),
+      ).not.toThrow();
+    },
+  );
+
+  // w31-routine/290: a structured write renders each of these fields unquoted into
+  // the directive's header, so none may carry a second keyword or date there
+  // (`2026-01-01 open open Assets:Bank`, `2026-01-01 2026-01-01 open …`):
+  // each is checked as one token before anything is written.
+  it.each<[string, Record<string, unknown>, string]>([
+    ["open", { date: "2026-01-01 2026-01-01", account: "Assets:Bank" }, "date"],
+    ["open", { date: "2026-01-01 open", account: "Assets:Bank" }, "date"],
+    ["open", { date: "2026-01-01", account: "open Assets:Bank" }, "account"],
+    ["open", { date: "2026-01-01", account: "openAssets:Bank" }, "account"],
+    ["close", { date: "2026-01-01", account: "close Assets:Bank" }, "account"],
+    [
+      "balance",
+      { date: "2026-01-01", account: "balance Assets:Bank" },
+      "account",
+    ],
+    ["note", { date: "2026-01-01", account: "note Assets:Bank" }, "account"],
+    [
+      "pad",
+      {
+        date: "2026-01-01",
+        account: "Assets:Bank",
+        sourceAccount: "pad Equity:Open",
+      },
+      "sourceAccount",
+    ],
+    [
+      "commodity",
+      { date: "2026-01-01", currency: "commodity EUR" },
+      "currency",
+    ],
+    ["price", { date: "2026-01-01", currency: "price EUR" }, "currency"],
+  ])(
+    "refuses a %s whose header would hold a second keyword or date: %j",
+    (type, item, field) => {
+      expect(() => assertEntryTokens([{ type, item }])).toThrow(
+        new RegExp(`^entry 0: ${field} .* is not a valid`, "u"),
+      );
+    },
+  );
+
+  // w21/653: both engines' lexers read tags and links as ASCII only.
+  it.each(["trip-2026", "inv/2026.03", "a_b"])(
+    "accepts tag and link %p",
+    (tag) => {
+      expect(() =>
+        assertEntryTokens([txn({ tags: [tag], links: [tag] })]),
+      ).not.toThrow();
+    },
+  );
+
+  it.each(["café", "旅行", "a b", "a#b"])("refuses tag and link %p", (tag) => {
+    expect(() => assertEntryTokens([txn({ tags: [tag] })])).toThrow(
+      `entry 0: tags[0] ${JSON.stringify(tag)} is not a valid tag`,
+    );
+    expect(() => assertEntryTokens([txn({ links: [tag] })])).toThrow(
+      /is not a valid link/,
+    );
+  });
+
+  // w21/650 refused `%`, which rustledger read as a comment; the parse now
+  // hands the engine a stand-in and reads `%` back (w31-routine/192).
+  it("accepts a % posting or transaction flag, as Beancount does", () => {
+    expect(() =>
+      assertEntryTokens([
+        txn({ flag: "%", postings: [{ account: "Assets:Cash", flag: "%" }] }),
+      ]),
+    ).not.toThrow();
+  });
+
+  it("refuses a quoted posting flag", () => {
+    expect(() =>
+      assertEntryTokens([
+        txn({
+          postings: [{ account: "Assets:Cash", flag: "'X" }],
+        }),
+      ]),
+    ).toThrow('entry 0: postings[0].flag "\'X" is not a valid flag');
+  });
+
+  it("refuses a non-string token rather than rendering it", () => {
+    expect(() => assertEntryTokens([txn({ tags: [42] })])).toThrow(
+      "entry 0: tags[0] 42 is not a valid tag",
+    );
+  });
+
+  it("names the custom value that is not an account", () => {
+    expect(() =>
+      assertEntryTokens([
+        {
+          type: "custom",
+          item: {
+            date: "2026-01-01",
+            type: "autopay",
+            values: [{ kind: "account", value: "Expenses:Food\n2026-01-01 *" }],
+          },
+        },
+      ]),
+    ).toThrow(/entry 0: values\[0\]\.value/);
+  });
+
+  // w1/217: these went unchecked, and the commit was refused only as a parse
+  // error, with a hint offering `allowInvalid` to write the unparseable text.
+  it.each([
+    ["postings[0].meta.Bad", txn({ postings: [{ meta: { Bad: "x" } }] })],
+    [
+      "postings[0].cost.currency",
+      txn({ postings: [{ cost: { number: "1", currency: "usd" } }] }),
+    ],
+    [
+      "postings[0].totalPrice.currency",
+      txn({ postings: [{ totalPrice: { number: "1", currency: "usd" } }] }),
+    ],
+    [
+      "sourceAccount",
+      {
+        type: "pad",
+        item: {
+          date: "2026-01-01",
+          account: "Assets:Cash",
+          sourceAccount: "equity:bad",
+        },
+      },
+    ],
+  ])("refuses an invalid %s, naming it", (field, row) => {
+    expect(() => assertEntryTokens([row])).toThrow(
+      new RegExp(`^entry 0: ${field.replace(/[[\].]/g, "\\$&")} "`),
+    );
+  });
+
+  it("accepts posting meta, cost, total price and a pad source account", () => {
+    expect(() =>
+      assertEntryTokens([
+        txn({
+          postings: [
+            {
+              account: "Assets:Broker",
+              units: { number: "1", currency: "ITOT" },
+              cost: { number: "90", currency: "USD" },
+              meta: { "lot-id": "a1" },
+            },
+            {
+              account: "Assets:Cash",
+              units: { number: "-1", currency: "ITOT" },
+              totalPrice: { number: "95", currency: "USD" },
+            },
+          ],
+        }),
+        {
+          type: "pad",
+          item: {
+            date: "2026-01-01",
+            account: "Assets:Cash",
+            sourceAccount: "Equity:Opening-Balances",
+          },
+        },
+      ]),
+    ).not.toThrow();
+  });
+
+  // w1/217: the renderer hides location keys, so these wrote no metadata line
+  // and reported success.
+  it.each([
+    ["meta.filename", txn({ meta: { filename: "receipt.pdf" } })],
+    ["meta.lineno", txn({ meta: { lineno: "7" } })],
+    [
+      "postings[0].meta.filename",
+      txn({ postings: [{ meta: { filename: "receipt.pdf" } }] }),
+    ],
+  ])("refuses the parser's reserved key %s", (field, row) => {
+    expect(() => assertEntryTokens([row])).toThrow(
+      `entry 0: ${field} "${field.split(".").at(-1)}" is not a valid metadata key: it is reserved by the parser`,
+    );
+  });
+
+  // w23-routine/237: the lexer's key is `[a-z][A-Za-z0-9_-]+`, so a lone `k:` is an
+  // `Invalid token`. It used to pass this guard and fail after the write as an
+  // unnamed parse error citing a line of the would-be file; now it is refused
+  // up front, by field, with the reason.
+  it.each([
+    ["meta.k", txn({ meta: { k: "v" } })],
+    ["postings[0].meta.k", txn({ postings: [{ meta: { k: "v" } }] })],
+    [
+      "meta.k",
+      {
+        type: "open",
+        item: { date: "2026-01-01", account: "Assets:Cash", meta: { k: "v" } },
+      },
+    ],
+  ])("refuses the one-character key %s, saying why", (field, row) => {
+    expect(() => assertEntryTokens([row])).toThrow(
+      `entry 0: ${field} "k" is not a valid metadata key: a metadata key needs at least two characters`,
+    );
+  });
+
+  it("keeps two-character keys valid and gives a lone capital no length hint", () => {
+    expect(() =>
+      assertEntryTokens([txn({ meta: { kk: "v", n1: "x", "a-": "y" } })]),
+    ).not.toThrow();
+    let message = "";
+    try {
+      assertEntryTokens([txn({ meta: { K: "v" } })]);
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toBe('entry 0: meta.K "K" is not a valid metadata key');
+  });
+
+  // w23-routine/m43: a directive's own metadata keys are held to the same rule.
+  it.each([
+    ["open", { account: "Assets:Cash" }],
+    ["close", { account: "Assets:Cash" }],
+    ["commodity", { currency: "AAPL" }],
+    ["price", { currency: "AAPL", amount: { number: "1", currency: "USD" } }],
+    [
+      "balance",
+      { account: "Assets:Cash", amount: { number: "1", currency: "USD" } },
+    ],
+    ["note", { account: "Assets:Cash", comment: "x" }],
+    ["event", { type: "location", description: "Paris" }],
+    ["document", { account: "Assets:Cash", filename: "a.pdf" }],
+    [
+      "pad",
+      { account: "Assets:Cash", sourceAccount: "Equity:Opening-Balances" },
+    ],
+  ])("checks the metadata keys of a %s directive", (type, item) => {
+    const row = (meta: Record<string, string>) => ({
+      type,
+      item: { date: "2026-01-01", ...item, meta },
+    });
+    expect(() => assertEntryTokens([row({ source: "bank" })])).not.toThrow();
+    expect(() => assertEntryTokens([row({ filename: "a.pdf" })])).toThrow(
+      'entry 0: meta.filename "filename" is not a valid metadata key: it is reserved by the parser',
+    );
+    expect(() => assertEntryTokens([row({ "bad key": "x" })])).toThrow(
+      /meta\.bad key/,
+    );
+  });
+
+  it("still accepts keys that only start with a reserved name", () => {
+    expect(() =>
+      assertEntryTokens([txn({ meta: { filenames: "a", "lineno-2": "b" } })]),
+    ).not.toThrow();
+  });
+
+  // w1/217 addendum: a budget reaches the ledger as `custom "budget"`, so the
+  // refusal named `values[0].value`, a path the caller never sent.
+  it.each([
+    [
+      "account",
+      [
+        { kind: "account", value: "Expenses" },
+        { kind: "text", value: "monthly" },
+        { kind: "amount", number: "100", currency: "USD" },
+      ],
+    ],
+    [
+      "amount.currency",
+      [
+        { kind: "account", value: "Expenses:Food" },
+        { kind: "text", value: "monthly" },
+        { kind: "amount", number: "100", currency: "usd" },
+      ],
+    ],
+  ])("names a budget's %s as the caller sent it", (field, values) => {
+    expect(() =>
+      assertEntryTokens([
+        {
+          type: "custom",
+          item: { date: "2026-01-01", type: "budget", values },
+        },
+      ]),
+    ).toThrow(new RegExp(`^entry 0: ${field.replace(".", "\\.")} "`));
+  });
+});
+
+describe("isSingleDirective", () => {
+  it.each([
+    ['2026-01-01 * "a" "b"\n  Assets:Cash  1 USD\n  Equity:X\n\n', true],
+    // A string may span lines; its continuation is not a directive.
+    ['2026-01-01 * "two\n2026-01-02 lines"\n  Assets:Cash  1 USD\n', true],
+    ['2026-01-01 * "esc \\" quote"\n  a: "x ; y"\n', true],
+    ['2026-01-01 * "a"\n2026-01-01 note Assets:Cash "x"\n', false],
+    ['2026-01-01 * "a"\noption "title" "x"\n', false],
+    ["\n\n", false],
+  ])("%p is one directive: %p", (text, single) => {
+    expect(isSingleDirective(text)).toBe(single);
+  });
+});
+
+describe("assertSingleEntryText", () => {
+  it.each([
+    '2026-01-01 * "a"\n  Assets:Cash  1 USD\n  Equity:X',
+    '; why\n2026-01-01 * "a"\n  Assets:Cash  1 USD\n  Equity:X\n; after\n',
+    '2026-01-01 * "two\nlines"\n  Assets:Cash  1 USD\n  Equity:X',
+    "2026-01-01 open Assets:Cash USD",
+  ])("accepts %p", (text) => {
+    expect(() => assertSingleEntryText(text, "newContent")).not.toThrow();
+  });
+
+  it.each([
+    ['plugin "beancount.plugins.auto"', "`plugin` configures the ledger"],
+    ["2026-01-01 open A:B\n2026-01-02 open A:C", "newContent holds 2 entries"],
+    ["  indented only", "newContent holds no entry"],
+    // w21/814: an indented date is named, not called an empty entry.
+    ['  2026-01-01 * "a"', "newContent's date line is indented"],
+    [
+      '\t2026-01-01 * "a"\n\tAssets:Cash  1 USD',
+      "newContent's date line is indented",
+    ],
+    [
+      '    2026-01-01 * "a"\n      Assets:Cash  1 USD\n      Equity:X',
+      "newContent's date line is indented",
+    ],
+    ["; only a comment\n", "newContent holds no entry"],
+    ["Assets:Cash 1 USD", "newContent must be one dated directive"],
+    // w31-routine/110: an indented date the lexer reads is named too, not called an
+    // empty entry with advice to delete it.
+    ['  2026/08/25 * "a"', "newContent's date line is indented"],
+    ['\t2026-8-25 * "a"', "newContent's date line is indented"],
+  ])("refuses %p", (text, message) => {
+    expect(() => assertSingleEntryText(text, "newContent")).toThrow(message);
+  });
+
+  // w31-routine/110: the engine serves a slash-dated entry's slice as written
+  // (w31-routine/106), so it is one dated directive, not the indentation problem the
+  // clients reported it as.
+  it.each(["2026/08/25", "2026-8-25", "2026/8/25", "2026-08/25"])(
+    "reads %p as a dated directive",
+    (date) => {
+      expect(() =>
+        assertSingleEntryText(
+          `${date} * "Slash" "n"\n  Assets:Cash  -1.00 USD\n  Expenses:Food  1.00 USD`,
+          "newContent",
+        ),
+      ).not.toThrow();
+    },
+  );
+});
+
+// w31-routine/110: a date spelled another way the lexer reads was refused as "must be
+// one dated directive", with nothing saying the date spelling was the problem.
+describe("assertDashedEntryDate", () => {
+  it.each([
+    ["2026/08/25", "2026-08-25"],
+    ["2026-8-25", "2026-08-25"],
+    ["2026/8/25", "2026-08-25"],
+    ["2026-08/25", "2026-08-25"],
+    ["2026/8/5", "2026-08-05"],
+  ])("refuses %p, naming the rewrite to %p", (date, dashed) => {
+    expect(() =>
+      assertDashedEntryDate(
+        `; above\n${date} * "Slash" "n"\n  Assets:Cash  -1.00 USD\n  Expenses:Food  1.00 USD`,
+        "newContent",
+      ),
+    ).toThrow(
+      new BadUserInputError(
+        `newContent dates its entry ${date}; an entry edit takes YYYY-MM-DD: write ${date} as ${dashed}`,
+        "newContent",
+      ),
+    );
+  });
+
+  it("carries the field, as every single-entry refusal does", () => {
+    let caught: unknown;
+    try {
+      assertDashedEntryDate(
+        '2026/08/29 custom "budget" A:B "monthly" 1 USD',
+        "newContent",
+      );
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toMatchObject({
+      category: "BAD_USER_INPUT",
+      metadata: { field: "newContent" },
+    });
+  });
+
+  it.each([
+    '2026-08-25 * "Dashed"\n  Assets:Cash  -1.00 USD\n  Expenses:Food  1.00 USD',
+    '2026-08-25 * "Says 2026/08/25"\n  Assets:Cash  -1.00 USD\n  Expenses:Food  1.00 USD',
+    "; 2026/08/25 in a comment\n2026-08-25 open Assets:Cash",
+  ])("accepts %p", (text) => {
+    expect(() => assertDashedEntryDate(text, "newContent")).not.toThrow();
+  });
+});
+
+// w21/680: a NUL in a payee was committed, and the loader then refused the file.
+describe("assertNoControlCharacters", () => {
+  it.each(["\u0000", "\u0001", "\u001b", "\u007f", "\u000b"])(
+    "refuses %p in a text field, naming it",
+    (char) => {
+      expect(() =>
+        assertNoControlCharacters([txn({ narration: `a${char}b` })]),
+      ).toThrow(/entry 0: narration contains the control character U\+/);
+    },
+  );
+
+  it("finds one in the payee, a metadata value, a key or a nested value", () => {
+    expect(() =>
+      assertNoControlCharacters([txn({ payee: "x\u0000" })]),
+    ).toThrow("entry 0: payee contains");
+    expect(() =>
+      assertNoControlCharacters([txn({ meta: { receipt: "a\u0000" } })]),
+    ).toThrow("entry 0: meta.receipt contains");
+    expect(() =>
+      assertNoControlCharacters([
+        txn({ postings: [{ account: "A:B", comment: "\u0000" }] }),
+      ]),
+    ).toThrow("entry 0: postings[0].comment contains");
+  });
+
+  it("accepts tab, line breaks and ordinary Unicode", () => {
+    expect(() =>
+      assertNoControlCharacters([
+        txn({ narration: "lunch\twith\nthe team\r\n — café 咖啡 ‌" }),
+      ]),
+    ).not.toThrow();
+  });
+});
+
+describe("assertSingleEntryText and control characters", () => {
+  it("refuses a NUL in an edited slice", () => {
+    expect(() =>
+      assertSingleEntryText(
+        '2026-01-01 * "lun\u0000ch"\n  Assets:Cash  1 USD\n  Equity:X',
+        "newContent",
+      ),
+    ).toThrow("newContent contains the control character U+0000");
+  });
+});
+
+// w21/816: an entry imported with an ESC could never be edited: its own slice
+// came back refused for a character the editor cannot show.
+describe("a control character the entry already had", () => {
+  const esc = "\u001b";
+  const old = `2026-10-20 * "CARD 1234${esc}[0m"\n  Expenses:Food  4.00 USD\n  Assets:Cash`;
+  const edited = `${old.split("\n")[0]}\n  note: "lunch"\n${old.split("\n").slice(1).join("\n")}`;
+
+  it("is kept through a metadata-only edit", () => {
+    expect(() =>
+      assertNoNewControlCharacters(edited, "newContent", old),
+    ).not.toThrow();
+    expect(() =>
+      assertSingleEntryText(edited, "newContent", { controls: false }),
+    ).not.toThrow();
+  });
+
+  it("does not let in a new one", () => {
+    expect(() =>
+      assertNoNewControlCharacters(`${edited}\u0000`, "newContent", old),
+    ).toThrow("newContent contains the control character U+0000");
+    expect(() => assertNoNewControlCharacters(edited, "newContent")).toThrow(
+      "newContent contains the control character U+001B",
+    );
+    expect(() => assertSingleEntryText(edited, "newContent")).toThrow("U+001B");
+  });
+
+  it("is checked against the entry the update replaces", () => {
+    const service = fs
+      .readFileSync(
+        path.join(
+          __dirname,
+          "..",
+          "..",
+          "service",
+          "ledger-journal-service.ts",
+        ),
+        "utf8",
+      )
+      .replace(/\s+/g, "");
+    const update = service.slice(service.indexOf("asyncupdateSourceSlice("));
+    const early = update.indexOf(
+      'assertSingleEntryText(newContent,"newContent",{controls:false});',
+    );
+    const later = update.indexOf(
+      'assertNoNewControlCharacters(newContent,"newContent",found.slice);',
+    );
+    expect([early === -1, later === -1, early < later]).toEqual([
+      false,
+      false,
+      true,
+    ]);
+  });
+});

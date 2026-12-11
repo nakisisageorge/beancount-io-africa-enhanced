@@ -1,0 +1,53 @@
+export interface TranslationEntry {
+  message: string;
+  description: string;
+}
+
+const caIncomeStatement: Record<string, TranslationEntry> = {
+  "page.incomeStatement.expensesBreakdown": {
+    message: "Jerarquia de despeses",
+    description: "Tab label for expenses hierarchy section",
+  },
+  "page.incomeStatement.expensesDescription": {
+    message:
+      "Seguir les {ledgerName} despeses en diferents monedes al llarg del temps",
+    description: "Description for expenses chart",
+  },
+  "page.incomeStatement.incomeBreakdown": {
+    message: "Jerarquia d'ingressos",
+    description: "Tab label for income hierarchy section",
+  },
+  "page.incomeStatement.incomeDescription": {
+    message:
+      "Seguir els {ledgerName} ingressos en diferents monedes al llarg del temps",
+    description: "Description for income chart",
+  },
+  "page.incomeStatement.netProfitDescription": {
+    message:
+      "Seguir el {ledgerName} benefici net en diferents monedes al llarg del temps",
+    description: "Description for net profit chart",
+  },
+  "page.incomeStatement.noData": {
+    message:
+      "No s'han trobat dades del compte de resultats per a aquest llibre.",
+    description: "Empty state message for income statement",
+  },
+  "page.incomeStatement.selectChartMode": {
+    message: "Seleccionar mode de gràfic",
+    description: "Placeholder for chart mode select dropdown",
+  },
+  "page.incomeStatement.singleBars": {
+    message: "Barres individuals",
+    description: "Chart mode option for single bars",
+  },
+  "page.incomeStatement.stackedBars": {
+    message: "Barres apilades",
+    description: "Chart mode option for stacked bars",
+  },
+  "page.incomeStatement.totalNetProfitOverPeriod": {
+    message: "Benefici net total durant el període seleccionat",
+    description: "Description for net profit summary table",
+  },
+};
+
+export default caIncomeStatement;

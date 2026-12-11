@@ -1,0 +1,28 @@
+query IncomeStatement(
+  $ledgerId: String!
+  $time: String
+  $interval: String
+  $conversion: String
+) {
+  getLedgerIncomeStatement(
+    ledgerId: $ledgerId
+    time: $time
+    interval: $interval
+    conversion: $conversion
+  ) {
+    expensesData {
+      date
+      balance
+      accountBalances
+    }
+    incomeData {
+      date
+      balance
+      accountBalances
+    }
+    netProfitData {
+      date
+      balance
+    }
+  }
+}

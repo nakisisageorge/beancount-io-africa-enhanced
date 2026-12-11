@@ -1,0 +1,3804 @@
+"""Preview and apply bank-export entries — the accounting side of `bea import`.
+
+The frontend owns option parsing, remembered importer/CSV paths, and the human
+preview table. This module loads the ledger, runs a CSV mapper or configured
+Beangulp importer, deduplicates, validates, and optionally appends.
+"""
+
+from __future__ import annotations
+
+import copy
+import datetime
+import functools
+import hashlib
+import io
+import os
+import re
+import runpy
+import shlex
+import sys
+import unicodedata
+from collections import deque
+from collections.abc import Callable, Iterable, Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
+from decimal import Context, Decimal
+from pathlib import Path
+from typing import Any
+
+from bea_engine.ledger import write as ledger_write
+from bea_engine.ledger.prices import quote_refusal, reciprocal_agrees
+from bea_engine.ledger.text import (
+    BANK_ID_KEYS,
+    IMPORT_ID_KEYS,
+    OPENED_ACCOUNTS,
+    bea_command,
+    checked_operating_currencies,
+    folder_document_refusal,
+    ledger_roots,
+    new_account_format_problem,
+    reports_unused_accounts,
+    unified_file_diff,
+    unknown_root_message,
+)
+from bea_engine.ledger.writer import (
+    _SHORT_LOT_LABELS,
+    BATCH_SHORT_LABELS,
+    format_entry,
+    held_short_lots,
+    nfc_entry_accounts,
+    normalize_entry_strings,
+    with_inferred_parts,
+)
+from bea_engine.paths import expand_path
+from bea_engine.protocol import ConflictError, EngineError, LedgerError, PluginExited, UsageError, capturing
+from bea_engine.query import format_errors
+
+_IDENTITY_KINDS = {
+    "bank_id": "bank",
+    "fitid": "ofx",
+    "transaction_id": "bank",
+    "imported_id": "bank",
+}
+
+
+def _exited(exc: SystemExit, logs: io.StringIO) -> EngineError:
+    """An importer configuration that called `sys.exit`, as the importer failure it is.
+
+    A Beangulp ingest script reused as `--config` runs `Ingest(CONFIG)()`
+    when it is loaded, and Click exits. `SystemExit` is no `Exception`, so it
+    passed the importer guard, the engine answered nothing, and the frontend
+    said the engine "did not answer" and, for `--apply`, that the outcome was
+    unknown, though nothing had been written (w5/634).
+    """
+    status = "" if exc.code is None else f": {exc.code}"
+    return _with_output(
+        LedgerError(
+            f"Importer failed (SystemExit{status}): the configuration called sys.exit, as an unguarded "
+            'beangulp.Ingest(CONFIG)() does. Put that call under if __name__ == "__main__": to use the '
+            "script with --config.",
+            traceback=_traceback(exc),
+        ),
+        logs,
+    )
+
+
+def _method_exited(exc: SystemExit, method: str) -> LedgerError:
+    """An importer method that called `sys.exit`, named as the method it is.
+
+    The configuration's own `Ingest(CONFIG)()` hint was given for any exit,
+    though a method exiting has nothing to do with how the module runs (w5/852).
+    """
+    status = "" if exc.code is None else f" ({exc.code})"
+    return LedgerError(
+        f"Importer {method} called sys.exit{status}; an importer method must return its answer or raise an "
+        "exception, not exit.",
+        traceback=_traceback(exc),
+    )
+
+
+def _with_output(error: EngineError, logs: io.StringIO) -> EngineError:
+    """Attach what the importer printed before it failed to the failure.
+
+    The prints leading up to an exception are what an importer author needs to
+    find the bad row, and the capture that keeps them out of the envelope was
+    also the only copy: they reached neither stderr nor `--debug` (w5/143).
+    They travel as `result.importer_output`, the field a preview carries.
+    """
+    printed = logs.getvalue()
+    if printed and error.result is None:
+        error.result = {"importer_output": printed}
+    return error
+
+
+_METADATA_KEY = re.compile(r"[a-z][A-Za-z0-9_-]+")
+
+
+def _effective_id_keys(id_keys: list[str] | None, *, csv_id_mapped: bool = False) -> list[str]:
+    """Resolve `--id-key` values to metadata keys the CSV mapper actually writes.
+
+    CSV `id=` always lands in `bank_id` metadata. Agents often pass `--id-key id`
+    after naming the column that way; treat that alias as `bank_id` so bank-ID
+    dedupe stays on instead of falling back to content hashes.
+
+    The alias ignores case: a metadata key starts lowercase, so `ID` (the usual
+    header spelling) can name nothing else. And a mapping with `id=` keeps
+    `bank_id` whatever keys were typed, since that is the only key its rows
+    carry: a list without it would turn the mapped ids off (w5/254).
+
+    The default keys fold case the same way, so `FITID`, as OFX spells it,
+    is `fitid`. Any other key a metadata key cannot be — shorter than two
+    characters, or not starting lowercase — is refused: it would replace the
+    defaults with a key no entry carries and turn native-ID matching off (w5/469).
+    """
+    if not id_keys:
+        return list(BANK_ID_KEYS)
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for key in [*id_keys, *(["bank_id"] if csv_id_mapped else [])]:
+        folded = key.lower()
+        # Only a spelling that cannot be a key folds: `fitId` and `bank_ID` are
+        # keys a ledger may use, and folding them turned their matching off (w5/604).
+        if folded == "id":
+            mapped = "bank_id"
+        elif _METADATA_KEY.fullmatch(key) or folded not in BANK_ID_KEYS:
+            mapped = key
+        else:
+            mapped = folded
+        if not _METADATA_KEY.fullmatch(mapped):
+            raise UsageError(
+                f"--id-key {key!r} is not a metadata key; a key needs at least two characters, starts with a "
+                f"lowercase ASCII letter, and then holds ASCII letters, digits, '-' or '_', "
+                f"such as {', '.join(BANK_ID_KEYS)}."
+            )
+        if mapped not in seen:
+            seen.add(mapped)
+            resolved.append(mapped)
+    return resolved
+
+
+def _with_short_lots[**P, R](function: Callable[P, R]) -> Callable[P, R]:
+    """Run an import knowing nothing of its ledger until it is loaded, then forget what it learned.
+
+    Short-lot labels and opened accounts are both read from the ledger the
+    import loads; neither may leak into the next call in this process.
+    """
+
+    @functools.wraps(function)
+    def wrapped(*args: P.args, **kwargs: P.kwargs) -> R:
+        token = _SHORT_LOT_LABELS.set(lambda _date: frozenset())
+        opened = OPENED_ACCOUNTS.set(frozenset())
+        batch = BATCH_SHORT_LABELS.set(None)
+        signs = _HELD_SIGNS.set({})
+        try:
+            return function(*args, **kwargs)
+        finally:
+            _HELD_SIGNS.reset(signs)
+            BATCH_SHORT_LABELS.reset(batch)
+            OPENED_ACCOUNTS.reset(opened)
+            _SHORT_LOT_LABELS.reset(token)
+
+    return wrapped
+
+
+@_with_short_lots
+def answer(
+    file: Path,
+    source: Path,
+    *,
+    csv_mapping: str | None = None,
+    csv_account: str | None = None,
+    ofx: bool = False,
+    date_format: str | None = None,
+    delimiter: str | None = None,
+    encoding: str | None = None,
+    decimal: str | None = None,
+    skip: int = 0,
+    rules_file: Path | None = None,
+    default_account: str | None = None,
+    config: Path | None = None,
+    importer_name: str | None = None,
+    apply: bool = False,
+    duplicates: str = "review",
+    id_keys: list[str] | None = None,
+    into: Path | None = None,
+    allow_errors: bool = False,
+    config_source: str = "--config",
+    delimiter_source: str = "--delimiter",
+    time_per_row: bool = False,
+) -> dict[str, Any]:
+    """Extract, review, optionally write, and answer with the preview payload.
+
+    `duplicates` is `review`, `skip`, or `include`. Exact stable-ID matches are
+    always skipped. Nothing is written unless `--apply` is set and the preview
+    is free of conflicts / unresolved possible duplicates / validation errors.
+    """
+    from beancount.core.data import Balance, Close, Document, Open, Price, Transaction
+
+    from bea_engine import managed_load
+    from bea_engine.csv_mapper import (
+        CsvImporter,
+        parse_decimal,
+        parse_delimiter,
+        parse_encoding,
+        parse_mapping,
+    )
+    from bea_engine.ledger.reader import entry_generated, forget_source_lines, shared_locations
+    from bea_engine.ofx_importer import OfxImporter
+
+    if duplicates not in {"review", "skip", "include"}:
+        raise UsageError(f"--duplicates must be review, skip, or include; got {duplicates!r}.")
+    if csv_mapping is not None and config is not None:
+        raise UsageError("Pass --csv or --config, not both.")
+    if ofx and (csv_mapping is not None or config is not None):
+        raise UsageError("Pass only one of --csv, --config, or --ofx.")
+    # Refused before the ledger loads or the importer's extract() runs, which
+    # may have side effects of its own (w5/604).
+    _effective_id_keys(id_keys)
+
+    file = Path(os.path.abspath(file))
+    source = expand_path(source, "import source").resolve()
+    if not source.is_file():
+        raise UsageError(f"Export file not found: {source}")
+
+    source_bytes = source.read_bytes()
+    snapshot = ledger_write.LedgerSnapshot.capture(file)
+    target = ledger_write.destination(file, into)
+    original = snapshot.require_target(target, into=into)
+    existing, errors, options = managed_load.load_file(file, snapshot=snapshot)
+    # A positive cover keeps the label of the short lot it covers, in the rows
+    # an importer returns as well (w5/925).
+    _SHORT_LOT_LABELS.set(held_short_lots(existing))
+    BATCH_SHORT_LABELS.set(set())
+    # An account the ledger already opens stays usable by name even where its
+    # root is one the main file renamed and an include kept (w5/928).
+    OPENED_ACCOUNTS.set(
+        frozenset(unicodedata.normalize("NFC", entry.account) for entry in existing if isinstance(entry, Open))
+    )
+    # Appended rows cannot repair unreadable existing text. Refuse it before
+    # extracting rows or calling any ready, even under --allow-errors.
+    # An account staged under nounused can still be cleared by this import.
+    if any(ledger_write.is_syntax_error(error) for error in errors) or (
+        not allow_errors and not all(ledger_write.is_unused_open(error) for error in errors)
+    ):
+        raise ledger_write.preexisting_refusal(errors, format_errors(errors, file))
+
+    logs = io.StringIO()
+    notes: list[str] = []
+    roots = ledger_roots(options)
+    csv_mode = csv_mapping is not None
+    ofx_mode = ofx
+    nocode_mode = csv_mode or ofx_mode
+    skipped_blank = 0
+    skipped_pending = 0
+    csv_id_mapped = False
+    # The accounts the run names itself (`--account`, an explicit
+    # `--default-account`), which the frontend would remember as settings.
+    named_settings: list[str] = []
+    if csv_mode:
+        if csv_account is None or csv_mapping is None:
+            raise UsageError("--csv needs --account ACCOUNT, naming the account the export belongs to.")
+        mapping = parse_mapping(csv_mapping)
+        csv_id_mapped = mapping.column("id") is not None
+        csv_account, default_account, rules = _nocode_settings(
+            csv_account, default_account, rules_file, roots, named_settings
+        )
+        resolved_date_format = "%Y-%m-%d" if date_format is None else date_format
+        resolved_delimiter = parse_delimiter(delimiter) if delimiter is not None else None
+        resolved_encoding = parse_encoding(encoding) if encoding is not None else "utf-8"
+        resolved_decimal = parse_decimal(decimal) if decimal is not None else None
+        operating = options.get("operating_currency") or []
+        importer: Any = CsvImporter(
+            account=csv_account,
+            mapping=mapping,
+            date_format=resolved_date_format,
+            rules=rules,
+            default_account=default_account,
+            currency=_row_currency(existing, csv_account, options, checked="currency" not in mapping.columns),
+            known_currencies=_known_currencies(existing, operating),
+            source_open=csv_account in _open_currencies(existing, Open),
+            delimiter=resolved_delimiter,
+            encoding=resolved_encoding,
+            account_roots=roots,
+            forced_decimal_comma=(resolved_decimal == "comma") if resolved_decimal is not None else None,
+            skip=skip,
+            delimiter_source=delimiter_source,
+            ledger=file,
+            time_per_row=time_per_row,
+        )
+        preview_config = csv_mapping
+        account, entries = _extracted_rows(importer, source, existing, logs)
+        skipped_blank = importer.skipped_blank_rows
+        skipped_pending = len(importer.skipped_pending) + len(importer.skipped_unposted)
+        if importer.skipped_pending:
+            pending = "; ".join(importer.skipped_pending[:3]) + ("; …" if len(importer.skipped_pending) > 3 else "")
+            notes.append(
+                f"Left out {len(importer.skipped_pending)} pending row(s) ({pending}); import them from the "
+                "export they post in."
+            )
+        if importer.skipped_unposted:
+            # Declined or reverted charges never post: no export will bring them (w5/831).
+            unposted = "; ".join(importer.skipped_unposted[:3]) + ("; …" if len(importer.skipped_unposted) > 3 else "")
+            notes.append(
+                f"Left out {len(importer.skipped_unposted)} row(s) whose status says they never posted "
+                f"({unposted}): declined, failed or reverted charges have no amount to book."
+            )
+        if importer.pending_column is not None:
+            column, count = importer.pending_column
+            notes.append(
+                f"Column {column!r} marks {count} row(s) pending, and they are imported as they are: a pending "
+                f"charge that posts at another amount is then booked twice. Add status={column} to the --csv "
+                "mapping to leave pending rows out until they post."
+            )
+        if importer.constant_currency is not None:
+            notes.append(
+                f"currency={importer.constant_currency} names no column of {source.name}, so every row "
+                f"posts in {importer.constant_currency}."
+            )
+        if importer.ambiguous_dot_amounts is not None:
+            notes.append(importer.ambiguous_dot_amounts)
+        if importer.skipped_repeated_headers:
+            lines = "; ".join(str(line) for line in importer.skipped_repeated_headers[:3])
+            if len(importer.skipped_repeated_headers) > 3:
+                lines += "; …"
+            count = len(importer.skipped_repeated_headers)
+            notes.append(f"Skipped {count} repeated header line(s) ({lines}); they are page breaks, not data.")
+        if importer.rejected_categories:
+            examples = ", ".join(repr(name) for name in list(importer.rejected_categories)[:3])
+            count = sum(importer.rejected_categories.values())
+            notes.append(
+                f"{count} row(s) carry a category that is not an account name ({examples}); they post to "
+                f"{default_account} with flag '!'. Categorize them with --rules, or map a column of full "
+                "account names with --csv category=Column."
+            )
+        if importer.source_categories:
+            notes.append(
+                f"{importer.source_categories} row(s) carry the category {csv_account}, the account being imported, "
+                f"so they post to {default_account} with flag '!' instead of cancelling out. Categorize them with "
+                "--rules."
+            )
+    elif ofx_mode:
+        if csv_account is None:
+            raise UsageError("--ofx needs --account ACCOUNT, naming the account the export belongs to.")
+        csv_account, default_account, ofx_rules = _nocode_settings(
+            csv_account, default_account, rules_file, roots, named_settings
+        )
+        importer = OfxImporter(account=csv_account, rules=ofx_rules, default_account=default_account)
+        preview_config = "ofx"
+        account, entries = _extracted_rows(importer, source, existing, logs)
+        if importer.missing_fitids:
+            sampled = ", ".join(f"row {number}" for number in importer.missing_fitids[:5])
+            if len(importer.missing_fitids) > 5:
+                sampled += "; …"
+            notes.append(
+                f"{len(importer.missing_fitids)} OFX row(s) carry no FITID ({sampled}), so their import-ids are "
+                "content hashes: a reworded memo re-imports them as new rows."
+            )
+    else:
+        if config is None:
+            raise UsageError(
+                "Choose a Python importer with --config FILE, a column mapping with --csv, "
+                "or an OFX/QFX file with --ofx."
+            )
+        config = expand_path(config, "--config").resolve()
+        preview_config = str(config)
+        sys.path.insert(0, str(config.parent))
+        try:
+            with capturing(logs):
+                importer = _importer(config, source, importer_name)
+                # NFC like the row accounts `_writable` normalizes, so an NFD
+                # source account still finds its own legs (w5/530).
+                try:
+                    named = importer.account(str(source))
+                except SystemExit as exc:
+                    raise _method_exited(exc, f"{_name(importer)} account()") from exc
+                account = unicodedata.normalize("NFC", str(named))
+                entries = _extracted(importer, source, existing)
+        except EngineError as exc:
+            _with_output(exc, logs)
+            raise
+        except ImportError as exc:
+            if not _is_missing_dependency(exc, config.parent):
+                # A wrong name or a relative import is a mistake in the
+                # configuration; nothing is missing, so nothing is to install.
+                shadow = config.parent / config.stem
+                if shadow.is_dir() and not (shadow / "__init__.py").exists() and config.stem in str(exc):
+                    # A same-named `.py` wins over a folder with no
+                    # `__init__.py`, so the config imports itself (w5/781).
+                    raise LedgerError(
+                        f"Importer failed ({type(exc).__name__}): {exc}. The configuration "
+                        f"{config.name} shadows the {shadow.name}/ folder beside it: Python imports "
+                        "the configuration file itself instead of the folder. Rename the config or "
+                        f"add {shadow.name}/__init__.py.",
+                        traceback=_traceback(exc),
+                    ) from exc
+                raise LedgerError(
+                    f"Importer failed ({type(exc).__name__}): {exc}. The configuration runs as a script, so "
+                    "a module beside it is imported by its plain name ('import helper'), not relatively.",
+                    traceback=_traceback(exc),
+                ) from exc
+            # This handler runs inside the engine, so the module is missing from
+            # the engine's environment — not from whatever launched `bea`.
+            # Installing it beside the frontend changes nothing here.
+            raise _with_output(
+                UsageError(
+                    f"Importer dependency is unavailable: {exc}. Importer configurations are executed by the "
+                    "managed engine, not the environment you run bea from, so the package has to be installed "
+                    "there; 'bea engine status' prints which engine serves and where it lives. "
+                    "See docs/IMPORTING.md.",
+                    traceback=_traceback(exc),
+                ),
+                logs,
+            ) from exc
+        except SystemExit as exc:
+            raise _exited(exc, logs) from exc
+        except Exception as exc:
+            raise _with_output(
+                LedgerError(f"Importer failed ({type(exc).__name__}): {exc}.", traceback=_traceback(exc)), logs
+            ) from exc
+        finally:
+            sys.path.pop(0)
+
+    entries = [_writable(entry, index + 1, importer, logs) for index, entry in enumerate(entries)]
+    for index, entry in enumerate(entries):
+        if isinstance(entry, Transaction) and not all(_has_explicit_units(p) for p in _source_legs(entry, account)):
+            raise _with_output(
+                LedgerError(
+                    f"Importer {_name(importer)} row {index + 1} cannot be written as a ledger entry: its "
+                    f"{account} posting has no amount. The importer must supply explicit source amounts."
+                ),
+                logs,
+            )
+    keys = _effective_id_keys(id_keys, csv_id_mapped=csv_id_mapped)
+    _note_held_signs(existing, entries, Transaction)
+    identities: dict[tuple[str, str, str], Any] = {}
+    fingerprints: dict[tuple[Any, ...], list[Any]] = {}
+    open_currencies = _open_currencies(existing, Open)
+    windows = _active_windows(existing)
+    # Only what the ledger writes can be a duplicate: a forecast plugin's
+    # projected copy made every real payment it predicted a "possible
+    # duplicate" cited at the template's line, and `--duplicates skip` then
+    # dropped them all (w5/325).
+    forget_source_lines()
+    lifecycles = ledger_write._lifecycles(existing, snapshot.contents)
+    shared = shared_locations(existing)
+    # A stable ID on a transaction the ledger writes is that transaction's,
+    # whatever a plugin did to its header: requiring the plugin-free payee and
+    # narration for the ID index too made a payee normalizer hide every
+    # written row, and the same export imported twice (w5/866). Content
+    # matches — twins, transfer counterparts — still need the declaration, or
+    # a forecast's rewritten same-date copy reads as a real payment (w5/662).
+    on_disk = [entry for entry in existing if not entry_generated(entry, type(entry).__name__.lower(), shared)]
+    declared = {
+        id(entry)
+        for entry in on_disk
+        if not isinstance(entry, Transaction)
+        or not entry_generated(entry, "transaction", shared, require_declaration=True)
+    }
+    written = [entry for entry in on_disk if id(entry) in declared]
+    opening_balances = _opening_balances(written, account, roots[2])
+    # Bank ids another account issued, reached here only through a transfer's
+    # counter leg: never an exact match for this account's rows (w5/598).
+    transfer_ids: dict[tuple[str, str, str], list[Any]] = {}
+    # Every entry under one bank id, not only the last: a reused reference
+    # (w5/599) names several, and a row is the one nearest its date.
+    dated: dict[tuple[str, str, str], list[Any]] = {}
+    # Transfers another account's import wrote, by the amounts they post here:
+    # each bank words its side differently, so only date and amount pair them (w5/600).
+    counterparts: dict[tuple[str, ...], list[Any]] = {}
+    for loaded in on_disk:
+        entry = normalize_entry_strings(loaded)
+        if isinstance(entry, Transaction) and _source_legs(entry, account):
+            elsewhere = _issued_elsewhere(entry, account, roots[:2])
+            if elsewhere and id(loaded) in declared:
+                counterparts.setdefault(_blind_key(_fingerprint(entry, account)[3]), []).append(entry)
+            # A transfer's `import-id-2` is its second balance-sheet leg's own
+            # id, so importing that account matches it exactly; scoped to the
+            # first leg's account, a migrated transfer's savings row was held
+            # as its other side, and `include` booked it twice (w5/818).
+            second = (entry.meta or {}).get("import-id-2") if elsewhere else None
+            for identity in _declared_identities(entry, account, keys):
+                if elsewhere and _is_native_identity(identity) and identity != (account, "import-id", str(second)):
+                    transfer_ids.setdefault(identity, []).append(entry)
+                else:
+                    identities[identity] = entry
+                    dated.setdefault(identity, []).append(entry)
+            if id(loaded) in declared:
+                _index_twin(fingerprints, entry, account, ledger=True)
+    if source.read_bytes() != source_bytes:
+        raise ConflictError("The export changed during extraction; nothing was written. Retry.")
+    source_hash = hashlib.sha256(source_bytes).hexdigest()
+    other_entries = _authored_directive_keys(snapshot)
+    from bea_engine.ledger.reader import authored_entries
+
+    recorded_balances = authored_entries(snapshot, Balance)
+    quotes = _written_quotes(snapshot)
+    price_conflicts = False
+    rows: list[dict[str, Any]] = []
+    padded_rows = 0
+    texts: list[str] = []
+    conflicts = False
+    # Which side a conflicting id came from: the ledger, or an earlier row of
+    # this same export (banks do reuse ids within one file).
+    ledger_conflicts = False
+    batch_conflicts = False
+    plugins_ran = bool(options.get("plugin"))
+    written_index: tuple[dict[tuple[str, str, str], list[Any]], dict[tuple[str, str, str], list[Any]]] | None = None
+
+    def written_source(key: tuple[str, str, str], *, open_lots: bool = False) -> list[Any]:
+        # Parsed on first need: most imports never disagree with the view.
+        nonlocal written_index
+        if written_index is None:
+            written_index = _written_identities(snapshot, account, keys, roots[:2], options)
+        return written_index[1 if open_lots else 0].get(key, [])
+
+    hashed = _hash_rows(entries, account, keys, Transaction, prefix="ofx" if ofx_mode else "csv")
+    claimed, owners = _claim_payeeless_ids(hashed, identities, account)
+    batch_rows: dict[int, int] = {}
+    reused_here = _reused_references(entries, account, keys)
+    # The spelled reference without its namespace: raw rows key a bank
+    # reference under `bank` while stamped rows look it up under `import-id`,
+    # so the full tuples never meet and the partial-overlap guard below stayed
+    # shut for CSV/OFX references against hand-written ledger entries.
+    reused_spellings = {(name, value) for name, _, value in reused_here}
+    first_uses = _first_uses(entries, Transaction)
+    # Each transfer another account's import wrote has one other side here, and
+    # each row is the other side of at most one transfer (w5/821, w5/882).
+    pairs: dict[int, int] | None = None
+
+    def paired(found: Any) -> int | None:
+        nonlocal pairs
+        if pairs is None:
+            pairs = _assign_counterparts(counterparts, transfer_ids, entries, account, keys)
+        return pairs.get(id(found))
+
+    def reserved_for(row: int) -> Callable[[Any], bool]:
+        return lambda found: paired(found) == row
+
+    stage_opens = reports_unused_accounts(options)
+    # Blocked rows with what they were before the block, for the second look below.
+    held: list[tuple[dict[str, Any], Any, str, str | None, str | None]] = []
+    # The rows this import writes so far, which an assertion after them counts.
+    included: list[Any] = []
+    balance_rows: list[tuple[dict[str, Any], Any]] = []
+    for index, entry in enumerate(entries):
+        entry = normalize_entry_strings(entry)
+        status, reason, match = "new", None, None
+        id_source: str | None = None
+        if isinstance(entry, Transaction):
+            if not _source_legs(entry, account):
+                posted = ", ".join(dict.fromkeys(p.account for p in entry.postings)) or "no account"
+                raise LedgerError(
+                    f"Importer row {index + 1} has no posting to its source account {account} or to an account "
+                    f"under it; it posts to {posted}. The importer's account() must return an account the row "
+                    "posts to, or a parent of one."
+                )
+            fingerprint = _fingerprint(entry, account)
+            legacy_ids: list[str] = []
+            if _supplied(entry.meta.get("import-id")):
+                id_source = "importer"
+            else:
+                native = _native_import_id(entry.meta, keys)
+                if native is not None:
+                    entry.meta["import-id"] = native
+                    id_source = "bank"
+                else:
+                    row_ids = hashed[index]
+                    entry.meta["import-id"] = row_ids.canonical
+                    legacy_ids = claimed.get(index, [])
+                    id_source = "hash"
+            ids = _identities(entry, account, keys)
+            legacy_keys = [(account, "import-id", value) for value in legacy_ids]
+            legacy_keys += [(account, "digest", value.rsplit(":", 1)[1]) for value in legacy_ids]
+            ids.extend(legacy_keys)
+            lookup_only = set(legacy_keys)
+            ids.append((account, "file", hashlib.sha256(f"{account}:{source_hash}:{index}".encode()).hexdigest()))
+            # An older generated id is lookup-only *and* content-checked: that
+            # format was lossy enough to hand two genuinely different rows one
+            # digest, so a hit on it means "already imported" only when the
+            # date and source amounts agree. Dropping the rest here, rather than
+            # letting them reach the conflict test, is what keeps a reused
+            # native id with changed source amounts a conflict.
+            hits = [
+                (key, found, same)
+                for key in ids
+                if (
+                    found := _under_id(
+                        key,
+                        identities,
+                        dated,
+                        entry,
+                        account,
+                        fingerprint,
+                        key in lookup_only,
+                        # The view proves a key only as far as plugins and the
+                        # loader left it alone; without either, a new key is new.
+                        source=written_source if key in identities or plugins_ran else None,
+                        open_lots=plugins_ran,
+                    )
+                )
+                is not None
+                # A stored narration-only id belongs to the row that claimed its
+                # entry, whichever other row's own id happens to spell it.
+                and not (id_source == "hash" and _is_generated_identity(key) and owners.get(id(found), index) != index)
+                and (
+                    (same := _same_row(key, found, account, fingerprint, lookup_only=key in lookup_only))
+                    or key not in lookup_only
+                )
+            ]
+            if hits:
+                # A canonical digest proves the original source row even if
+                # a retained file/native ID disagrees with later ledger edits.
+                canonical = next(
+                    (hit for hit in hits if hit[0] not in lookup_only and _is_generated_identity(hit[0])), None
+                )
+                if canonical is not None:
+                    hits = [canonical]
+                (_, kind, matched_value), match, _ = hits[0]
+                if not all(same for _, _, same in hits):
+                    status, conflicts = "conflict", True
+                    if id(match) in batch_rows:
+                        batch_conflicts = True
+                        reason = (
+                            f"Stable ID repeats row {batch_rows[id(match)]} of this import with different "
+                            "transaction data."
+                        )
+                    else:
+                        ledger_conflicts = True
+                        reason = "Stable ID matches an entry with different transaction data."
+                elif kind == "file":
+                    status, reason = "duplicate", "Previously imported source row matches."
+                elif kind == "digest":
+                    stored = next(
+                        (
+                            str(value)
+                            for value in (match.meta.get(key) for key in IMPORT_ID_KEYS)
+                            if str(value or "").endswith(f":sha256:{matched_value}")
+                        ),
+                        f"sha256:{matched_value}",
+                    )
+                    status, reason = "duplicate", f"import-id {stored} is already in the ledger."
+                else:
+                    status, reason = "duplicate", f"import-id {matched_value} is already in the ledger."
+                if status == "duplicate" and _is_generated_identity(hits[0][0]) and _clock(entry) is not None:
+                    # The digest hashes the date alone: a 15:30 purchase in a
+                    # later export matched the 09:15 one imported before and
+                    # was skipped with exit 0 (w1/416). A row stating its time
+                    # repeats an entry at that time, or one stating none.
+                    match, stored_id, same = _timed_duplicate(
+                        entry, match, hits[0][0], dated, account, hashed.get(index), owners, index
+                    )
+                    if not same:
+                        status = "possible_duplicate"
+                        reason = (
+                            f"import-id {stored_id} is already on the entry at {_quote_origin(match, batch_rows)}, "
+                            f"timed {str(match.meta['time']).strip()}, but this row is timed "
+                            f"{str(entry.meta['time']).strip()}: the same date, description and amount at another "
+                            "time of day may be a separate transaction."
+                        )
+                    elif id(match) not in batch_rows:
+                        reason = f"import-id {stored_id} is already in the ledger."
+                if status == "duplicate" and id(match) in batch_rows:
+                    # The match is an earlier row of this export, so nothing is
+                    # "already in the ledger". Two bank lines sharing a native
+                    # ID on different dates — a monthly autopay reference — are
+                    # evidence the column is not a unique transaction ID:
+                    # review them, never drop one (w5/075). A same-day repeat
+                    # with a tidier description stays one transaction.
+                    earlier = batch_rows[id(match)]
+                    reused = kind in {"bank", "import-id"} and not _is_generated_identity(hits[0][0])
+                    if reused and match.date != entry.date:
+                        status = "possible_duplicate"
+                        reason = (
+                            f"Stable ID {matched_value} repeats row {earlier} of this import on a different date; "
+                            "a reference shared by separate transactions is not a unique ID."
+                        )
+                    else:
+                        reason = f"Repeats row {earlier} of this import."
+                elif status == "duplicate" and all(_is_native_identity(key) for key, _, _ in hits):
+                    # Across exports too: a monthly autopay arrives one month
+                    # per file, and February's rent was dropped as January's
+                    # with exit 0 (w5/599). A date corrected in the ledger
+                    # moves it days, not weeks, and stays the same row.
+                    match = _nearest(dated.get(hits[0][0], [match]), entry, account, fingerprint)
+                    days = abs((entry.date - match.date).days)
+                    # A reference this statement itself carries on several
+                    # dates is no unique id: the ledger entry on another date
+                    # is that other occurrence, not this row corrected, whatever
+                    # the distance (w5/948).
+                    statement_reuses = any((name, value) in reused_spellings for (name, _, value), _, _ in hits)
+                    if days >= _REUSED_REFERENCE_DAYS or (days and statement_reuses):
+                        status = "possible_duplicate"
+                        reference = (
+                            f"{matched_value} is already in the ledger on {match.date}, {days} days from this row; "
+                            "a reference reused on other dates, such as a monthly autopay's, is not a unique ID."
+                        )
+                        reason = f"Stable ID {reference}"
+                        # The ID hit a month away hid the entry this row
+                        # repeats on its own date, and `--duplicates include`
+                        # then booked that one twice (w5/822).
+                        twin = _possible_twin(fingerprints, entry, account, fingerprint, owners, index)
+                        if twin is not None:
+                            match = twin
+                            reason = (
+                                f"{_twin_reason(entry, twin, batch_rows.get(id(twin)), keys=keys)} Its ID {reference}"
+                            )
+            elif (
+                other_side := _transfer_side(ids, transfer_ids, entry, account, fingerprint, owns=reserved_for(index))
+            ) is not None:
+                (_, _, matched_value), match = other_side
+                status, reason = (
+                    "possible_duplicate",
+                    f"Stable ID {matched_value} is on the other side of a transfer from {match.postings[0].account} "
+                    f"dated {_relative_days(match.date, entry.date)}, for the same amount; a bank that shares one "
+                    "reference across both legs makes this that transfer.",
+                )
+            elif (twin := _possible_twin(fingerprints, entry, account, fingerprint, owners, index)) is not None:
+                status, reason, match = (
+                    "possible_duplicate",
+                    _twin_reason(entry, twin, batch_rows.get(id(twin)), keys=keys),
+                    twin,
+                )
+            elif (
+                counterpart := _transfer_counterpart(counterparts, entry, account, fingerprint, paired, index)
+            ) is not None:
+                status, reason, match = (
+                    "possible_duplicate",
+                    f"A transfer from {counterpart.postings[0].account} dated "
+                    f"{_relative_days(counterpart.date, entry.date)} already posts {_source_amounts(entry, account)} "
+                    f"to {account}; this row may be its other side, worded by this bank.",
+                    counterpart,
+                )
+            tails = ((p.account, managed_load.self_rate_tail(p)) for p in entry.postings)
+            self_rate = next((f"{name} {tail}" for name, tail in tails if tail is not None), None)
+            if self_rate is not None and status in {"new", "possible_duplicate"}:
+                # The posting `add transaction` refuses: it balances by weight,
+                # and the books stop summing to zero (w1/278).
+                status, reason, match = "invalid", self_rate, None
+            if status == "new" or (status == "possible_duplicate" and duplicates == "include"):
+                for identity in ids:
+                    identities[identity] = entry
+                    dated.setdefault(identity, []).append(entry)
+                _index_twin(fingerprints, entry, account, ledger=False)
+                batch_rows[id(entry)] = index + 1
+        rule = entry.meta.pop("_csv_rule", None) if isinstance(entry, Transaction) else None
+        currency_column = entry.meta.pop("_csv_currency_column", None) if isinstance(entry, Transaction) else None
+        text = format_entry(entry) if isinstance(entry, Transaction) else _directive_text(entry)
+        if isinstance(entry, Price):
+            # One quote per commodity and day, by value, as `add price` keeps
+            # it: the text test wrote `111.00` beside a recorded `110.00`, and
+            # `110.0` as if new, but skipped a quote `implicit_prices` made up
+            # (w5/302).
+            key = (entry.date, entry.currency, entry.amount.currency)
+            recorded = quotes.setdefault(key, [])
+            match = next((quote for quote in recorded if quote.amount.number == entry.amount.number), None)
+            other = next((quote for quote in recorded if quote.amount.number != entry.amount.number), None)
+            refusal = quote_refusal(entry.currency, entry.amount.number, entry.amount.currency)
+            if refusal is not None:
+                # The quote `add price` refuses: a negative one parses and
+                # values the holding below zero (w1/277).
+                status, reason, match = "invalid", refusal, None
+            elif match is not None:
+                status, reason = "duplicate", f"Price already recorded at {_quote_origin(match, batch_rows)}."
+            elif other is not None:
+                status, conflicts, price_conflicts = "conflict", True, True
+                match = other
+                reason = (
+                    f"{entry.currency} already has a {entry.date} price of {_plain_amount(other.amount)} at "
+                    f"{_quote_origin(other, batch_rows)}; refusing {_plain_amount(entry.amount)}."
+                )
+            else:
+                # A disagreeing same-day quote in the other direction is the
+                # conflict `add price` refuses; an agreeing one is written,
+                # as `add price` writes it (w5/741). Recorded quotes and
+                # earlier rows of this import both count.
+                crossed = next(
+                    (
+                        quote
+                        for quote in quotes.get((entry.date, entry.amount.currency, entry.currency), [])
+                        if not reciprocal_agrees(entry.amount.number, quote.amount.number)
+                    ),
+                    None,
+                )
+                if crossed is not None:
+                    status, conflicts, price_conflicts = "conflict", True, True
+                    match = crossed
+                    reason = (
+                        f"{entry.amount.currency} already has a {entry.date} price of "
+                        f"{_plain_amount(crossed.amount)} at {_quote_origin(crossed, batch_rows)}, the other "
+                        f"direction of this pair; refusing {_plain_amount(entry.amount)}."
+                    )
+                else:
+                    recorded.append(entry)
+                    batch_rows[id(entry)] = index + 1
+        elif not isinstance(entry, Transaction):
+            directive_key = _directive_key(entry, target.parent)
+            if directive_key in other_entries:
+                status, reason = "duplicate", "Identical directive already exists."
+            elif isinstance(entry, Document) and (folder := folder_document_refusal(target.parent, entry.filename)):
+                # The attachment `add document` refuses: Beancount loads a
+                # folder as a document, and the ledger lists it (w1/350).
+                status, reason, match = "invalid", folder, None
+            elif isinstance(entry, Balance):
+                # A different assertion for the same day, account and currency is
+                # the conflict `add balance` refuses, judged against what the
+                # files declare and the rows already accepted, whatever a plugin
+                # shows of them (w5/1008).
+                clash = _balance_conflict(recorded_balances, entry.date, entry.account, entry.amount.currency)
+                if clash is not None:
+                    status, conflicts = "conflict", True
+                    match = clash
+                    reason = (
+                        f"{entry.account} already has a {entry.date} balance of "
+                        f"{_balance_declaration(clash)} at {_quote_origin(clash, batch_rows)}; "
+                        f"refusing {_balance_declaration(entry)}."
+                    )
+                else:
+                    recorded_balances.append(entry)
+                    batch_rows[id(entry)] = index + 1
+            other_entries.add(directive_key)
+        include = status == "new" or (status == "possible_duplicate" and duplicates == "include")
+        unblocked = (status, reason)
+        if include and _entry_accounts(entry):
+            blocked_reason = _blocked_reason(
+                entry,
+                open_currencies,
+                roots,
+                first_uses,
+                stage_opens,
+                ledger=file,
+                source=account if nocode_mode else None,
+                currency_column=currency_column,
+                windows=windows,
+                lifecycles=lifecycles,
+                opening_balances=opening_balances,
+            )
+            if blocked_reason is not None:
+                status, reason, include = "blocked", blocked_reason, False
+        if include:
+            texts.append(text)
+            included.append(entry)
+        row_dict: dict[str, Any] = {
+            "row": index + 1,
+            "status": status,
+            "reason": reason,
+            "id_source": id_source,
+            "include": include,
+            "entry": text,
+            "accounts": list(dict.fromkeys(name for name, _ in _entry_accounts(entry))),
+            "date": entry.date.isoformat(),
+            "payee": entry.payee if isinstance(entry, Transaction) else None,
+            "narration": entry.narration if isinstance(entry, Transaction) else None,
+            "amount": _source_amounts(entry, account) if isinstance(entry, Transaction) else "",
+            "match": {
+                "filename": match.meta.get("filename"),
+                "lineno": match.meta.get("lineno"),
+                "row": batch_rows.get(id(match)),
+                "entry": format_entry(match),
+            }
+            if match
+            else None,
+        }
+        if nocode_mode:
+            row_dict["rule"] = rule
+        rows.append(row_dict)
+        if include and isinstance(entry, Balance):
+            balance_rows.append((row_dict, entry))
+        if status == "blocked":
+            held.append((row_dict, entry, *unblocked, currency_column))
+
+    # Written through the batch validation, which a pad passes: a wrong
+    # statement amount in a currency an already used pad has not padded was
+    # filled with a backdated adjustment, exit 0 (w5/871). Judged against the
+    # whole batch, not the rows visited before it: a newest-first export lists
+    # the assertion before the receipts it follows, and booked a stale 200 EUR
+    # as true while blocking the correct 250 EUR (w5/951).
+    for row_dict, balance in balance_rows:
+        padded = _padded_balance_reason(balance, [*existing, *included], options, ledger=file)
+        if padded is None:
+            continue
+        position = next(i for i, kept in enumerate(included) if kept is balance)
+        del included[position], texts[position]
+        row_dict.update(status="blocked", reason=padded, include=False)
+        padded_rows += 1
+
+    # The ledger before the import is not the whole answer to "is this account
+    # open": `auto_accounts` opens whatever a transaction posts to, and an
+    # importer may return the `open` beside its first transaction. Blocking on
+    # the earlier ledger alone refused every row of a first import into such a
+    # ledger, with an `add open` remedy its convention never writes, while
+    # `bea add transaction` to the same account succeeded (w5/134). So the
+    # accounts are read again from the ledger as the import would leave it.
+    opened_after = open_currencies
+    if any(name not in open_currencies for _, entry, *_ in held for name, _ in _entry_accounts(entry)):
+        proposed_rows = [row for row in rows if row["include"] or row["status"] == "blocked"]
+        entries_after = _entries_after(
+            snapshot, target, original, [row["entry"] for row in proposed_rows], [row["row"] for row in proposed_rows]
+        )
+        after = _open_currencies(entries_after, Open)
+        windows_after = _active_windows(entries_after)
+        lifecycles_after = ledger_write._lifecycles(entries_after, snapshot.contents)
+        opened_after = after
+        for row_dict, entry, was, why, currency_column in held:
+            still = _blocked_reason(
+                entry,
+                after,
+                roots,
+                first_uses,
+                stage_opens,
+                ledger=file,
+                source=account if nocode_mode else None,
+                currency_column=currency_column,
+                windows=windows_after,
+                lifecycles=lifecycles_after,
+                opening_balances=opening_balances,
+            )
+            if still is None:
+                row_dict.update(status=was, reason=why, include=True)
+            else:
+                row_dict["reason"] = still
+        texts = [row["entry"] for row in rows if row["include"]]
+
+    shown = [row["entry"] for row in rows if row["include"] or row["status"] == "blocked"]
+    proposed = ledger_write.decoded_append(target, original, shown)
+    refused_quotes = [f"Row {row['row']}: {row['reason']}" for row in rows if row["status"] == "invalid"]
+    validation_errors: list[str] = []
+    validation_warnings: list[str] = []
+    # The shared refusal's headline when no row is the cause: the ledger
+    # already had an inactive pad, which `--allow-errors` cannot pass (w1/282).
+    ledger_refusal: str | None = None
+    # Quotes this import writes that no read of the result would use: a
+    # generated reciprocal, a later-sorting quote or a written one wins the day
+    # (w5/903). Judged on the candidate ledger the validation already loads.
+    from bea_engine.ledger.prices import unused_quote_advisories
+
+    advisories: list[str] = []
+    wanted = [
+        (item.date, item.currency, item.amount.currency, item.amount.number)
+        for item in included
+        if isinstance(item, Price) and item.amount.number is not None
+    ]
+    closes = [item for item in included if isinstance(item, Close)]
+
+    def inspect(candidate: list[Any], _staged: dict[Path, Path]) -> None:
+        advisories.extend(unused_quote_advisories(candidate, existing, wanted))
+        advisories.extend(_funded_close_advisories(candidate, existing))
+
+    try:
+        validation_warnings = ledger_write.validate_append(
+            file,
+            texts,
+            allow_errors=allow_errors,
+            into=into,
+            snapshot=snapshot,
+            inspect=inspect if wanted or closes else None,
+        )
+        validation_warnings = [*validation_warnings, *advisories]
+    except LedgerError as exc:
+        # Only a validation failure belongs in the preview as text. Catching
+        # every EngineError here flattened the class away, so a concurrent edit
+        # — a ConflictError carrying category "conflict" and exit 4 — came back
+        # as "Import would leave the ledger invalid" at exit 1, with "retry"
+        # demoted to a details line. Worse, it was a coin flip: the same race
+        # caught at the `append` call below propagates intact, so identical
+        # commands reported the same situation two different ways and a retry
+        # wrapper keyed on exit 4 worked about half the time. An auth or usage
+        # failure from the same call loses its category the same way.
+        validation_errors = exc.details or [str(exc)]
+        # What `--allow-errors` tolerated still travels with the failure (w5/461).
+        validation_warnings = list(exc.ledger_errors)
+        if isinstance(exc, ledger_write.CandidateRejected) and exc.preexisting_only:
+            ledger_refusal = str(exc)
+        # Errors the appended rows carry are those rows', as bulk add names
+        # them: an unbalanced row previewed as `new`, counted ready, and
+        # `--apply` refused the import naming no row (w5/638).
+        named = _named_rows(file, texts, exc, allow_errors=allow_errors, into=into)
+        if named:
+            included = [row for row in rows if row["include"]]
+            for position, lines in named.items():
+                included[position].update(status="invalid", include=False, reason=" ".join(_unlocated(lines)))
+            texts = [row["entry"] for row in rows if row["include"]]
+            validation_errors = [f"Row {row['row']}: {row['reason']}" for row in rows if row["status"] == "invalid"]
+
+    validation_errors = [*refused_quotes, *(error for error in validation_errors if error not in refused_quotes)]
+    preview: dict[str, Any] = {
+        "source": str(source),
+        "config": preview_config,
+        "config_source": config_source,
+        "into": str(target),
+        "importer": _name(importer),
+        "account": account,
+        "rows": rows,
+        "ready": len(texts),
+        "written": 0,
+        "duplicates": sum(row["status"] == "duplicate" for row in rows),
+        "possible_duplicates": sum(row["status"] == "possible_duplicate" for row in rows),
+        # Conflicts were tracked only as the boolean that gates exit 4, so the
+        # one status that forces a human to look was the one counted nowhere:
+        # an all-conflict preview tallied as `0 ready, 0 … 0 …` and read as an
+        # empty file to anything skimming the summary.
+        "conflicts": sum(row["status"] == "conflict" for row in rows),
+        "blocked": sum(row["status"] == "blocked" for row in rows),
+        "invalid": sum(row["status"] == "invalid" for row in rows),
+        "skipped_blank": skipped_blank,
+        "skipped_pending": skipped_pending,
+        # Accounts a row posts to that the ledger still does not open after
+        # this import — duplicates included, whose new text would carry them
+        # too — so the frontend never remembers a mistyped `--account` or
+        # `--default-account` as a source of this header (w5/452).
+        # Settings the run names count too, used or not: a pending-only export
+        # or a default every rule overrides posts to neither, and its typo was
+        # remembered beside the right account (w5/958). A ledger that
+        # auto-opens accounts opens them on first use, so none is unopened.
+        "unopened_accounts": sorted(
+            {
+                posting.account
+                for entry in entries
+                if isinstance(entry, Transaction)
+                for posting in entry.postings
+                if posting.account not in opened_after
+            }
+            | (
+                set()
+                if any("auto_accounts" in str(name) for name, _ in options.get("plugin") or ())
+                else {name for name in named_settings if name not in opened_after}
+            )
+        ),
+        "validation_errors": validation_errors,
+        "validation_warnings": validation_warnings,
+        "importer_output": logs.getvalue(),
+        "notes": notes,
+        "diff": unified_file_diff(original.decode("utf-8"), proposed, str(target)),
+    }
+    if apply:
+        blocked = preview["blocked"]
+        if conflicts or (preview["possible_duplicates"] and duplicates == "review") or blocked:
+            review = [
+                f"Row {row['row']} ({row['status']}): {row['reason']}"
+                for row in rows
+                if row["status"] == "conflict"
+                or (row["status"] == "possible_duplicate" and duplicates == "review")
+                or row["status"] == "blocked"
+            ]
+            fixes = []
+            if ledger_conflicts:
+                fixes.append(
+                    "a stable ID already matches a ledger entry with different data — edit or remove that "
+                    "entry, change the bank ID, or drop the row"
+                )
+            if batch_conflicts:
+                fixes.append(
+                    "a stable ID repeats within this export with different data — correct or drop one of "
+                    "those rows in the source file, or map a different id column"
+                )
+            if price_conflicts:
+                from bea_engine.ledger.adding import one_price_per_day_plugin
+
+                loader = one_price_per_day_plugin(options)
+                fixes.append(
+                    "a price differs from the quote already recorded for that commodity and day — drop the row, "
+                    + (
+                        f"or edit the recorded quote at the location the row names ({loader} allows one price "
+                        "per pair and day, so a second quote cannot be recorded)"
+                        if loader is not None
+                        else "or record a second quote deliberately with bea add price --force"
+                    )
+                )
+            conflict_fix = "; ".join(fixes)
+            if conflicts and not (preview["possible_duplicates"] and duplicates == "review"):
+                guidance = f"Import needs review; nothing was written. {conflict_fix[:1].upper()}{conflict_fix[1:]}."
+            elif conflicts:
+                guidance = (
+                    f"Import needs review; nothing was written. Resolve ID conflicts ({conflict_fix}) and choose "
+                    "--duplicates skip/include for possible duplicates."
+                )
+            elif preview["possible_duplicates"] and duplicates == "review":
+                guidance = (
+                    "Import needs review; nothing was written. Choose --duplicates skip/include "
+                    "for possible duplicates."
+                )
+            else:
+                guidance = "Import needs review; nothing was written."
+            guidance += _blocked_summary(blocked, padded_rows)
+            # Invalid rows were dropped from the refusal it raised first, so
+            # fixing everything it listed met the next refusal (w5/858).
+            if validation_errors:
+                invalid = preview["invalid"]
+                if invalid:
+                    rows_word = "1 row would" if invalid == 1 else f"{invalid} rows would"
+                    guidance += f" {rows_word} also leave the ledger invalid; correct the source."
+                else:
+                    guidance += " The import would also leave the ledger invalid."
+            raise ConflictError(
+                guidance,
+                details=review + validation_errors,
+                ledger_errors=validation_warnings,
+                result=preview,
+            )
+        if validation_errors:
+            raise LedgerError(
+                ledger_refusal
+                if ledger_refusal is not None and not refused_quotes
+                else "Import would leave the ledger invalid; nothing was written.",
+                details=validation_errors,
+                ledger_errors=validation_warnings,
+                result=preview,
+            )
+        snapshot.verify()
+        # The preview's validation was of these texts against this snapshot,
+        # which `append` verifies unchanged under the lock (w5/577).
+        ledger_write.append(
+            file,
+            texts,
+            allow_errors=allow_errors,
+            expected=original,
+            into=into,
+            snapshot=snapshot,
+            validated=validation_warnings,
+        )
+        preview["written"] = len(texts)
+    return preview
+
+
+def _funded_close_advisories(candidate: list[Any], existing: list[Any]) -> list[str]:
+    """A warning for each account the import newly closes while it still holds money once the whole batch is booked.
+
+    Native validation accepts a funded close, and later postings to the account
+    are then refused, so the money cannot be moved out afterwards; `add close`
+    refuses it. An import keeps its native behavior and says so instead
+    (w5/913). Judged on the candidate, so a same-day drain in the same import
+    keeps it quiet. The candidate's own closes are read rather than the
+    imported rows: `close_tree` closes a parent's funded descendants with it,
+    and an empty parent alone warned for none of them. A close the ledger
+    already had on the same or an earlier date is not this import's doing; a
+    generated close the import moves earlier is, and is judged at its new date
+    (w5/1062).
+    """
+    from bea_engine.ledger.adding import _moved_closes, _plain, _remaining_balance
+
+    advisories = []
+    for close in _moved_closes(existing, candidate):
+        held, stranded = _remaining_balance(candidate, close.account, close.date)
+        left = [f"{_plain(number)} {currency}" for currency, number in sorted(held.items())] or stranded
+        if left:
+            advisories.append(
+                f"{close.account} is closed on {close.date.isoformat()} while it still holds {', '.join(left)}; "
+                f"later transactions cannot move it out. Move the money on or before {close.date.isoformat()}, "
+                "or review the close."
+            )
+    return advisories
+
+
+def _unlocated(lines: list[str]) -> list[str]:
+    """Refusal lines without the location of a row that was never written."""
+    return [re.sub(r"^Proposed append \(not written\): ", "", line) for line in lines]
+
+
+def _named_rows(file: Path, texts: list[str], error: LedgerError, *, allow_errors: bool, into: Path | None) -> Any:
+    from bea_engine.ledger.adding import _named_rows as named_rows
+
+    return named_rows(file, texts, error, allow_errors=allow_errors, into=into)
+
+
+def _native_units_as_none(entry: Any) -> Any:
+    """An entry whose omitted posting amounts are `None`, as the rest of the import reads them.
+
+    Beancount's own parser marks an omitted amount with its `MISSING` sentinel,
+    not `None`, so an importer returning parsed entries failed on the first
+    attribute read (w5/926). An amount with a stated number and an omitted
+    currency is kept: the number is real, and the printer spells it.
+    """
+    from beancount.core.number import MISSING
+
+    postings = getattr(entry, "postings", None)
+    if not postings or not any(posting.units is MISSING for posting in postings):
+        return entry
+    return entry._replace(
+        postings=[posting._replace(units=None) if posting.units is MISSING else posting for posting in postings]
+    )
+
+
+def _nocode_settings(
+    csv_account: str,
+    default_account: str | None,
+    rules_file: Path | None,
+    roots: tuple[str, ...],
+    named_settings: list[str],
+) -> tuple[str, str, Any]:
+    """Validated source account, default account, and rules for a no-code import.
+
+    Shared by the `--csv` and `--ofx` paths: the built-in default follows the
+    ledger's expenses root, a counter posting to the source account cancels
+    the bank movement, and a rule posting there would do it row by row.
+    """
+    from bea_engine.csv_mapper import load_rules
+
+    # Before the preview, not after: an invalid name would otherwise block
+    # every row with the wrong diagnosis instead of failing on the typo.
+    csv_account = _valid_account(csv_account, "--account", roots)
+    # The built-in fallback follows the ledger's expenses root: the literal
+    # `Expenses:` name is refused on a ledger that sets `name_expenses`.
+    if default_account is None:
+        default_account = f"{roots[-1]}:Uncategorized"
+        fallback = f"the built-in default account {default_account}"
+    else:
+        default_account = _valid_account(default_account, "--default-account", roots)
+        fallback = f"--default-account {default_account}"
+        named_settings.append(default_account)
+    named_settings.append(csv_account)
+    # A counter posting to the source account cancels the bank movement:
+    # `-100 USD` and `+100 USD` on Assets:Checking, written with exit 0
+    # and gone from its balance (w5/468).
+    if default_account == csv_account:
+        raise UsageError(
+            f"{fallback} is the --account being imported; an uncategorized row would post against its "
+            "own source and cancel out. Name the account its money goes to or comes from."
+        )
+    rules = load_rules(Path(rules_file), roots) if rules_file is not None else None
+    for number, listed in enumerate(rules or [], start=1):
+        if listed.account == csv_account:
+            raise UsageError(
+                f"Rules file {rules_file}: rule {number} (match {listed.pattern!r}) posts to {listed.account}, the "
+                "--account being imported; a matching row would post against its own source and cancel out. "
+                "Name the account its money goes to or comes from."
+            )
+    return csv_account, default_account, rules
+
+
+def _extracted_rows(importer: Any, source: Path, existing: Any, logs: io.StringIO) -> tuple[str, list[Any]]:
+    """A no-code importer's account and rows, with its failures located."""
+    try:
+        account = str(importer.account(str(source)))
+        with capturing(logs):
+            entries = _extracted(importer, source, existing)
+    except EngineError as exc:
+        _with_output(exc, logs)
+        raise
+    except Exception as exc:
+        raise _with_output(
+            LedgerError(f"Importer failed ({type(exc).__name__}): {exc}.", traceback=_traceback(exc)), logs
+        ) from exc
+    return account, entries
+
+
+def _extracted(importer: Any, source: Path, existing: Any) -> list[Any]:
+    """The importer's rows, refusing a return value that is not a list of directives.
+
+    `list()` of a returned string split it into characters, which then failed
+    as `'str' object has no attribute '_replace'`, and a returned `None`
+    failed as "not iterable" — neither saying what the importer got wrong
+    (w5/319).
+    """
+    from beancount.core.data import ALL_DIRECTIVES
+
+    try:
+        result = importer.extract(str(source), existing)
+    except SystemExit as exc:
+        raise _method_exited(exc, f"{_name(importer)} extract()") from exc
+    # One directive is a namedtuple, so `list()` took its fields for rows:
+    # "row 1 is a dict" (w5/639).
+    # Nor is a number a list: `list(0)` escaped as "'int' object is not iterable" (w5/857).
+    if (
+        result is None
+        or isinstance(result, str | bytes | dict)
+        or isinstance(result, ALL_DIRECTIVES)
+        or not isinstance(result, Iterable)
+    ):
+        single = "; return [entry] for one" if isinstance(result, ALL_DIRECTIVES) else ""
+        raise LedgerError(
+            f"Importer {_name(importer)} extract() returned {_type_name(result)} instead of a list of "
+            f"Beancount directives{single}."
+        )
+    # A generator's body runs here, not in the call above: an exit inside it is
+    # still the method's, not the configuration's (w5/953).
+    try:
+        rows = list(result)
+    except SystemExit as exc:
+        raise _method_exited(exc, f"{_name(importer)} extract()") from exc
+    return [_native_units_as_none(entry) for entry in copy.deepcopy(rows)]
+
+
+def _type_name(value: Any) -> str:
+    return "None" if value is None else f"a {type(value).__name__}"
+
+
+def _refuse_skipped_metadata(entry: Any, unwritable: str, logs: io.StringIO) -> None:
+    """Refuse the metadata values Beancount's printer passes over without raising.
+
+    A `dict` or `Inventory` value printed fine and vanished from the written
+    entry, so the import reported success while losing data (w5/728).
+    Dunder keys are the loader's own bookkeeping (`__tolerances__` is a
+    dict on entries that round-trip fine), so only payload keys refuse.
+    """
+    from beancount.core.inventory import Inventory
+
+    def skipped(key: Any, value: Any) -> str | None:
+        if isinstance(key, str) and key.startswith("__"):
+            return None
+        # Inventory subclasses dict, so it is named first.
+        if isinstance(value, Inventory):
+            return "an Inventory"
+        if isinstance(value, dict):
+            return "a dict"
+        return None
+
+    for key, value in (entry.meta or {}).items():
+        if (kind := skipped(key, value)) is not None:
+            raise _with_output(
+                LedgerError(f"{unwritable}: metadata {key!r} is {kind}, which Beancount cannot print."), logs
+            )
+    for number, posting in enumerate(getattr(entry, "postings", None) or []):
+        for key, value in (posting.meta or {}).items():
+            if (kind := skipped(key, value)) is not None:
+                raise _with_output(
+                    LedgerError(
+                        f"{unwritable}: posting {number + 1} metadata {key!r} is {kind}, which Beancount cannot print."
+                    ),
+                    logs,
+                )
+
+
+def _writable(entry: Any, row: int, importer: Any, logs: io.StringIO) -> Any:
+    """One importer row with integer metadata as numbers, proven printable.
+
+    An importer builds its entries in Python, where `check_number=1042` is an
+    `int`; Beancount's printer writes only `Decimal` numbers, so the row failed
+    as a bare `ValueError: Unexpected value: '1042'` (w5/227). A non-boolean
+    integer is the number it says, as `bea add transactions` already reads it.
+    Whatever still cannot be printed — a float, an object, a `custom` whose
+    values are plain tuples — is the importer's to fix, so the failure names
+    the importer and the row instead of reaching the generic handler. A
+    `dict` or `Inventory` metadata value never reaches the printer's error:
+    it passes over them, so they are refused by name (w5/728).
+    """
+
+    def numbers(meta: Any) -> Any:
+        if not isinstance(meta, dict):
+            return meta
+        return {
+            key: Decimal(value)
+            if isinstance(value, int) and not isinstance(value, bool) and key != "lineno" and not key.startswith("__")
+            else value
+            for key, value in meta.items()
+        }
+
+    import datetime
+
+    from beancount.core.data import ALL_DIRECTIVES, Transaction
+    from beancount.core.number import MISSING
+
+    if not isinstance(entry, ALL_DIRECTIVES):
+        raise _with_output(
+            LedgerError(
+                f"Importer {_name(importer)} row {row} is {_type_name(entry)}, not a Beancount directive; "
+                "extract() must return a list of directives."
+            ),
+            logs,
+        )
+    unwritable = f"Importer {_name(importer)} row {row} cannot be written as a ledger entry"
+    # A string or a datetime failed later as a bare AttributeError or
+    # TypeError naming no row (w5/638).
+    if type(entry.date) is not datetime.date:
+        raise _with_output(
+            LedgerError(f"{unwritable}: its date is {_type_name(entry.date)} ({entry.date!r}), not a datetime.date."),
+            logs,
+        )
+    _refuse_skipped_metadata(entry, unwritable, logs)
+    # Beancount prints no cost beside missing units, so the lot was dropped
+    # and the cash booked into the stock account, exit 0 (w5/855). `add
+    # transactions` refuses the same posting (w5/212).
+    for posting in getattr(entry, "postings", None) or []:
+        if posting.cost is not None and (posting.units is None or posting.units is MISSING):
+            raise _with_output(
+                LedgerError(
+                    f"{unwritable}: its {posting.account} posting has a cost but no units, and a cost cannot be "
+                    "written without them; give that posting its units."
+                ),
+                logs,
+            )
+    try:
+        # Accounts as the ledger reads them, NFC: an NFD `Expenses:Café` from a
+        # PDF or a macOS file name was "not open", with a duplicate `add open`
+        # as the remedy (w5/530).
+        entry = nfc_entry_accounts(entry._replace(meta=numbers(entry.meta)))
+        if hasattr(entry, "postings"):
+            entry = entry._replace(
+                postings=[posting._replace(meta=numbers(posting.meta)) for posting in entry.postings]
+            )
+        text = format_entry(entry) if isinstance(entry, Transaction) else _directive_text(entry)
+    except EngineError as exc:
+        _with_output(exc, logs)
+        raise
+    except Exception as exc:
+        raise _with_output(
+            LedgerError(f"{unwritable} ({type(exc).__name__}): {exc}.", traceback=_traceback(exc)), logs
+        ) from exc
+    # Printable is not readable: an uppercase metadata key, a NaN amount or a
+    # tag with a space prints, then reads back as no directive. The batch
+    # check that caught it numbered only the ready rows and stopped the
+    # preview with a usage error (w5/638).
+    if _invalid_name(entry) is not None:
+        # Blocked with `add`'s own words for the name, and never written (w5/637).
+        return entry
+    if isinstance(entry, Transaction) and ("_csv_rule" in entry.meta or "_csv_currency_column" in entry.meta):
+        # The column mapper's notes of the rule it applied and the column that
+        # named the commodity, taken off before the row is written.
+        meta = {k: v for k, v in entry.meta.items() if k not in {"_csv_rule", "_csv_currency_column"}}
+        text = format_entry(entry._replace(meta=meta))
+    problem = ledger_write.one_entry_problem(text)
+    if problem is not None:
+        raise _with_output(LedgerError(f"{unwritable}: it {problem}"), logs)
+    return entry
+
+
+def _is_missing_dependency(exc: ImportError, beside: Path) -> bool:
+    """Whether `exc` reports a module that cannot be found, rather than a
+    module beside the configuration that was imported the wrong way."""
+    if not isinstance(exc, ModuleNotFoundError):
+        return False
+    top = (exc.name or "").partition(".")[0]
+    return not top or not ((beside / f"{top}.py").is_file() or (beside / top).is_dir())
+
+
+def _importer(config: Path, source: Path, name: str | None) -> Any:
+    if not config.is_file():
+        raise UsageError(f"Importer configuration not found: {config}")
+    namespace = runpy.run_path(str(config))
+    configured = namespace.get("CONFIG")
+    if not isinstance(configured, list | tuple):
+        raise UsageError("Importer configuration must export CONFIG = [importer, ...]. See docs/IMPORTING.md.")
+    # Two instances of one class share a name, so each also answers to NAME#N,
+    # its position among the importers of that name.
+    selectors = _selectors(configured)
+    chosen = list(zip(selectors, configured, strict=True))
+    if name is not None:
+        named = [pair for pair in chosen if _name(pair[1]) == name] or [pair for pair in chosen if pair[0] == name]
+        if not named:
+            raise UsageError(f"No importer named {name!r}; available: {', '.join(selectors) or '(none)'}.")
+        chosen = named
+    matches = []
+    for selector, importer in chosen:
+        try:
+            claimed = importer.identify(str(source))
+        except EngineError:
+            raise
+        except SystemExit as exc:
+            raise _method_exited(exc, f"{selector} identify()") from exc
+        except Exception as exc:
+            # A raising identify is a bug in that importer, not a declined
+            # claim: name it and the phase, as an extract failure does (w5/780).
+            raise LedgerError(
+                f"Importer {selector} identify() raised {type(exc).__name__}: {exc}.",
+                traceback=_traceback(exc),
+            ) from exc
+        if claimed:
+            matches.append((selector, importer))
+    if not matches:
+        selected = f"Importer {name!r} does not recognize" if name else "No configured importer recognizes"
+        raise UsageError(f"{selected} {source.name}. Check --config and the export format.")
+    if len(matches) > 1:
+        if all(selector == _name(importer) for selector, importer in matches):
+            raise UsageError("Multiple importers match; choose one with --importer.", details=[s for s, _ in matches])
+        raise UsageError(
+            "Multiple importers match and share a name; choose one with --importer NAME#N as listed, "
+            "or give each importer a distinct name.",
+            details=[_described(selector, importer, source) for selector, importer in matches],
+        )
+    return matches[0][1]
+
+
+def _selectors(configured: Sequence[Any]) -> list[str]:
+    names = [_name(importer) for importer in configured]
+    for position, importer in enumerate(configured, start=1):
+        _require_interface(importer, position)
+    # A declared name wins over a generated selector, so a selector another
+    # importer already declares is skipped: `bank#1` listed beside the Cash
+    # importer chose a third importer declared as `bank#1` (w5/226).
+    taken = set(names)
+    seen: dict[str, int] = {}
+    selectors = []
+    for name in names:
+        if names.count(name) == 1:
+            selectors.append(name)
+            continue
+        while True:
+            seen[name] = seen.get(name, 0) + 1
+            selector = f"{name}#{seen[name]}"
+            if selector not in taken:
+                break
+        taken.add(selector)
+        selectors.append(selector)
+    return selectors
+
+
+#: The methods `bea import` calls on every configured importer.
+_IMPORTER_METHODS = ("identify", "account", "extract")
+
+
+def _require_interface(importer: Any, position: int) -> None:
+    """Refuse a CONFIG entry that is not an importer before any importer runs.
+
+    `None`, a factory or a string got as far as `identify` and failed as a bare
+    `AttributeError` naming no entry, blocking the working importer beside it
+    (w5/857).
+    """
+    missing = [method for method in _IMPORTER_METHODS if not callable(getattr(importer, method, None))]
+    if not missing:
+        return
+    factory = (
+        " It is callable: if it builds an importer, list what it returns, CONFIG = [factory()]."
+        if callable(importer)
+        else ""
+    )
+    raise UsageError(
+        f"CONFIG entry {position} is {_type_name(importer)}, not an importer: it has no "
+        f"{'/'.join(missing)} method{'s' if len(missing) > 1 else ''}. List importer instances, "
+        f"CONFIG = [Importer(...)].{factory}"
+    )
+
+
+def _importer_classes() -> tuple[Any, Any]:
+    """beangulp's current `Importer` and legacy `ImporterProtocol`, or None where beangulp is absent."""
+    try:
+        from beangulp.importer import Importer, ImporterProtocol
+    except ImportError:
+        return None, None
+    return Importer, ImporterProtocol
+
+
+def _described(selector: str, importer: Any, source: Path) -> str:
+    """The selector with the account it files under, which is what tells two
+    instances of one class apart."""
+    try:
+        account = importer.account(str(source))
+    except Exception:
+        return selector
+    return f"{selector} ({account})" if isinstance(account, str) and account else selector
+
+
+def _name(importer: Any) -> str:
+    """The importer's name, or a refusal naming the CONFIG entry and its fix.
+
+    "Use the current Beangulp Importer interface" named neither which entry
+    nor what to do, so one legacy importer beside a working one blocked the
+    whole configuration without a clue (w5/639).
+    """
+    if isinstance(importer, type):
+        raise UsageError(
+            f"CONFIG lists the class {importer.__name__}, not an importer; list an instance, {importer.__name__}(...)."
+        )
+    kind = type(importer).__name__
+    name = getattr(importer, "name", kind)
+    if callable(name):
+        # Adapter asserts it wraps an ImporterProtocol, so suggesting it for
+        # anything else failed as a bare AssertionError (w5/857).
+        modern, legacy = _importer_classes()
+        if modern is not None and isinstance(importer, modern):
+            raise UsageError(
+                f"CONFIG entry {kind} is a beangulp.Importer whose name is a method; beangulp reads it as a "
+                f"property: add @property above {kind}.name."
+            )
+        if legacy is not None and isinstance(importer, legacy):
+            raise UsageError(
+                f"CONFIG entry {kind} is a Beancount v2 importer (its name is a method); wrap it as "
+                f"beangulp.Adapter({kind}(...)), or port it to the current Beangulp Importer interface "
+                "(a name property and file paths)."
+            )
+        raise UsageError(
+            f"CONFIG entry {kind} has a name method, as a Beancount v2 importer does; make name a property "
+            "and give it the current Beangulp methods identify/account/extract taking file paths, or subclass "
+            f"beangulp.importer.ImporterProtocol and wrap it as beangulp.Adapter({kind}(...))."
+        )
+    if not isinstance(name, str):
+        raise UsageError(f"CONFIG entry {kind} has a name that is {_type_name(name)}; its name must be a str.")
+    return name
+
+
+def _has_explicit_units(posting: Any) -> bool:
+    units = posting.units
+    return units is not None and isinstance(getattr(units, "number", None), Decimal)
+
+
+def _source_legs(entry: Any, account: str) -> list[Any]:
+    """The postings of an entry that belong to the importer's source account.
+
+    Beangulp defines `account()` as where the document is filed, so a brokerage
+    importer returns one root (`Assets:Broker`) and posts to `Assets:Broker:Cash`
+    and `Assets:Broker:HOOL`. Matching the name exactly refused that whole
+    batch (w5/223). A posting to the account itself still decides alone when
+    there is one, so a row that also moves money to a sub-account keeps the
+    source amounts, and the generated id, it always had.
+    """
+    exact = [p for p in entry.postings if p.account == account]
+    return exact or [p for p in entry.postings if p.account.startswith(f"{account}:")]
+
+
+def _opens_a_lot(posting: Any) -> bool:
+    """Whether nothing held in the posting's account and commodity is in the other direction.
+
+    A labelled or negative cost with an open part may select a lot booking
+    reduces; with no such lot to reduce it can only open one, and its cash
+    determines the cost (w5/1089).
+    """
+    count = getattr(posting.units, "number", None)
+    held = _HELD_SIGNS.get(None)
+    if held is None or not isinstance(count, Decimal) or not count:
+        return False
+    return (-1 if count > 0 else 1) not in held.get((posting.account, posting.units.currency), ())
+
+
+def _note_held_signs(existing: Sequence[Any], entries: Sequence[Any], transaction: type[Any]) -> None:
+    """Record which directions the ledger's lots and this export's rows hold, per account and commodity."""
+    from beancount.core.inventory import Inventory
+
+    held = _HELD_SIGNS.get(None)
+    if held is None:
+        return
+    books: dict[str, Inventory] = {}
+    for entry in existing:
+        if not isinstance(entry, transaction):
+            continue
+        for posting in entry.postings:
+            if posting.units is not None and isinstance(posting.units.number, Decimal) and posting.cost is not None:
+                books.setdefault(posting.account, Inventory()).add_position(posting)
+    for account, inventory in books.items():
+        for position in inventory:
+            if position.cost is not None and position.units.number:
+                held.setdefault((account, position.units.currency), set()).add(1 if position.units.number > 0 else -1)
+    for entry in entries:
+        if not isinstance(entry, transaction):
+            continue
+        for posting in entry.postings:
+            number = getattr(posting.units, "number", None)
+            if posting.cost is not None and isinstance(number, Decimal) and number:
+                held.setdefault((posting.account, posting.units.currency), set()).add(1 if number > 0 else -1)
+
+
+def _source_postings(entry: Any, account: str) -> list[Any]:
+    # A cost whose per-unit or total part booking infers is compared at the
+    # lot it books, not with the open part taken as zero (w5/950); so is a
+    # `{USD}` or `{10}` acquisition, whose number or currency booking infers
+    # (w5/994), and an `@ USD` or `@@ USD` price (w5/995). An id written
+    # before that is spelled with all of them open.
+    completed = entry.postings if _OPEN_INFERENCE.get() else with_inferred_parts(entry.postings, opening=_opens_a_lot)
+    if completed is not entry.postings:
+        entry = entry._replace(postings=completed)
+    return [p for p in _source_legs(entry, account) if _has_explicit_units(p)]
+
+
+_Lot = tuple[Decimal | None, str | None, str | None, datetime.date | None]
+
+
+def _lot_stated(
+    posting: Any,
+) -> tuple[Decimal | None, Decimal | None, Decimal | None, str | None, str | None, datetime.date | None] | None:
+    """A source posting's cost as stated: per-unit, total, units, currency, label, acquisition date.
+
+    None for a posting held at no cost. Each field is None unless stated in
+    that type; Cost and CostSpec spell the per-unit field differently.
+    """
+    cost = posting.cost
+    if cost is None:
+        return None
+    per = getattr(cost, "number_per", None) if hasattr(cost, "number_per") else getattr(cost, "number", None)
+    total = getattr(cost, "number_total", None)
+    units = posting.units.number
+    return (
+        per if isinstance(per, Decimal) else None,
+        total if isinstance(total, Decimal) else None,
+        units if isinstance(units, Decimal) else None,
+        cost.currency if isinstance(cost.currency, str) else None,
+        # An explicit empty label stays "": it is a lot of its own beside one
+        # with no label, and folding both to None gave two purchases one id
+        # (w5/981).
+        _comparable_label(label) if isinstance(label := getattr(cost, "label", None), str) else None,
+        cost.date if isinstance(getattr(cost, "date", None), datetime.date) else None,
+    )
+
+
+def _comparable_label(label: str) -> str:
+    """A cost label as the loader reads it (NFC), unless an older id's raw spelling is being rebuilt (w5/999)."""
+    return label if _RAW_LABELS.get() else unicodedata.normalize("NFC", label)
+
+
+def _lot(posting: Any) -> _Lot | None:
+    """The per-unit number, currency and label a source posting's cost states.
+
+    None for a posting held at no cost. A field the cost leaves open is None:
+    an importer's `{}` or `{USD}` states less than the ledger's copy of the
+    same entry, whose booking filled the rest in. The lot date is left out,
+    since booking always fills it in. A compound cost states per-unit and
+    total, and the lot it names is their sum: `{100 # 5 USD}` on 5 units is
+    101 per unit, as booking books it (w5/742).
+    """
+    stated = _lot_stated(posting)
+    if stated is None:
+        return None
+    per, total, units, currency, label, acquired = stated
+    if per is not None and total is not None and units:
+        # Beancount combines the total with per * |units| before it divides, and
+        # the order changes the last digits (-3 + 10/3 against (10 - 9)/3), so a
+        # manual entry's own cost is the native one only if computed the same
+        # way (w5/1003). Ids written before kept the other order.
+        per = per + total / abs(units) if _FORMER_COMPOUND.get() else (total + per * abs(units)) / abs(units)
+    elif per is None and total is not None and units:
+        per = total / abs(units)
+    return (per, currency, label, acquired)
+
+
+def _lot_per_only(posting: Any) -> _Lot | None:
+    """The pre-w5/742 lot: number_per alone, or the total split when per is missing.
+
+    Compound rows imported before the fix carry ids hashed this way; the
+    spelling stays a lookup-only key so re-imports still match (lot-gated,
+    like the units-only spellings).
+    """
+    stated = _lot_stated(posting)
+    if stated is None:
+        return None
+    per, total, units, currency, label, acquired = stated
+    if per is None and total is not None and units:
+        per = total / abs(units)
+    return (per, currency, label, acquired)
+
+
+def _price_text(posting: Any) -> str:
+    price = posting.price
+    if price is not None and isinstance(price.number, Decimal) and isinstance(price.currency, str):
+        return f" @ {_exact_amount(price.number, price.currency)}"
+    return ""
+
+
+def _lot_text(posting: Any, *, per_only: bool = False, historic: bool = False) -> str:
+    """A source posting's cost or price, as it bears on which source row this is.
+
+    Two same-day buys of `10 AAPL` at 100 and 120 USD are two rows; hashing
+    units alone gave them one id, and the second was skipped as an exact
+    duplicate with exit 0 (w5/349). Whatever a cost states belongs here: a
+    number, a currency, an acquisition date and a label each pick a lot, so
+    sales selecting `{"X"}` and `{"Y"}`, or `{100}` and `{120}`, are two rows
+    (w5/897, w5/899). A cost that states nothing (`{}`) adds nothing, and
+    stays open against the lot booking chose.
+
+    `historic` is the spelling before the date and partial constraints
+    counted: a cost only when it stated both number and currency, never a
+    date. Ids written then are still looked up by it.
+    """
+    lot = _lot_per_only(posting) if per_only else _lot(posting)
+    cost = ""
+    if lot is not None:
+        number, currency, label, acquired = lot
+        if historic:
+            if number is not None and currency is not None:
+                tag = f', "{label}"' if label else ""
+                cost = f" {{{_exact_amount(number, currency)}{tag}}}"
+        else:
+            parts = []
+            if number is not None and currency is not None:
+                parts.append(_exact_amount(number, currency))
+            elif number is not None:
+                parts.append(_exact_amount(number, "").strip())
+            elif currency is not None:
+                parts.append(currency)
+            if acquired is not None:
+                parts.append(acquired.isoformat())
+            if label is not None and (label or not _EMPTY_LABEL_HIDDEN.get()):
+                parts.append(f'"{label}"')
+            if parts:
+                cost = f" {{{', '.join(parts)}}}"
+    return cost + _price_text(posting)
+
+
+#: A source posting: its units and price as text, its stated lot, and the child account it posts to
+#: when an importer files its rows under a parent (empty for the account itself) (w5/912).
+_Leg = tuple[str, _Lot | None, str]
+
+
+def _legs(entry: Any, account: str) -> tuple[_Leg, ...]:
+    """Each source posting's units and price as text, beside its stated lot."""
+    return tuple(
+        (
+            _exact_amount(p.units.number, p.units.currency) + _price_text(p),
+            _lot(p),
+            "" if p.account == account else p.account,
+        )
+        for p in _source_postings(entry, account)
+    )
+
+
+def _lots_agree(ours: _Lot | None, theirs: _Lot | None) -> bool:
+    if ours is None or theirs is None:
+        return ours is theirs
+    # An explicit empty label is a statement, not an open field: it is not the
+    # lot that has no label (w5/981). The other way round stays open.
+    if ours[2] == "" and theirs[2] is None:
+        return False
+    return all(a is None or b is None or a == b for a, b in zip(ours, theirs, strict=True))
+
+
+def _legs_agree(ours: Sequence[_Leg], theirs: Sequence[_Leg]) -> bool:
+    """Whether two rows move the same source amounts out of the same lots.
+
+    A cost field either side leaves open agrees with any value. An importer
+    that sells `-4 HOOL {}` describes the entry the ledger holds as
+    `-4 HOOL {150 USD}` once booked, and comparing the two as text made a
+    hand-entered twin new and bea's own write a conflict (w5/467). Lots both
+    sides state at 100 and 120 USD still differ (w5/349).
+
+    How either row groups its units into postings is no part of that: two
+    `{}` fills over three lots (w5/896), a `-104 USD` withdrawal against
+    `-100` and `-4`, or a written `-4 HOOL` against a `{}` fill of one and a
+    dated fill of three (w5/998). So each of our legs draws its units from the
+    legs of theirs it is compatible with, as a flow: the rows agree when every
+    leg of ours is met in full and every leg of theirs is used up. Matching
+    whole legs to subsets made thirteen lots bought one day, listed by cost,
+    match neither of the two fills that sold them (w5/998). A leg moving the
+    other way, at another price, for another owner, or from a lot the other
+    states differently never supplies it (w5/979). Zero amounts carry no units
+    to share, so they pair off one for one.
+    """
+    from decimal import MAX_PREC, localcontext
+
+    def links(mine: Sequence[_Leg], other: Sequence[_Leg]) -> list[list[int]]:
+        return [[j for j, leg in enumerate(other) if _supplies(leg, wanted)] for wanted in mine]
+
+    zero = [leg for leg in ours if _units_of(leg[0])[0] == 0]
+    zero_theirs = [leg for leg in theirs if _units_of(leg[0])[0] == 0]
+    ours = [leg for leg in ours if _units_of(leg[0])[0] != 0]
+    theirs = [leg for leg in theirs if _units_of(leg[0])[0] != 0]
+    with localcontext() as exact:
+        exact.prec = MAX_PREC
+        return _transported(
+            [abs(_units_of(text)[0]) for text, _, _ in ours],
+            [abs(_units_of(text)[0]) for text, _, _ in theirs],
+            links(ours, theirs),
+        ) and _transported([Decimal(1)] * len(zero), [Decimal(1)] * len(zero_theirs), links(zero, zero_theirs))
+
+
+def _supplies(leg: _Leg, wanted: _Leg) -> bool:
+    """Whether a booked leg can supply units to an incoming one.
+
+    Same owner, commodity, price and direction, and a lot that agrees.
+    """
+    (number, currency, price), (count, unit, quoted) = _units_of(leg[0]), _units_of(wanted[0])
+    return (
+        leg[2] == wanted[2]
+        and (currency, price) == (unit, quoted)
+        and (number > 0) == (count > 0)
+        and _lots_agree(wanted[1], leg[1])
+    )
+
+
+def _transported(demand: list[Decimal], supply: list[Decimal], links: list[list[int]]) -> bool:
+    """Whether every demand can be met in full from the supplies it links to, using each supply up exactly.
+
+    A maximum flow from the demands to the supplies (Edmonds-Karp): the rows
+    hold a handful of legs, and shortest augmenting paths end whatever the
+    amounts are.
+    """
+    total = sum(demand, Decimal(0))
+    if total != sum(supply, Decimal(0)):
+        return False
+    count = len(demand)
+    source, sink = count + len(supply), count + len(supply) + 1
+    residual: dict[int, dict[int, Decimal]] = {node: {} for node in range(sink + 1)}
+
+    def connect(start: int, end: int, amount: Decimal) -> None:
+        residual[start][end] = residual[start].get(end, Decimal(0)) + amount
+        residual[end].setdefault(start, Decimal(0))
+
+    for index, amount in enumerate(demand):
+        connect(source, index, amount)
+        for other in links[index]:
+            connect(index, count + other, total)
+    for index, amount in enumerate(supply):
+        connect(count + index, sink, amount)
+    moved = Decimal(0)
+    while moved < total:
+        came: dict[int, int] = {source: source}
+        queue = deque([source])
+        while queue and sink not in came:
+            node = queue.popleft()
+            for following, room in residual[node].items():
+                if room > 0 and following not in came:
+                    came[following] = node
+                    queue.append(following)
+        if sink not in came:
+            return False
+        path = []
+        node = sink
+        while node != source:
+            path.append((came[node], node))
+            node = came[node]
+        step = min(residual[start][end] for start, end in path)
+        for start, end in path:
+            residual[start][end] -= step
+            residual[end][start] += step
+        moved += step
+    return True
+
+
+def _units_of(text: str) -> tuple[Decimal, str, str]:
+    """A leg's units number, currency and price, from the text `_legs` writes."""
+    units, _, price = text.partition(" @ ")
+    number, currency = units.split(" ", 1)
+    return Decimal(number), currency, price
+
+
+def _fingerprint(entry: Any, account: str) -> tuple[Any, ...]:
+    if any(not _has_explicit_units(p) for p in _source_legs(entry, account)):
+        raise LedgerError(f"The importer must supply explicit source amounts for {account} before duplicate matching.")
+    # The same rendering the generated id uses, so "is this the same amount"
+    # has one answer in this module. `str(number.normalize())` would say
+    # `1E+2` where the id says `100`; both sides of a comparison are built the
+    # same way, so that was consistent rather than wrong — but two spellings of
+    # one rule is how they drift apart. The legs compare with `_legs_agree`,
+    # never `==`, so an open cost matches the lot booking chose.
+    # Ledger text loads NFC-normalized but an export's rows arrive in whatever
+    # form the bank wrote, so an accented description would otherwise compare
+    # unequal to the identical entry already in the ledger.
+    return (
+        entry.date,
+        _match_text(entry.payee),
+        _match_text(entry.narration),
+        _legs(entry, account),
+    )
+
+
+def _written_quotes(snapshot: Any) -> dict[tuple[Any, str, str], list[Any]]:
+    """The ledger's own price directives by day and pair, as `add price` counts them.
+
+    Read from the files, so a plugin that filters or inverts a quote changes
+    neither the duplicate nor the conflict decision (w5/992). A price a plugin
+    such as `implicit_prices` generates, or one from the managed quote cache,
+    is no quote the ledger records.
+    """
+    from beancount.core.data import Price
+
+    from bea_engine.ledger.reader import authored_entries
+
+    quotes: dict[tuple[Any, str, str], list[Any]] = {}
+    for entry in authored_entries(snapshot, Price):
+        quotes.setdefault((entry.date, entry.currency, entry.amount.currency), []).append(entry)
+    return quotes
+
+
+def _balance_conflict(recorded: Sequence[Any], date: datetime.date, account: str, currency: str) -> Any | None:
+    """A recorded assertion for the same day, account and currency (the caller has ruled out an identical one)."""
+    return next(
+        (
+            other
+            for other in recorded
+            if other.date == date and other.account == account and other.amount.currency == currency
+        ),
+        None,
+    )
+
+
+def _quote_origin(quote: Any, batch_rows: dict[int, int]) -> str:
+    row = batch_rows.get(id(quote))
+    if row is not None:
+        return f"row {row} of this import"
+    return f"{quote.meta.get('filename')}:{quote.meta.get('lineno')}"
+
+
+def _plain_amount(amount: Any) -> str:
+    return f"{format(amount.number, 'f')} {amount.currency}"
+
+
+def _balance_declaration(balance: Any) -> str:
+    """A balance's amount with its tolerance, as `add balance` names it: the tolerance is what two
+    otherwise equal assertions can differ by (w5/1091)."""
+    tolerance = balance.tolerance
+    if tolerance is None:
+        return _plain_amount(balance.amount)
+    return f"{format(balance.amount.number, 'f')} ~ {format(tolerance, 'f')} {balance.amount.currency}"
+
+
+def _directive_text(entry: Any) -> str:
+    """A non-transaction directive as it prints once it is in the ledger.
+
+    This text is both what is appended and what "identical directive" compares,
+    so it has to survive a reload unchanged. The loader reads ledger text as
+    NFC, and a balance that currently fails loads with its computed difference
+    attached, which the printer would append as a `; Diff:` comment (w5/224).
+    """
+    if getattr(entry, "diff_amount", None) is not None:
+        entry = entry._replace(diff_amount=None)
+    return unicodedata.normalize("NFC", format_entry(entry))
+
+
+def _directive_key(entry: Any, base: Path | None = None) -> str:
+    """What "identical directive" compares: the printed text with order made irrelevant.
+
+    Metadata is a mapping, so reordering its keys does not change the directive,
+    and an opening's allowed currencies are a set, so their order and repeats do
+    not either; the text appended keeps the order it was given (w5/916). Values,
+    types, booking, balance precision and tolerance all still count.
+
+    A document's relative filename becomes absolute, against the file that holds
+    the directive, when the ledger loads, so a loaded document is compared with
+    the importer's spelling resolved against the destination file (`base`) the
+    same lexical way (w5/917).
+    """
+    from beancount.core.amount import Amount
+    from beancount.core.data import Balance, Document, Open
+
+    def unsigned(value: Any) -> Any:
+        # The parser drops a zero's sign, so `-0.00` written comes back `0.00`
+        # and an unchanged balance, tolerance or note conflicted with, or was
+        # appended beside, its own copy (w5/1023), an Amount's number too
+        # (w5/1067). Its precision still counts.
+        if isinstance(value, Amount) and isinstance(value.number, Decimal):
+            return Amount(unsigned(value.number), value.currency)
+        return value.copy_abs() if isinstance(value, Decimal) and value.is_zero() else value
+
+    meta = getattr(entry, "meta", None)
+    if meta:
+        entry = entry._replace(meta={key: unsigned(meta[key]) for key in sorted(meta)})
+    if isinstance(entry, Balance):
+        amount = entry.amount
+        if isinstance(amount, Amount):
+            amount = Amount(unsigned(amount.number), amount.currency)
+        entry = entry._replace(amount=amount, tolerance=unsigned(entry.tolerance))
+    if isinstance(entry, Open) and entry.currencies:
+        entry = entry._replace(currencies=sorted(set(entry.currencies)))
+    if isinstance(entry, Document) and base is not None:
+        joined = (
+            entry.filename if os.path.isabs(entry.filename) else os.path.join(os.path.abspath(base), entry.filename)
+        )
+        entry = entry._replace(filename=os.path.normpath(joined))
+    return _directive_text(entry)
+
+
+def _match_text(value: str | None) -> str:
+    return unicodedata.normalize("NFC", " ".join((value or "").casefold().split()))
+
+
+def _declared_identities(entry: Any, account: str, keys: list[str]) -> list[tuple[str, str, str]]:
+    """The stable IDs a loaded entry carries that its own line also writes (w5/1014).
+
+    A plugin that copies a row, or rewrites one in place, under another
+    reference makes no ledger record of it: taking the reference on its word
+    called a real, different B2 payment already imported while the file
+    holds only B1. An entry whose line cannot be read keeps what it carries.
+    """
+    from bea_engine.ledger.reader import declared_entry
+
+    carried = _identities(entry, account, keys)
+    spelled = declared_entry(entry)
+    if spelled is None or type(spelled) is not type(entry):
+        return carried
+    written = set(_identities(normalize_entry_strings(spelled), account, keys))
+    return [identity for identity in carried if identity in written]
+
+
+def _identities(entry: Any, account: str, keys: list[str]) -> list[tuple[str, str, str]]:
+    """The stable identifiers an entry carries, as lookup keys.
+
+    The loader reads ledger text as NFC while an incoming row keeps the form it
+    was typed in, so a decomposed `référence` never found the composed one the
+    ledger holds: an unchanged row fell through to fuzzy matching and a changed
+    amount was written as new. Both sides are keyed in NFC (w5/919); the text
+    that is written keeps the authored bytes.
+    """
+
+    def nfc(value: Any) -> str:
+        # A number is keyed as the ledger reads it back: written fixed-point,
+        # `Decimal('1E+3')` reloads as 1000 and `-0.00` as 0.00, so the
+        # unchanged row searched for a key the ledger no longer held and a
+        # changed amount under its own ID was written as new (w5/943).
+        if isinstance(value, Decimal) and value.is_finite():
+            return format(value.copy_abs() if value.is_zero() else value, "f")
+        return unicodedata.normalize("NFC", str(value))
+
+    meta = entry.meta or {}
+    identities = []
+    # The `import-id` a bank reference is written under (`bank:<ref>`) is that
+    # reference, not a content hash, even when the reference itself reads
+    # `sha256:0123…`: keyed by its spelling, it proved the row unchanged and a
+    # corrected amount was skipped, or matched another namespace's reference
+    # (w5/1020). So such an alias is keyed only as the native ID it names, and
+    # one in a configured native namespace whose own key a cleanup removed is
+    # keyed as that native ID too.
+    native_kinds = {_IDENTITY_KINDS.get(key, key) for key in keys}
+    alias = _native_import_id(meta, keys)
+    for key in ["import-id", *keys]:
+        value = meta.get(key)
+        if value in (None, ""):
+            continue
+        if key == "import-id":
+            text = nfc(value)
+            hashlike = _GENERATED_ID.fullmatch(text) is not None
+            if not (hashlike and alias is not None and text == nfc(alias)):
+                identities.append((account, "import-id", text))
+            if hashlike and text.partition(":")[0] in native_kinds and (account, "bank", text) not in identities:
+                identities.append((account, "bank", text))
+        elif (account, "bank", text := f"{_IDENTITY_KINDS.get(key, key)}:{nfc(value)}") not in identities:
+            identities.append((account, "bank", text))
+    if meta.get("import-id-2") not in (None, ""):
+        identities.append((account, "import-id", nfc(meta["import-id-2"])))
+    if meta.get("bea_import_id"):
+        identities.append((account, "file", nfc(meta["bea_import_id"])))
+    # beancount-migrate writes the same digest under its source's prefix
+    # (`monarch:sha256:…`), so a later bank import of that row must find it.
+    for value in (meta.get(key) for key in IMPORT_ID_KEYS):
+        if (match := _GENERATED_ID.fullmatch(str(value or ""))) is not None and not (
+            alias is not None and value == meta.get("import-id") and nfc(value) == nfc(alias)
+        ):
+            identities.append((account, "digest", match.group(1)))
+    return identities
+
+
+# The generated ids skills/.../beancount-import/references/dedup.md defines:
+# `bea import` writes `csv:`, beancount-migrate `mint:`/`monarch:`/`qbo:`, and
+# `<source>:` for any other source (`ynab:`, `actual:`). Listing four missed
+# the generic path, and every overlap row after such a migration was written
+# again (w5/601). A source name may hold `_` as well as `-` (`lunch_money:`),
+# and leaving it out wrote such a migration's overlap rows again (w5/823).
+_GENERATED_ID = re.compile(r"[a-z][a-z0-9_-]*:sha256:([0-9a-f]{16})")
+
+
+def _is_generated_identity(key: tuple[str, str, str]) -> bool:
+    return key[1] == "digest" or (key[1] == "import-id" and _GENERATED_ID.fullmatch(key[2]) is not None)
+
+
+def _clock(entry: Any) -> datetime.time | str | None:
+    """The time of day an entry's `time` metadata states, or None when it states none (w1/416)."""
+    value = (entry.meta or {}).get("time")
+    text = str(value).strip() if value is not None else ""
+    if not text:
+        return None
+    try:
+        return datetime.time.fromisoformat(text)
+    except ValueError:
+        return text
+
+
+def _same_clock(ours: datetime.time | str | None, theirs: datetime.time | str | None) -> bool:
+    """Whether two stated times of day are one: `09:15` is `09:15:00`, and an offset counts only when both state one."""
+    if isinstance(ours, datetime.time) and isinstance(theirs, datetime.time):
+        offsets = (ours.utcoffset(), theirs.utcoffset())
+        return ours.replace(tzinfo=None) == theirs.replace(tzinfo=None) and (
+            None in offsets or offsets[0] == offsets[1]
+        )
+    return ours is not None and ours == theirs
+
+
+def _timed_duplicate(
+    entry: Any,
+    match: Any,
+    key: tuple[str, str, str],
+    dated: dict[tuple[str, str, str], list[Any]],
+    account: str,
+    row: _HashedRow | None,
+    owners: dict[int, int],
+    index: int,
+) -> tuple[Any, str, bool]:
+    """The entry a timed row repeats under a generated id, its stored id, and whether it is that row (w1/416).
+
+    The id binds date, amount, description and account, and only an
+    occurrence suffix within one file tells identical rows apart, so a later
+    export's 15:30 coffee has the id of an earlier export's 09:15 one. The
+    row repeats an entry at its own time: under its id, or under another
+    occurrence of its digest input, where a file listing both coffees put
+    the second one. An entry under its id that states no time was written
+    from a date-only export, or before times were kept, and still matches.
+    When every candidate states another time, the row is a possible
+    duplicate of `match`, which is returned with False.
+    """
+    clock = _clock(entry)
+    own = key[2].rsplit(":", 1)[-1]
+    digests = {own}
+    under_id = [*dated.get(key, []), *dated.get((account, "digest", own), [])]
+    # The hit itself already passed the caller's ownership check.
+    mine = {id(match): match} | {id(found): found for found in under_id if owners.get(id(found), index) == index}
+    others: list[Any] = []
+    # Occurrences are numbered without gaps within a file, so the first one
+    # nothing holds ends the search.
+    occurrence = 1
+    while row is not None:
+        digest = _digest_import_id(row.base, occurrence).rsplit(":", 1)[-1]
+        found_here = dated.get((account, "digest", digest), [])
+        if not found_here:
+            break
+        digests.add(digest)
+        others.extend(found for found in found_here if owners.get(id(found), index) == index)
+        occurrence += 1
+
+    def stored(found: Any) -> str:
+        return next(
+            (
+                str(value)
+                for value in (found.meta.get(name) for name in IMPORT_ID_KEYS)
+                if (spelled := _GENERATED_ID.fullmatch(str(value or ""))) is not None and spelled.group(1) in digests
+            ),
+            str(found.meta.get("import-id")),
+        )
+
+    candidates = [*mine.values(), *others]
+    same = next((found for found in candidates if _same_clock(clock, _clock(found))), None)
+    if same is None:
+        same = next((found for found in mine.values() if _clock(found) is None), None)
+    return (same, stored(same), True) if same is not None else (match, stored(match), False)
+
+
+def _twin_reason(entry: Any, twin: Any, earlier: int | None, *, keys: list[str]) -> str:
+    """Why a row may repeat `twin`, naming only the bank IDs that exist.
+
+    Two same-day charges with no ID column read "different bank IDs do not
+    rule out a duplicate", about IDs neither row had (w5/615). Both rows are
+    judged alike: an importer's own generated `csv:sha256:` id is no bank ID
+    on either side (w5/832).
+    """
+    ours, theirs = _carries_bank_id(entry.meta or {}, keys), _carries_bank_id(twin.meta or {}, keys)
+    if ours and theirs:
+        ids = "their bank IDs differ, which does not rule out a duplicate"
+    elif ours or theirs:
+        ids = "only one of them carries a bank ID"
+    else:
+        ids = "neither row has a bank ID" if earlier is not None else "neither has a bank ID"
+    where = f" row {earlier} of this import" if earlier is not None else ""
+    # The fields that met on both sides: a row with a payee meets a
+    # payee-less entry on their narrations, and a narration-only row meets
+    # an entry on its payee, so the row alone cannot name them (w5/824).
+    payee, narration = _match_text(entry.payee), _match_text(entry.narration)
+    if payee and payee == _match_text(twin.payee):
+        return f"Date, payee and source amount match{where}; {ids}."
+    if narration == _match_text(twin.narration):
+        return f"Date, narration and source amount match{where}; {ids}."
+    field, its = ("payee", "narration") if payee and payee == _match_text(twin.narration) else ("narration", "payee")
+    other = where.lstrip() or "the ledger entry"
+    return f"Date and source amount match {other}, and this row's {field} is its {its}; {ids}."
+
+
+def _carries_bank_id(meta: dict[str, Any], keys: list[str]) -> bool:
+    """Whether a row's metadata holds an ID a bank issued, not one generated from its content."""
+    stored = meta.get("import-id")
+    return _native_import_id(meta, keys) is not None or (
+        _supplied(stored) and _GENERATED_ID.fullmatch(str(stored)) is None
+    )
+
+
+def _is_native_identity(key: tuple[str, str, str]) -> bool:
+    """A bank's or importer's own id, unique only within the account that issued it."""
+    return key[1] in {"bank", "import-id"} and not _is_generated_identity(key)
+
+
+#: How far apart the two sides of one transfer may post and still read as one.
+_TRANSFER_DAYS = 7
+
+#: How far a ledger entry's date may sit from its row's under one bank id and
+#: still be that row with its date corrected, rather than the id reused (w5/599).
+_REUSED_REFERENCE_DAYS = 7
+
+
+def _nearest(entries: list[Any], entry: Any, account: str, fingerprint: tuple[Any, ...]) -> Any:
+    """Of the entries under one bank id, the one with this row's source amounts dated nearest it."""
+    agreeing = [found for found in entries if _legs_agree(fingerprint[3], _fingerprint(found, account)[3])]
+    return min(agreeing or entries, key=lambda found: abs((entry.date - found.date).days))
+
+
+def _issued_elsewhere(entry: Any, account: str, balance_roots: tuple[str, ...]) -> bool:
+    """Whether another account issued the native ids of an entry that posts to `account`.
+
+    bea writes the source posting first, so an entry whose first posting is
+    another balance-sheet account is that account's import, a transfer, and
+    its bank id is scoped there: checking's `1001` deduped savings' own
+    `1001`, a different deposit, as an exact duplicate (w5/598). An income or
+    expense leg first is no such evidence: some importers list it first. Nor
+    is a first posting anywhere under `account`: a brokerage importer filed
+    under `Assets:Broker` lists its `Assets:Broker:HOOL` leg first, and its own
+    re-import was held as the other side of a transfer (w5/818).
+    """
+    first = entry.postings[0] if entry.postings else None
+    if first is None or first.account == account or first.account.startswith(f"{account}:"):
+        return False
+    return first.account.split(":", 1)[0] in balance_roots
+
+
+def _transfer_side(
+    ids: list[tuple[str, str, str]],
+    transfer_ids: dict[tuple[str, str, str], list[Any]],
+    entry: Any,
+    account: str,
+    fingerprint: tuple[Any, ...],
+    owns: Callable[[Any], bool] | None = None,
+) -> tuple[tuple[str, str, str], Any] | None:
+    """A transfer whose other side may be this row: its issuer's id, the same amount here, days apart at most.
+
+    Some banks give both legs of a transfer one reference, so the id is kept
+    as evidence, but only for review: the same id on another date or amount
+    is another transaction.
+
+    Every transfer under an id is kept, nearest first: a reference reused by
+    one issuer, or two issuers' transfers, used to leave only the last one
+    written, and a receiving row dated near an earlier transfer found nothing
+    (w5/975). `owns` is the batch's reservation: a transfer is offered only to the row the
+    whole statement pairs it with, so a gift sharing its reference is not it (w5/976).
+    """
+    for key in ids:
+        for found in sorted(transfer_ids.get(key, []), key=lambda other: abs((other.date - entry.date).days)):
+            if (
+                (owns is None or owns(found))
+                and abs((found.date - entry.date).days) <= _TRANSFER_DAYS
+                and _transfer_legs_agree(fingerprint[3], _fingerprint(found, account)[3])
+            ):
+                return key, found
+    return None
+
+
+#: How far apart two banks may date one transfer's sides when only the amount pairs them.
+_COUNTERPART_DAYS = 3
+
+
+def _amounts_key(fingerprint: tuple[Any, ...]) -> tuple[str, ...]:
+    """The source amounts, summed by currency and price: one sale booked across lots is one amount (w5/603)."""
+    totals: dict[tuple[str, str], Decimal] = {}
+    for text, _, _ in fingerprint[3]:
+        number, currency, price = _units_of(text)
+        totals[currency, price] = totals.get((currency, price), Decimal(0)) + number
+    return tuple(
+        sorted(
+            f"{_exact_amount(number, currency)}{f' @ {price}' if price else ''}"
+            for (currency, price), number in totals.items()
+        )
+    )
+
+
+def _blind_key(legs: Sequence[_Leg]) -> tuple[str, ...]:
+    """The source amounts summed by currency alone, the price and lot a leg states left out (w5/931)."""
+    totals: dict[str, Decimal] = {}
+    for text, _, _ in legs:
+        number, currency, _price = _units_of(text)
+        totals[currency] = totals.get(currency, Decimal(0)) + number
+    return tuple(sorted(_exact_amount(number, currency) for currency, number in totals.items()))
+
+
+def _transfer_legs_agree(ours: Sequence[_Leg], theirs: Sequence[_Leg]) -> bool:
+    """Whether a statement row is the other side of a booked transfer's cash movement.
+
+    A bank states the units it moved, not the exchange price or lot the other
+    side's booking attached to them, so a row that states neither agrees with
+    any price or cost on the booked posting: the booked `100 EUR @ 1.10 USD`
+    is the 100 EUR the receiving statement lists, and booking it again doubled
+    the cash. A row that does state a price or lot is compared as written.
+    Source-fact comparison under a native ID stays strict (w5/931).
+    """
+    if _blind_key(ours) != _blind_key(theirs):
+        return False
+    if all(" @" not in text and (lot is None or all(field is None for field in lot)) for text, lot, _ in ours):
+        return True
+    return _legs_agree(ours, theirs)
+
+
+def _transfer_counterpart(
+    counterparts: dict[tuple[str, ...], list[Any]],
+    entry: Any,
+    account: str,
+    fingerprint: tuple[Any, ...],
+    paired: Callable[[Any], int | None],
+    index: int,
+) -> Any:
+    """A transfer another account's import wrote that posts this row's amount here, days apart at most.
+
+    "TRANSFER TO SAVINGS" and "TRANSFER FROM CHECKING" share no word, so the
+    second side of every transfer imported from both banks was booked again
+    with exit 0 (w5/600). For review only: the same amount near the same day
+    can be a separate payment. A transfer has one other side, so it is offered
+    only to row `index` when `paired` names that row: one transfer taken for
+    every same-amount row near it cost a deposit beside it under `--duplicates
+    skip` (w5/821). The nearest transfer comes first.
+    """
+    near = [
+        found
+        for found in reversed(counterparts.get(_blind_key(fingerprint[3]), []))
+        if abs((found.date - entry.date).days) <= _COUNTERPART_DAYS
+        and _transfer_legs_agree(fingerprint[3], _fingerprint(found, account)[3])
+    ]
+    near.sort(key=lambda found: abs((found.date - entry.date).days))
+    return next((found for found in near if paired(found) == index), None)
+
+
+def _assign_counterparts(
+    counterparts: dict[tuple[str, ...], list[Any]],
+    transfer_ids: dict[tuple[str, str, str], list[Any]],
+    rows: Sequence[Any],
+    account: str,
+    keys: list[str],
+) -> dict[int, int]:
+    """Which row of this import is each transfer's other side, one to one: `id(transfer)` to row index.
+
+    A transfer sharing its issuer's reference with a row is that row's other
+    side whatever else sits nearer, so those pairs are fixed first. The rest
+    pair by date, nearest first, and the earlier row and transfer when two
+    are as near; a transfer and a row are each used once. Picking each
+    transfer's nearest row alone sent two transfers to one row and left the
+    other row booked as a third transfer, and a same-day deposit took the
+    transfer its shared reference already named (w5/882).
+    """
+    from beancount.core.data import Transaction
+
+    prints: dict[int, tuple[Any, ...]] = {}
+    for index, row in enumerate(rows):
+        if isinstance(row, Transaction) and _source_legs(row, account):
+            try:
+                prints[index] = _fingerprint(row, account)
+            except LedgerError:
+                continue
+    assigned: dict[int, int] = {}
+    taken: set[int] = set()
+    # Rows sharing a transfer's reference compete for it: the row that posts
+    # to the transfer's own source account is its other side, then the nearer
+    # date, then the earlier row. Handing it to whichever row came first gave
+    # a gift that reused the reference the transfer, and skipped the gift
+    # (w5/976).
+    shared: list[tuple[int, int, int, Any]] = []
+    for index, printed in prints.items():
+        ids = _identities(rows[index], account, keys)
+        for key in ids:
+            for found in transfer_ids.get(key, []):
+                if abs((found.date - rows[index].date).days) <= _TRANSFER_DAYS and _transfer_legs_agree(
+                    printed[3], _fingerprint(found, account)[3]
+                ):
+                    source = found.postings[0].account
+                    posts_back = any(posting.account == source for posting in rows[index].postings)
+                    shared.append((0 if posts_back else 1, abs((found.date - rows[index].date).days), index, found))
+    for _back, _days, index, found in sorted(shared, key=lambda item: item[:3]):
+        if index not in taken and id(found) not in assigned:
+            assigned[id(found)] = index
+            taken.add(index)
+    candidates: list[tuple[int, int, int, Any]] = []
+    transfers = {id(found): found for found_list in counterparts.values() for found in found_list}
+    for order, found in enumerate(transfers.values()):
+        if id(found) in assigned:
+            continue
+        legs = _fingerprint(found, account)
+        for index, printed in prints.items():
+            days = abs((found.date - rows[index].date).days)
+            if index in taken or days > _COUNTERPART_DAYS:
+                continue
+            if _transfer_legs_agree(printed[3], legs[3]):
+                candidates.append((days, index, order, found))
+    for _days, index, _order, found in sorted(candidates, key=lambda item: item[:3]):
+        if index not in taken and id(found) not in assigned:
+            assigned[id(found)] = index
+            taken.add(index)
+    return assigned
+
+
+def _relative_days(written: Any, row: Any) -> str:
+    days = (row - written).days
+    if days == 0:
+        return "the same day"
+    return f"{abs(days)} day{'s' if abs(days) != 1 else ''} {'earlier' if days > 0 else 'later'}"
+
+
+def _under_id(
+    key: tuple[str, str, str],
+    identities: dict[tuple[str, str, str], Any],
+    dated: dict[tuple[str, str, str], list[Any]],
+    entry: Any,
+    account: str,
+    fingerprint: tuple[Any, ...],
+    lookup_only: bool,
+    source: Callable[..., list[Any]] | None = None,
+    open_lots: bool = False,
+) -> Any:
+    """The entry a native ID names for this row: the nearest one under it that agrees, else the latest.
+
+    A reused reference names several entries, and judging the row against the
+    latest alone made January's re-import a conflict with February's
+    different amount, which held back every other row of the file (w5/822).
+
+    The loaded entries are the ledger after its plugins and the loader's
+    arithmetic: a filtered transaction is gone, a stripped price or an
+    allocated template differs, a wide negative amount is rounded. When none
+    of them agrees, the transactions the files spell decide (w5/881), so a
+    row already written is a duplicate, and a real change still conflicts.
+    """
+    found = identities.get(key)
+    if found is not None and not _is_native_identity(key):
+        return found
+
+    def spelled(identity: tuple[str, str, str], **kwargs: bool) -> list[Any]:
+        assert source is not None
+        return source(identity, **kwargs)
+
+    def stated(rows: list[Any]) -> list[Any]:
+        # A row whose source amount even booking could not complete has
+        # nothing to compare an explicit incoming amount with; it still owns
+        # its ID (w5/974).
+        return [other for other in rows if _completed(other, account)]
+
+    agreeing = [
+        other for other in dated.get(key, []) if _same_row(key, other, account, fingerprint, lookup_only=lookup_only)
+    ]
+    written: list[Any] = []
+    if not agreeing and source is not None:
+        written = spelled(key)
+        agreeing = [other for other in written if _same_row(key, other, account, fingerprint, lookup_only=lookup_only)]
+    if agreeing and _is_native_identity(key) and source is not None:
+        # A plugin's rewrite of the written row can agree with a different bank
+        # amount, so the file's own row under the ID has the last word: when
+        # it exists and nothing it spells agrees, the row is a change (w5/996).
+        written = stated(spelled(key))
+        if written and not any(
+            _same_row(key, other, account, fingerprint, lookup_only=lookup_only) for other in written
+        ):
+            return min(written, key=lambda other: abs((entry.date - other.date).days))
+    if agreeing:
+        return min(agreeing, key=lambda other: abs((entry.date - other.date).days))
+    # A plugin may have filtered the written row out of the loaded view. The
+    # file still holds it under this ID, so a changed row is a conflict with
+    # it, as it is with a row the view keeps (w5/973).
+    if found is None and written:
+        return min(written, key=lambda other: abs((entry.date - other.date).days))
+    # A written sale with an open cost selector (`{USD}`) is not in the index
+    # above, since its booked lot is only known to the loaded view. When that
+    # view has nothing under the ID at all, nothing contradicts it, and it is
+    # the row already imported (w5/974).
+    if found is None and open_lots and source is not None:
+        unselected = spelled(key, open_lots=True)
+        agreeing = [
+            other for other in unselected if _same_row(key, other, account, fingerprint, lookup_only=lookup_only)
+        ]
+        pool = agreeing or unselected
+        if pool:
+            return min(pool, key=lambda other: abs((entry.date - other.date).days))
+    return found
+
+
+def _completed(entry: Any, account: str) -> bool:
+    """Whether every source posting of a row states its units, as booking leaves them."""
+    return all(_has_explicit_units(leg) for leg in _source_legs(entry, account))
+
+
+def _authored_directive_keys(snapshot: Any) -> set[str]:
+    """What the ledger's files declare besides transactions and prices, as comparable keys.
+
+    Read from the files, not the loaded view: a plugin that filters or
+    rewrites a note, event or custom directive made an identical authored one
+    append every run, and a change matching only the rewritten view read as
+    already there (w5/1000).
+    """
+    from beancount.core.data import Price, Transaction
+    from beancount.parser import parser
+
+    from bea_engine.ledger.reader import member_text
+
+    keys: set[str] = set()
+    for path, content in sorted(snapshot.contents.items()):
+        # An encrypted member is read decrypted, as the loader reads it (w1/503).
+        text = member_text(path, content)
+        if text is None:
+            continue
+        parsed, _, _ = parser.parse_string(unicodedata.normalize("NFC", text), report_filename=str(path))
+        base = Path(path).parent
+        keys.update(_directive_key(entry, base) for entry in parsed if not isinstance(entry, Transaction | Price))
+    return keys
+
+
+def _written_identities(
+    snapshot: Any, account: str, keys: list[str], balance_roots: tuple[str, ...], options: Any
+) -> tuple[dict[tuple[str, str, str], list[Any]], dict[tuple[str, str, str], list[Any]]]:
+    """The ledger's own transactions by stable ID, read from the files without plugins or rounding.
+
+    Two indexes: rows whose lots are stated, and rows with an open cost
+    selector, which agree with any lot and so are only evidence where the
+    loaded view holds nothing under the ID (w5/974).
+
+    Parsed at full precision: the default 28 digits rounded a wide negative
+    amount on reload, so an unchanged re-import read as changed data.
+
+    A row that leaves a source amount to booking is held as the files book
+    it, before any plugin runs: summing the other postings missed the
+    tolerance booking rounds to (w5/1005), the lot an open selector takes,
+    and a missing amount booking splits by currency (w5/974).
+    """
+    from decimal import MAX_PREC, localcontext
+
+    from beancount.core.data import Transaction
+    from beancount.parser import parser
+
+    from bea_engine.ledger.reader import member_text
+
+    index: dict[tuple[str, str, str], list[Any]] = {}
+    open_index: dict[tuple[str, str, str], list[Any]] = {}
+    authored: list[Any] = []
+    incomplete: list[tuple[Any, list[tuple[str, str, str]], bool]] = []
+    for path, content in sorted(snapshot.contents.items()):
+        # A BOM before the first directive is no part of it, and left in, the
+        # parser read that transaction as nothing, so an unchanged repeat
+        # import was written again (w5/972). An encrypted member is read
+        # decrypted, as the loader reads it (w1/503).
+        text = member_text(path, content)
+        if text is None:
+            continue
+        with localcontext() as exact:
+            exact.prec = MAX_PREC
+            parsed, _, _ = parser.parse_string(unicodedata.normalize("NFC", text), report_filename=str(path))
+        authored.extend(parsed)
+        for raw in parsed:
+            if not isinstance(raw, Transaction) or not _source_legs(raw, account):
+                continue
+            # An open lot (`{}`) agrees with any value; the booked entry knows
+            # which lot it took, so only the loaded view can tell a changed one.
+            has_open_lot = any(
+                (stated := _lot_stated(leg)) is not None and stated[0] is None and stated[1] is None
+                for leg in raw.postings
+                if _has_explicit_units(leg)
+            )
+            written = normalize_entry_strings(raw)
+            elsewhere = _issued_elsewhere(written, account, balance_roots)
+            owned = [
+                identity
+                for identity in _identities(written, account, keys)
+                if not (elsewhere and _is_native_identity(identity))
+            ]
+            if owned and not _completed(written, account):
+                incomplete.append((written, owned, has_open_lot))
+                continue
+            for identity in owned:
+                (open_index if has_open_lot else index).setdefault(identity, []).append(written)
+    booked = _booked_by_line(authored, options) if incomplete else {}
+    for written, owned, has_open_lot in incomplete:
+        twin = booked.get((written.meta.get("filename"), written.meta.get("lineno")))
+        held = normalize_entry_strings(twin) if twin is not None else written
+        for identity in owned:
+            (open_index if has_open_lot else index).setdefault(identity, []).append(held)
+    return index, open_index
+
+
+def _booked_by_line(authored: list[Any], options: Any) -> dict[tuple[Any, Any], Any]:
+    """The authored transactions as native booking completes them, by file and line.
+
+    Booking runs before any plugin, so the files alone decide it. A row
+    booking refuses has no entry here.
+    """
+    from beancount.core import data
+    from beancount.parser import booking
+
+    entries, errors = booking.book(data.sorted(authored), options)  # type: ignore[no-untyped-call]
+    refused = {
+        (entry.meta.get("filename"), entry.meta.get("lineno"))
+        for error in errors
+        if (entry := getattr(error, "entry", None)) is not None
+    }
+    return {
+        line: entry
+        for entry in entries
+        if isinstance(entry, data.Transaction)
+        and (line := (entry.meta.get("filename"), entry.meta.get("lineno"))) not in refused
+    }
+
+
+def _same_row(
+    key: tuple[str, str, str], found: Any, account: str, fingerprint: tuple[Any, ...], *, lookup_only: bool
+) -> bool:
+    """Whether an id hit names the same source row rather than changed data.
+
+    Canonical hashes already identify the original source row; mutable ledger
+    fields cannot invalidate that proof. Older lookup-only hashes retain the
+    date/amount guard against lossy collisions. Native IDs compare exact source
+    amounts and commodities, allowing date and description cleanup. Pre-release
+    file identities retain their full-content comparison.
+    """
+    generated = _is_generated_identity(key)
+    if generated and not lookup_only:
+        return True
+    if not _completed(found, account):
+        return False
+    found_print = _fingerprint(found, account)
+    if not _legs_agree(fingerprint[3], found_print[3]):
+        return False
+    if generated:
+        # An older id spelled a description without framing its `|`, so it can
+        # name a different payee and narration split; those must agree (w5/900).
+        if lookup_only and _needs_framing(found_print[1], found_print[2], fingerprint[1], fingerprint[2]):
+            return bool(found_print[:3] == fingerprint[:3])
+        return bool(found_print[0] == fingerprint[0])
+    if key[1] in {"bank", "import-id"}:
+        return True
+    return found_print[:3] == fingerprint[:3]
+
+
+def _valid_account(name: str, option: str, roots: tuple[str, ...]) -> str:
+    """Validate an account name the way the loader will, saying which option named it.
+
+    Import used to skip this check entirely. An unopenable name — a space, a
+    lowercase root, an illegal character — is trivially absent from the set of
+    opened accounts, so every row came back `blocked` with "is not open" and a
+    `bea add open` remedy that `add` itself refuses. A name no `open` directive
+    could ever make valid is a usage error, not an unopened account, and this
+    is the validator `add` has always used for it.
+    """
+    from bea_engine.ledger.text import parse_account
+
+    try:
+        return parse_account(name, roots)
+    except UsageError as exc:
+        raise UsageError(f"{option}: {exc}") from None
+
+
+def _row_currency(existing: list[Any], account: str, options: Any, *, checked: bool = True) -> str | None:
+    """The commodity an imported row posts when no currency column names one.
+
+    The source account decides before the ledger does: an account opened for a
+    single currency *is* the commodity its statement is denominated in, and
+    reaching for the ledger's single `operating_currency` instead booked every
+    euro line of a euro account as dollars — exit 0, green `bea check`, wrong
+    money. The operating currency stays the fallback for an account opened for
+    any commodity; `None` leaves the row to the currency column or a refusal.
+    """
+    from beancount.core.data import Open
+
+    opened: set[str] | None = set()
+    for entry in existing:
+        if isinstance(entry, Open) and entry.account == account:
+            if not entry.currencies:
+                opened = None
+                break
+            opened = (opened or set()) | set(entry.currencies)
+    if opened is not None and len(opened) == 1:
+        return next(iter(opened))
+    # Checked only when nothing else can name the row's commodity: a mapped
+    # currency column makes this fallback one no row may need.
+    operating = checked_operating_currencies(options) if checked else list(options.get("operating_currency") or ())
+    return operating[0] if len(operating) == 1 else None
+
+
+def _known_currencies(existing: list[Any], operating: list[str]) -> frozenset[str]:
+    """Commodities the ledger names: declared, opened for, posted, priced, or operating."""
+    from beancount.core.data import Commodity, Open, Price, Transaction
+
+    known = set(operating)
+    for entry in existing:
+        if isinstance(entry, Commodity):
+            known.add(entry.currency)
+        elif isinstance(entry, Open):
+            known.update(entry.currencies or ())
+        elif isinstance(entry, Price):
+            known.update((entry.currency, entry.amount.currency))
+        elif isinstance(entry, Transaction):
+            known.update(posting.units.currency for posting in entry.postings if posting.units is not None)
+    return frozenset(currency for currency in known if isinstance(currency, str))
+
+
+def _posting_currency(posting: Any, entry: Any) -> str | None:
+    """The currency a posting carries, or the one Beancount will infer for an amountless leg.
+
+    An importer may leave the categorized leg without an amount. Interpolation
+    fills it with the balancing weight, so its currency is the single weight
+    currency of the other legs; with several, it cannot be told before booking.
+    """
+    from beancount.core.number import MISSING
+
+    if posting.units is not None and posting.units.currency is not MISSING:
+        return str(posting.units.currency)
+    weights = set()
+    for other in entry.postings:
+        if other.units is None or other.units.currency is MISSING:
+            continue
+        if other.cost is not None and getattr(other.cost, "currency", None):
+            weights.add(other.cost.currency)
+        elif other.price is not None:
+            weights.add(other.price.currency)
+        else:
+            weights.add(other.units.currency)
+    return str(next(iter(weights))) if len(weights) == 1 else None
+
+
+def _open_currencies(entries: list[Any], open_type: Any) -> dict[str, set[str] | None]:
+    """Per opened account, the currencies its `open` directives allow; None for any."""
+    opened: dict[str, set[str] | None] = {}
+    for entry in entries:
+        if not isinstance(entry, open_type):
+            continue
+        entry = normalize_entry_strings(entry)
+        if not entry.currencies:
+            opened[entry.account] = None
+        else:
+            previous = opened.get(entry.account, set())
+            if previous is not None:
+                opened[entry.account] = previous | set(entry.currencies)
+    return opened
+
+
+def _active_windows(entries: list[Any]) -> dict[str, tuple[Any, Any]]:
+    """Each account's `open` and, if any, `close`: the dates a posting to it is valid."""
+    from beancount.core.data import Close, Open
+
+    windows: dict[str, tuple[Any, Any]] = {}
+    for entry in entries:
+        if isinstance(entry, Open) and entry.account not in windows:
+            windows[normalize_entry_strings(entry).account] = (entry, None)
+        elif isinstance(entry, Close):
+            account = normalize_entry_strings(entry).account
+            if account in windows:
+                windows[account] = (windows[account][0], entry)
+    return windows
+
+
+_IMPORT_ROW = "__bea_import_row__"
+"""Meta key on a reloaded directive the import's own rows wrote: that row's number."""
+
+
+def _entries_after(
+    snapshot: ledger_write.LedgerSnapshot, target: Path, original: bytes, texts: list[str], rows: list[int]
+) -> list[Any]:
+    """The ledger's entries with `texts` (rows `rows`) appended, plugins applied; nothing is written.
+
+    Errors are not this load's business: an account nothing opens is simply
+    absent from the result, and the append is validated on its own afterwards.
+
+    Each entry names its real file, and one the appended rows wrote names its
+    row: a blocked row's reason cited the open as `.bea-<hex>.tmp:9`, a
+    staging file gone when the command returned (w5/636). A plugin that ends
+    this load refuses the import as validating it would, at the ledger's own
+    plugin line (w1/526).
+    """
+    from bea_engine import managed_load
+
+    ledger_write.refuse_cache_over_ledger(target, snapshot.contents, snapshot.patterns)
+    with ledger_write.candidate_file(target, ledger_write.decoded_append(target, original, texts)) as candidate:
+        try:
+            with snapshot.staged(candidate, target) as (root, staged):
+                entries, _, _ = managed_load.load_file(root)
+        except PluginExited as exc:
+            raise LedgerError(
+                "Import would leave the ledger invalid; nothing was written.", details=exc.details
+            ) from None
+    back = {str(copy): str(source) for copy, source in staged.items()}
+    spans = list(zip(ledger_write.appended_spans(original, texts), rows, strict=True))
+    # Every name the destination goes by: the load names it as the root was
+    # spelled, through a linked directory, while `target` is resolved, so no
+    # appended row matched and a blocked row cited a line only the staged
+    # copy has (w5/856).
+    written = {os.path.normpath(target)} | {
+        os.path.normpath(path) for path in snapshot.contents if snapshot._stands_for(path, target)
+    }
+    result = []
+    for entry in entries:
+        entry = managed_load._remap_entry(entry, back)
+        meta = getattr(entry, "meta", None) or {}
+        if os.path.normpath(str(meta.get("filename"))) in written and isinstance(meta.get("lineno"), int):
+            row = next((row for (first, last), row in spans if first <= meta["lineno"] <= last), None)
+            if row is not None:
+                entry = entry._replace(meta={**meta, _IMPORT_ROW: row})
+        result.append(entry)
+    return result
+
+
+def _blocked_summary(blocked: int, padded: int) -> str:
+    """The apply refusal's sentence about blocked rows, naming each cause that applies (w5/873)."""
+    if not blocked:
+        return ""
+    causes = []
+    if blocked > padded:
+        causes.append(
+            "an unopened account or a currency mismatch"
+            if blocked - padded == 1
+            else "unopened accounts or currency mismatches"
+        )
+    if padded:
+        causes.append(
+            "a pad that would silently fill the gap" if padded == 1 else "pads that would silently fill the gap"
+        )
+    rows = "1 row is" if blocked == 1 else f"{blocked} rows are"
+    return f" {rows} blocked by {' and '.join(causes)}; resolve {'it' if blocked == 1 else 'them'} first."
+
+
+def _padded_balance_reason(balance: Any, entries: list[Any], options: Any, *, ledger: Path) -> str | None:
+    """Why a used pad would silently fill this imported assertion's gap, or None.
+
+    The rule `add balance` refuses by (w5/796): a pad an earlier assertion
+    already used still pads a currency it has not padded yet. A staged pad,
+    no assertion on the account between it and this one, completes silently
+    as the two-step intends.
+    """
+
+    from bea_engine.ledger.adding import _balance_tolerance, _covering_pad, _plain, pad_already_used
+
+    account, date = balance.account, balance.date
+    number, currency = balance.amount.number, balance.amount.currency
+    cover = _covering_pad(entries, account, date, currency)
+    if cover is None:
+        return None
+    held = ledger_write.book_units(entries, account, currency, date)
+    if abs(number - held) <= _balance_tolerance(balance, options):
+        return None
+    if not pad_already_used(entries, account, cover.date, date, currency):
+        return None
+    pad_at = f"{cover.meta.get('filename')}:{cover.meta.get('lineno')}"
+    return (
+        f"{account} holds {_plain(held)} {currency} on {date} but this row asserts {_plain(number)}; the pad at "
+        f"{pad_at} ({cover.date} from {cover.source_account}) would silently insert the {_plain(number - held)} "
+        f"{currency} difference. Fix the statement amount or record the missing transaction; "
+        f"{bea_command(ledger)} add balance --account {shlex.quote(account)} --date {date.isoformat()} "
+        f"--amount {shlex.quote(f'{_plain(number)} {currency}')} --pad-from {shlex.quote(cover.source_account)} "
+        "pads it explicitly."
+    )
+
+
+def _entry_accounts(entry: Any, *, active_only: bool = False) -> list[tuple[str, str | None]]:
+    """Each account an imported directive needs open, with the currency it puts there when known.
+
+    Only transactions were checked, so an importer's closing `balance` or a
+    `note` on a never-opened account was counted ready and then failed the
+    whole `--apply` with exit 1 (w5/351). A note or document may follow a
+    close, as Beancount allows, so `active_only` leaves them out.
+    """
+    from beancount.core.data import Balance, Close, Document, Note, Pad, Transaction
+
+    if isinstance(entry, Transaction):
+        return [(posting.account, _posting_currency(posting, entry)) for posting in entry.postings]
+    if isinstance(entry, Balance):
+        return [(entry.account, entry.amount.currency)]
+    if isinstance(entry, Pad):
+        return [(entry.account, None), (entry.source_account, None)]
+    if isinstance(entry, Close):
+        return [(entry.account, None)]
+    if isinstance(entry, Note | Document) and not active_only:
+        return [(entry.account, None)]
+    return []
+
+
+def _first_uses(entries: list[Any], transaction: Any) -> dict[str, tuple[Any, list[str] | None]]:
+    """Per account, the earliest date any row of this import posts to it, and the currencies posted.
+
+    A blocked row's `add open` remedy has to fix the import it was printed
+    for. Dated per row, the first suggestion of a newest-first export opened
+    the account after the older rows, and the retry failed on an inactive
+    account that only a hand edit could clear (w5/076). The currencies are
+    None when any posting's cannot be told before booking.
+    """
+    uses: dict[str, tuple[Any, list[str] | None]] = {}
+    for entry in entries:
+        posts = isinstance(entry, transaction)
+        for name, currency in _entry_accounts(entry):
+            date, currencies = uses.get(name, (entry.date, []))
+            # Only a posting's unknown currency leaves the constraint open; a
+            # note or document names no currency at all.
+            if posts and (currency is None or currencies is None):
+                currencies = None
+            elif currency is not None and currencies is not None and currency not in currencies:
+                currencies = [*currencies, currency]
+            uses[name] = (min(date, entry.date), currencies)
+    return uses
+
+
+def _blocked_reason(
+    entry: Any,
+    open_currencies: dict[str, set[str] | None],
+    roots: tuple[str, ...],
+    first_uses: dict[str, tuple[Any, list[str] | None]],
+    stage_opens: bool = False,
+    *,
+    ledger: Path,
+    source: str | None = None,
+    currency_column: str | None = None,
+    windows: dict[str, tuple[Any, Any]] | None = None,
+    lifecycles: dict[str, list[Any]] | None = None,
+    opening_balances: dict[tuple[str, Any], list[Any]] | None = None,
+) -> str | None:
+    """Why a transaction cannot be written, or None when its accounts allow it.
+
+    Names each unopened account with the `bea add open` line that fixes it,
+    and each currency the account's open directive does not allow. The line is
+    one command per account, dated and constrained for every row of the import
+    that posts there. `stage_opens` is a ledger loading `nounused`, where the
+    open is refused until used unless staged with `--allow-errors`. An account
+    under a root the ledger does not use (from a Python importer) gets no
+    `add open` remedy: that command would refuse it too. `currency_column`
+    is the CSV column that named this row's commodity, if one did.
+    """
+    invalid = _invalid_name(entry)
+    if invalid is not None:
+        chose = (
+            "Correct the rule, category column or --default-account that chose it."
+            if source is not None
+            else "The importer has to return a valid one."
+        )
+        return f"{invalid.rstrip('.')}. {chose}"
+    referenced = _entry_accounts(entry)
+    missing = sorted({name for name, _ in referenced if name not in open_currencies})
+    foreign = [name for name in missing if name.split(":", 1)[0] not in roots]
+    if foreign:
+        return unknown_root_message(foreign[0], roots)
+    reasons = []
+    if missing:
+        for name in missing:
+            if (problem := new_account_format_problem(name)) is not None:
+                return problem
+        remedies = []
+        flag = " --allow-errors" if stage_opens else ""
+        bea = bea_command(ledger)
+        for name in missing:
+            opened, currencies = first_uses.get(name, (entry.date, None))
+            # Quoted so the line survives a paste into a shell. Valid account
+            # names hold no spaces, so this is belt-and-braces now that invalid
+            # names are refused up front — but a suggestion that only sometimes
+            # pastes cleanly is worse than one that always does.
+            constraint = "".join(f" -c {currency}" for currency in sorted(currencies or ()))
+            remedies.append(
+                f"{bea} add open --account {shlex.quote(name)} --date {opened.isoformat()}{constraint}{flag}"
+            )
+        quoted = ", ".join(f"'{name}'" for name in missing)
+        noun = "Account" if len(missing) == 1 else "Accounts"
+        verb = "is" if len(missing) == 1 else "are"
+        reasons.append(f"{noun} {quoted} {verb} not open. Run: {'; '.join(remedies)}.")
+    inactive = _inactive_reason(entry, windows or {}, first_uses, source, lifecycles, opening_balances)
+    if inactive is not None:
+        reasons.append(inactive)
+    if reasons:
+        return " ".join(reasons)
+    for name, currency in referenced:
+        allowed = open_currencies.get(name)
+        # A currency that cannot be told before booking is validation's to judge.
+        if allowed is not None and currency is not None and currency not in allowed:
+            choices = ", ".join(sorted(allowed))
+            instead = choices if len(allowed) == 1 else f"one of {choices}"
+            # Widening the open directive is the last remedy offered, not the
+            # first: following it relabels foreign money as the wrong commodity.
+            # `currency=` sets every posting's commodity, so it is the fix only
+            # on a CSV run's source account; a Python importer cannot take
+            # `--csv` at all, and on a category account it moved the block to
+            # the source account (w5/318).
+            blocked = f"Cannot post {currency} to '{name}' (open for {choices} only)."
+            widen = f"or add {currency} to its open directive"
+            if source is not None and name == source and currency_column is not None:
+                # The export states the row's currency itself: `currency=CODE`
+                # would relabel that money, not correct it (w1/280).
+                return (
+                    f"{blocked} The export's {currency_column} column names {currency} for this row; import "
+                    f"{currency} rows into an account open for {currency} with --account, {widen}."
+                )
+            if source is not None and name == source:
+                return (
+                    f"{blocked} Post {instead} instead — name the row's commodity with --csv currency=CODE — {widen}."
+                )
+            if source is not None:
+                return (
+                    f"{blocked} Book the row to an account open for {currency} — change the rule, category "
+                    f"column or --default-account that chose '{name}' — {widen}."
+                )
+            return (
+                f"{blocked} The importer posts {currency} there: have it post {instead}, or book the row "
+                f"to an account open for {currency} — {widen}."
+            )
+    return None
+
+
+def _invalid_name(entry: Any) -> str | None:
+    """`add`'s refusal for the first account or commodity no ledger can hold, or None.
+
+    Only membership in the ledger's opens was asked, so an importer's
+    `Expenses:food stuff` or `usd` was "not open", with an `add open` or
+    widen-the-open remedy that `add` refuses (w5/637, the importer side of
+    w3-routine/386). These are the validators `add` uses.
+    """
+    from beancount.core.data import Balance, Transaction
+
+    from bea_engine.ledger.text import parse_account, require_commodity
+
+    for name, _ in _entry_accounts(entry):
+        try:
+            parse_account(name)
+        except UsageError as exc:
+            return str(exc)
+    currencies: list[Any] = []
+    if isinstance(entry, Transaction):
+        for posting in entry.postings:
+            currencies += [getattr(value, "currency", None) for value in (posting.units, posting.cost, posting.price)]
+    elif isinstance(entry, Balance):
+        currencies.append(entry.amount.currency)
+    for currency in currencies:
+        if isinstance(currency, str):
+            try:
+                require_commodity(currency)
+            except ValueError as exc:
+                return str(exc)
+    return None
+
+
+def _opening_balances(entries: list[Any], source: str, equity_root: str) -> dict[tuple[str, Any], list[Any]]:
+    """Index init's written opening transactions once, for each source account and date.
+
+    A later balance can double-count imported history. Only the template's
+    narration and equity counter-account identify that transaction; a generic
+    transaction on the open date is not an opening-balance remedy (w5/692).
+    """
+    from beancount.core.data import Transaction
+
+    balances: dict[tuple[str, Any], list[Any]] = {}
+    for entry in entries:
+        if not isinstance(entry, Transaction) or entry.narration != "Opening balances":
+            continue
+        entry = normalize_entry_strings(entry)
+        if any(post.account == f"{equity_root}:OpeningBalances" for post in entry.postings):
+            for name in dict.fromkeys(post.account for post in _source_legs(entry, source)):
+                balances.setdefault((name, entry.date), []).append(entry)
+    return balances
+
+
+def _inactive_reason(
+    entry: Any,
+    windows: dict[str, tuple[Any, Any]],
+    first_uses: dict[str, tuple[Any, list[str] | None]],
+    source: str | None,
+    lifecycles: dict[str, list[Any]] | None = None,
+    opening_balances: dict[tuple[str, Any], list[Any]] | None = None,
+) -> str | None:
+    """Why a posting's account cannot take this row's date, though it is opened.
+
+    Only "is there an `open`" was asked, so a rule account closed before the
+    row, or opened after it, previewed the row as ready and then failed the
+    whole `--apply` with exit 1, valid rows and all (w5/339).
+    """
+    reasons = []
+    for name in dict.fromkeys(name for name, _ in _entry_accounts(entry, active_only=True)):
+        window = windows.get(name)
+        if window is None:
+            continue
+        opened, closed = window
+        if entry.date < opened.date:
+            earliest = first_uses.get(name, (entry.date, None))[0]
+            reasons.append(
+                f"Account '{name}' opens {opened.date} ({_where(opened)}), after this row's "
+                f"{entry.date}. Re-date that open to {min(earliest, entry.date)} or earlier."
+            )
+            for balance in (opening_balances or {}).get((name, opened.date), []):
+                reasons.append(
+                    f"Review the 'Opening balances' transaction dated {balance.date} ({_where(balance)}): "
+                    "move or restate it to describe the balance before the imported history and avoid "
+                    "counting that history twice."
+                )
+        if closed is not None and entry.date > closed.date:
+            # close_tree's child close has no editable ledger line. Share
+            # add's attribution and point to the written parent's close.
+            if hint := ledger_write._plugin_close_hint(closed, lifecycles or {}, {}, {}):
+                description, edit = hint
+                reasons.append(
+                    f"Account '{name}' was {description}, before this row's {entry.date}. "
+                    f"Correct the row date, {edit}, or import into an account that is still open."
+                )
+                continue
+            remedy = (
+                "Re-date the close, or import into an account that is still open."
+                if name == source
+                else "Point the rule, category or --default-account at an open account, or re-date the close."
+            )
+            reasons.append(
+                f"Account '{name}' was closed {closed.date} ({_where(closed)}), before this row's "
+                f"{entry.date}. {remedy}"
+            )
+    return " ".join(reasons) or None
+
+
+def _where(directive: Any) -> str:
+    row = directive.meta.get(_IMPORT_ROW)
+    if row is not None:
+        return f"row {row} of this import"
+    return f"at {directive.meta.get('filename')}:{directive.meta.get('lineno')}"
+
+
+def _reused_references(entries: list[Any], account: str, keys: list[str]) -> set[tuple[str, str, str]]:
+    """The bank-issued ids that rows of one statement carry on more than one date."""
+    from beancount.core.data import Transaction
+
+    dates: dict[tuple[str, str, str], set[Any]] = {}
+    for raw in entries:
+        entry = normalize_entry_strings(raw)
+        if not isinstance(entry, Transaction) or not _source_legs(entry, account):
+            continue
+        for key in _identities(entry, account, keys):
+            if _is_native_identity(key):
+                dates.setdefault(key, set()).add(entry.date)
+    return {key for key, found in dates.items() if len(found) > 1}
+
+
+def _supplied(value: Any) -> bool:
+    """Whether an importer set this identifier: anything but absent or empty, a numeric zero included (w5/943)."""
+    return value not in (None, "")
+
+
+def _native_import_id(meta: dict[str, Any], keys: list[str]) -> str | None:
+    for key in keys:
+        value = meta.get(key)
+        if _supplied(value):
+            return f"{_IDENTITY_KINDS.get(key, key)}:{value}"
+    return None
+
+
+def _exact_amount(number: Decimal, currency: str) -> str:
+    """One source amount, rendered so equal values render identically.
+
+    `normalize()` collapses the spellings of one value — `1.50`, `1.5` and
+    `1.500` are the same amount and must hash the same — and `:f` keeps the
+    result out of scientific notation, which `normalize()` otherwise produces
+    for trailing zeros before the point (`100` becomes `1E+2`).
+
+    It normalizes under a context as precise as the number itself. The
+    default context keeps 28 significant digits, so `1.00…001` and
+    `1.00…002` (29+ digits, written exactly to the ledger) rounded to one
+    rendering, shared an id, and the second row was skipped as a duplicate.
+
+    The currency is part of the identity. Without it, `1 ETH` and `1 BTC` on
+    one date with one description shared a digest.
+    """
+    value = _exactly_normalized(number)
+    if not value:
+        # Zero has no sign as money: `-0.00` and `0.00` are one amount. The ids
+        # written before this kept the sign, which a legacy spelling still finds
+        # (w5/920).
+        value = Decimal("-0") if _NEGATIVE_ZERO.get() else Decimal(0)
+    return f"{value:f} {currency}"
+
+
+#: Set while an older release's spelling of a signed zero is rebuilt for a lookup-only id.
+_NEGATIVE_ZERO: ContextVar[bool] = ContextVar("negative_zero", default=False)
+#: Spells an explicit empty cost label as no label, as the ids written before it counted were (w5/981).
+_EMPTY_LABEL_HIDDEN: ContextVar[bool] = ContextVar("empty_label_hidden", default=False)
+#: Spells a cost label as the importer typed it, as the ids written before labels compared canonically were (w5/999).
+_RAW_LABELS: ContextVar[bool] = ContextVar("raw_labels", default=False)
+#: Computes a compound cost in the order ids were written with before Beancount's own (w5/1003).
+_FORMER_COMPOUND: ContextVar[bool] = ContextVar("former_compound", default=False)
+#: Leaves open the cost parts and prices booking infers, as ids written before booking completed them were
+#: (w5/994, w5/995).
+_OPEN_INFERENCE: ContextVar[bool] = ContextVar("open_inference", default=False)
+#: The lot directions the ledger and this export hold per account and commodity, filled once the ledger is
+#: loaded: a labelled or negative cost with an open part is an opening only if no lot of the other direction
+#: exists for it to reduce (w5/1089).
+_HELD_SIGNS: ContextVar[dict[tuple[str, str], set[int]]] = ContextVar("held_signs")
+
+
+def _exactly_normalized(number: Decimal) -> Decimal:
+    """`number.normalize()` without rounding to the ambient context's precision."""
+    return number.normalize(Context(prec=max(len(number.as_tuple().digits), 1)))
+
+
+def _amounts_rounded(amounts: list[tuple[Decimal, str]]) -> str:
+    """The exact-amount rendering as written before it stopped rounding to 28 digits."""
+    return "+".join(f"{number.normalize():f} {currency}" for number, currency in amounts)
+
+
+def _amounts_exact(amounts: list[tuple[Decimal, str]]) -> str:
+    """The current rendering: every source amount, exact, with its commodity."""
+    return "+".join(_exact_amount(number, currency) for number, currency in amounts)
+
+
+def _amounts_two_decimal(amounts: list[tuple[Decimal, str]]) -> str:
+    """The pre-exactness rendering, kept only to recognize ids already written.
+
+    A lone amount was printed to two decimals with no commodity at all, so
+    `-0.001 ETH` and `-0.002 ETH` both became `-0.00` and reordering an export
+    swapped which row owned which digest.
+    """
+    if len(amounts) == 1:
+        return f"{amounts[0][0]:.2f}"
+    return "+".join(f"{number} {currency}" for number, currency in amounts)
+
+
+def _hash_base(date: str, amount: str, description: str, account: str) -> str:
+    """The string a generated import id is the digest of."""
+    return f"{date}|{amount}|{description}|{account}"
+
+
+def _digest_import_id(base: str, occurrence: int, *, prefix: str = "csv") -> str:
+    digest_input = base if occurrence == 1 else f"{base}|{occurrence}"
+    return f"{prefix}:sha256:" + hashlib.sha256(digest_input.encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass(frozen=True)
+class _HashedRow:
+    """One hashed row's generated ids.
+
+    `canonical` is written. `narration_only` are the ids that may already be
+    stored for the row under the narration-only base (`group`): the canonical
+    id itself for a row with one description, and every older spelling. Older
+    spellings numbered occurrences over every row sharing that base, so which
+    stored id belongs to which row is settled for the whole group by
+    `_claim_payeeless_ids`, not by row order.
+    """
+
+    canonical: str
+    # The digest input before its occurrence suffix: every identical row of
+    # any export shares it, numbered 1, 2, … within its own file.
+    base: str
+    group: str
+    narration_only: tuple[str, ...]
+    payee: str
+    date: Any
+    legs: tuple[_Leg, ...]
+
+
+def _hash_rows(
+    entries: list[Any], account: str, keys: list[str], transaction: type[Any], *, prefix: str = "csv"
+) -> dict[int, _HashedRow]:
+    """Generated ids for every row that gets one, numbered in export order.
+
+    The decision mirrors the preview loop: a transaction posting to the source
+    account with neither an importer-supplied `import-id` nor a native bank id.
+    Hashing ahead of the loop lets a group of rows claim stored ids together.
+    """
+    seen: dict[str, int] = {}
+    # Rows with a `|` or `\\` in a payee or narration number their ids twice: with
+    # the fields framed (the canonical id) and as older releases wrote them,
+    # which stays a lookup-only spelling (w5/900).
+    unframed_seen: dict[str, int] = {}
+    hashed: dict[int, _HashedRow] = {}
+    for index, raw in enumerate(entries):
+        entry = normalize_entry_strings(raw)
+        if not isinstance(entry, transaction) or not _source_legs(entry, account):
+            continue
+        if _supplied(entry.meta.get("import-id")) or _native_import_id(entry.meta, keys) is not None:
+            continue
+        if not _needs_framing(raw.narration, raw.payee, entry.narration, entry.payee):
+            hashed[index] = _hash_import_ids(
+                entry, account, seen, raw_narration=raw.narration, raw_payee=raw.payee, prefix=prefix
+            )
+            continue
+        framed = _hash_import_ids(
+            entry, account, seen, raw_narration=raw.narration, raw_payee=raw.payee, framed=True, prefix=prefix
+        )
+        older = _hash_import_ids(
+            entry, account, unframed_seen, raw_narration=raw.narration, raw_payee=raw.payee, prefix=prefix
+        )
+        hashed[index] = replace(
+            framed,
+            narration_only=tuple(dict.fromkeys([*framed.narration_only, older.canonical, *older.narration_only])),
+        )
+    return hashed
+
+
+def _claim_payeeless_ids(
+    hashed: dict[int, _HashedRow], identities: dict[tuple[str, str, str], Any], account: str
+) -> tuple[dict[int, list[str]], dict[int, int]]:
+    """Give each stored narration-only id to the row it was written for.
+
+    Ids written before payees were hashed number identical narrations in
+    export order, so with a reordered export occurrence K is a different row:
+    `PEETS` then `STARBUCKS`, both `CARD PURCHASE -5.00`, would have `PEETS`
+    match the id stored for `STARBUCKS`. Every stored entry any row of a group
+    reaches is therefore claimed by a row of the group with that entry's payee
+    first — the row that reached it when that is one, so a row keeps the entry
+    its own id names. An entry with no payee goes to a row with no payee the
+    same way, never to a payee-bearing row that merely shares its narration.
+    An entry whose payee no row has (edited later) keeps the meaning the old
+    id had — the row at its occurrence — or, if that row was claimed, the next
+    unclaimed row in export order. A row left without a claim has no older id
+    at all.
+
+    Returns each row's claimed older ids, and the claiming row of every stored
+    entry by `id()`: no other row of the batch may match that entry through a
+    generated id.
+    """
+    groups: dict[str, list[int]] = {}
+    for index, row in hashed.items():
+        groups.setdefault(row.group, []).append(index)
+    claimed: dict[int, list[str]] = {}
+    owners: dict[int, int] = {}
+    for indices in groups.values():
+        stored: list[tuple[Any, str, int]] = []
+        # A row's own id reaches first, so an older spelling — numbered
+        # differently — cannot take an entry from the row it is canonical for.
+        for own in (True, False):
+            for index in indices:
+                row = hashed[index]
+                for value in row.narration_only:
+                    if (value == row.canonical) is not own:
+                        continue
+                    digest = value.rsplit(":", 1)[1]
+                    found = identities.get((account, "import-id", value)) or identities.get((account, "digest", digest))
+                    if found is None or any(found is entry for entry, _, _ in stored):
+                        continue
+                    found_print = _fingerprint(found, account)
+                    if found_print[0] == row.date and _legs_agree(row.legs, found_print[3]):
+                        stored.append((found, value, index))
+        unclaimed = list(indices)
+        leftover: list[tuple[Any, str, int]] = []
+        for legacy in (False, True):
+            for found, value, reached_by in leftover if legacy else stored:
+                payee = _match_text(found.payee)
+                candidates = unclaimed if legacy else [index for index in unclaimed if hashed[index].payee == payee]
+                if not candidates:
+                    if not legacy:
+                        leftover.append((found, value, reached_by))
+                    continue
+                owner = reached_by if reached_by in candidates else candidates[0]
+                unclaimed.remove(owner)
+                owners[id(found)] = owner
+                if value != hashed[owner].canonical:
+                    claimed[owner] = [value]
+    return claimed, owners
+
+
+def _frame(text: str, framed: bool) -> str:
+    """A description field with the separator and its escape made literal, so field boundaries are unambiguous."""
+    return text.replace("\\", "\\\\").replace("|", "\\|") if framed else text
+
+
+def _needs_framing(*fields: str | None) -> bool:
+    """Whether a payee or narration holds the hash separator `|` or the backslash that escapes it (w5/900)."""
+    return any(char in (field or "") for field in fields for char in "|\\")
+
+
+def _hash_import_ids(
+    entry: Any,
+    account: str,
+    seen: dict[str, int],
+    *,
+    raw_narration: str | None,
+    raw_payee: str | None,
+    framed: bool = False,
+    prefix: str = "csv",
+) -> _HashedRow:
+    """The canonical import id, plus every older spelling to also match on.
+
+    The canonical digest hashes the exact amount with its commodity, and hashes
+    the description NFC-normalized, so one bank row keeps one id across exports
+    that differ only in Unicode normalization or in how many decimal places
+    they print.
+
+    Older releases wrote different digests, so those are returned alongside as
+    lookup-only keys and no re-hash pass is needed. They are listed newest
+    first, and only formats that a released `bea` actually wrote are listed:
+    releases since 0.3.1 hashed the description after control-character
+    escaping, so those spellings lead; NFC normalization shipped before exact
+    amounts, so a ledger may predate exactness, or predate both, but there is
+    no exact-amount/un-normalized combination in the wild to look for.
+
+    Older spellings stay numbered over every row sharing the narration-only
+    base, as the releases that wrote them numbered it: the older spelling of
+    the K-th such row is that format's digest at occurrence K.
+
+    A row with both a payee and a narration hashes both
+    (`date|amount|payee|narration|account`): `STARBUCKS / CARD PURCHASE` and
+    `PEETS / CARD PURCHASE` are different rows, and the occurrence suffix is
+    only for identical ones. A row with one description is numbered among the
+    one-description rows alone, so a payee-bearing row ahead of it in the
+    export does not change its id. Either way the narration-only spellings are
+    returned for the group-wide claim instead of as plain lookups.
+    """
+    # A row an importer files under a parent account is its child postings, and
+    # which child each posts to is part of what the row is (w5/912).
+    legs = sorted(
+        (p.units.number, p.units.currency, _lot_text(p) + ("" if p.account == account else f" [{p.account}]"))
+        for p in _source_postings(entry, account)
+    )
+    blind_legs = sorted((p.units.number, p.units.currency, _lot_text(p)) for p in _source_postings(entry, account))
+
+    def spelled_with_older_lot_spellings(*older_spellings: ContextVar[bool]) -> str:
+        # An id written when several changes had not landed carries them all;
+        # each alone leaves the others' differences in the hash (w5/1009).
+        # The single-spelling wrappers below delegate here so the historic
+        # rebuild stays one copy: five copies drifted only by their flag, and
+        # a fix to the rebuild in one but not the others would mint different
+        # lookup ids for the same row.
+        tokens = [(spelling, spelling.set(True)) for spelling in older_spellings]
+        try:
+            rebuilt = sorted(
+                (p.units.number, p.units.currency, _lot_text(p) + ("" if p.account == account else f" [{p.account}]"))
+                for p in _source_postings(entry, account)
+            )
+            return "+".join(_exact_amount(number, currency) + lot for number, currency, lot in rebuilt)
+        finally:
+            for spelling, token in reversed(tokens):
+                spelling.reset(token)
+
+    def spelled_with_negative_zero() -> str:
+        # The release before zero lost its sign printed every zero amount, cost
+        # and price as `-0` for a `-0.00` source, and an export that now reads
+        # `0.00` must still find that id (w5/920).
+        return spelled_with_older_lot_spellings(_NEGATIVE_ZERO)
+
+    def spelled_without_empty_labels() -> str:
+        # Ids written before an explicit empty label counted printed none; a
+        # row with one must still find that id (w5/981).
+        return spelled_with_older_lot_spellings(_EMPTY_LABEL_HIDDEN)
+
+    def spelled_with_former_compound() -> str:
+        return spelled_with_older_lot_spellings(_FORMER_COMPOUND)
+
+    def spelled_with_raw_labels() -> str:
+        # Ids written before labels compared as the loader reads them hashed
+        # the label as typed; a decomposed `Café` must still find that id (w5/999).
+        return spelled_with_older_lot_spellings(_RAW_LABELS)
+
+    per_legs = sorted(
+        (p.units.number, p.units.currency, _lot_text(p, per_only=True, historic=True))
+        for p in _source_postings(entry, account)
+    )
+    undated_legs = sorted(
+        (p.units.number, p.units.currency, _lot_text(p, historic=True)) for p in _source_postings(entry, account)
+    )
+    amounts = [(number, currency) for number, currency, _ in legs]
+    # The digest hashes the description before `single_line` escapes it: a tab
+    # is whitespace to collapse (as IMPORTING.md and dedup.md define), not the
+    # literal `\x09` the ledger stores (w5/756).
+    raw_description = " ".join(str(raw_narration or raw_payee or "").upper().split())
+    # Normalize after upper(): uppercasing NFD text can itself emit a
+    # non-canonical form, and the digest has to be stable byte-for-byte.
+    description = _frame(unicodedata.normalize("NFC", raw_description), framed)
+    escaped = _frame(
+        unicodedata.normalize("NFC", " ".join(str(entry.narration or entry.payee or "").upper().split())), framed
+    )
+    escaped_payee = _frame(unicodedata.normalize("NFC", " ".join(str(entry.payee or "").upper().split())), framed)
+    nfc_account = unicodedata.normalize("NFC", account)
+    date = entry.date.isoformat()
+    units_only = _amounts_exact(amounts)
+    exact = "+".join(_exact_amount(number, currency) + lot for number, currency, lot in legs)
+    per_only = "+".join(_exact_amount(number, currency) + lot for number, currency, lot in per_legs)
+    undated = "+".join(_exact_amount(number, currency) + lot for number, currency, lot in undated_legs)
+    blind = "+".join(_exact_amount(number, currency) + lot for number, currency, lot in blind_legs)
+    negative_zero = spelled_with_negative_zero()
+    unlabelled = spelled_without_empty_labels()
+    raw_labelled = spelled_with_raw_labels()
+    former_compound = spelled_with_former_compound()
+    both_older = spelled_with_older_lot_spellings(_RAW_LABELS, _FORMER_COMPOUND)
+    unlabelled_compound = spelled_with_older_lot_spellings(_EMPTY_LABEL_HIDDEN, _FORMER_COMPOUND)
+    open_costs = spelled_with_older_lot_spellings(_OPEN_INFERENCE)
+
+    single_base = _hash_base(date, exact, description, nfc_account)
+    seen[single_base] = seen.get(single_base, 0) + 1
+    occurrence = seen[single_base]
+
+    two_decimal = _amounts_two_decimal(amounts)
+    known = {single_base}
+    older: list[str] = []
+    escaped_base = _hash_base(date, exact, escaped, nfc_account)
+    if escaped_base != single_base:
+        # Numbered over the escaped base as the releases that wrote it
+        # numbered it, so the K-th such row reproduces its stored id.
+        counter = f"escaped\\0{escaped_base}"
+        seen[counter] = seen.get(counter, 0) + 1
+        known.add(escaped_base)
+        older.append(_digest_import_id(escaped_base, seen[counter]))
+    rounded_base = _hash_base(date, _amounts_rounded(amounts), description, nfc_account)
+    if rounded_base != single_base:
+        # Amounts past 28 significant digits were hashed rounded, and those
+        # rows were numbered among every row rounding to the same base.
+        counter = f"rounded\0{rounded_base}"
+        seen[counter] = seen.get(counter, 0) + 1
+        known.add(rounded_base)
+        older.append(_digest_import_id(rounded_base, seen[counter]))
+    for base in (
+        _hash_base(date, two_decimal, description, nfc_account),  # before exact amounts
+        _hash_base(date, two_decimal, raw_description, account),  # and before NFC
+    ):
+        if base in known:
+            continue
+        known.add(base)
+        older.append(_digest_import_id(base, occurrence))
+    if exact != units_only:
+        # Written before a lot or price was part of the id: lookup-only, and
+        # content-checked like every older spelling, so it matches the same
+        # lot and never a different one.
+        units_base = _hash_base(date, units_only, description, nfc_account)
+        counter = f"units\0{units_base}"
+        seen[counter] = seen.get(counter, 0) + 1
+        older.append(_digest_import_id(units_base, seen[counter]))
+    if negative_zero != exact:
+        negative_base = _hash_base(date, negative_zero, description, nfc_account)
+        negative_counter = f"negzero\0{negative_base}"
+        seen[negative_counter] = seen.get(negative_counter, 0) + 1
+        older.append(_digest_import_id(negative_base, seen[negative_counter]))
+    if both_older not in (exact, former_compound, raw_labelled):
+        both_base = _hash_base(date, both_older, description, nfc_account)
+        both_counter = f"rawlabel-formercompound\0{both_base}"
+        seen[both_counter] = seen.get(both_counter, 0) + 1
+        older.append(_digest_import_id(both_base, seen[both_counter]))
+    if unlabelled_compound not in (exact, former_compound, unlabelled):
+        empty_compound_base = _hash_base(date, unlabelled_compound, description, nfc_account)
+        empty_compound_counter = f"unlabelled-formercompound\0{empty_compound_base}"
+        seen[empty_compound_counter] = seen.get(empty_compound_counter, 0) + 1
+        older.append(_digest_import_id(empty_compound_base, seen[empty_compound_counter]))
+    if open_costs != exact:
+        # Written before a `{USD}`, `{10}`, open compound part or `@ USD` price
+        # was completed as booking completes it: lookup-only and lot-gated like
+        # every older spelling, so a trade at another cash price never matches
+        # (w5/994, w5/995).
+        open_base = _hash_base(date, open_costs, description, nfc_account)
+        open_counter = f"opencosts\0{open_base}"
+        seen[open_counter] = seen.get(open_counter, 0) + 1
+        older.append(_digest_import_id(open_base, seen[open_counter]))
+    if former_compound != exact:
+        compound_base = _hash_base(date, former_compound, description, nfc_account)
+        compound_counter = f"formercompound\0{compound_base}"
+        seen[compound_counter] = seen.get(compound_counter, 0) + 1
+        older.append(_digest_import_id(compound_base, seen[compound_counter]))
+    if raw_labelled != exact:
+        raw_base = _hash_base(date, raw_labelled, description, nfc_account)
+        raw_counter = f"rawlabel\0{raw_base}"
+        seen[raw_counter] = seen.get(raw_counter, 0) + 1
+        older.append(_digest_import_id(raw_base, seen[raw_counter]))
+    if unlabelled != exact:
+        unlabelled_base = _hash_base(date, unlabelled, description, nfc_account)
+        unlabelled_counter = f"unlabelled\0{unlabelled_base}"
+        seen[unlabelled_counter] = seen.get(unlabelled_counter, 0) + 1
+        older.append(_digest_import_id(unlabelled_base, seen[unlabelled_counter]))
+    if blind != exact:
+        # Written before the child account a parent-filed row posts to was part
+        # of the id: lookup-only and content-checked like every older spelling,
+        # so it matches the same child distribution and never another's (w5/912).
+        blind_base = _hash_base(date, blind, description, nfc_account)
+        blind_counter = f"blind\0{blind_base}"
+        seen[blind_counter] = seen.get(blind_counter, 0) + 1
+        older.append(_digest_import_id(blind_base, seen[blind_counter]))
+    if undated != exact:
+        # Written before the acquisition date an importer states was part of
+        # the id: lookup-only and lot-gated like every older spelling, so it
+        # matches the same lot and never a different dated one (w5/897).
+        undated_base = _hash_base(date, undated, description, nfc_account)
+        undated_counter = f"undated\0{undated_base}"
+        seen[undated_counter] = seen.get(undated_counter, 0) + 1
+        older.append(_digest_import_id(undated_base, seen[undated_counter]))
+    per_base = _hash_base(date, per_only, description, nfc_account)
+    # Numbered over every row sharing the per-only base, as the releases that
+    # wrote it numbered it — including rows whose spelling did not change — so
+    # a mixed export reproduces the stored occurrence.
+    per_counter = f"per\0{per_base}"
+    seen[per_counter] = seen.get(per_counter, 0) + 1
+    if per_only != exact:
+        # Written before a compound cost counted its total: lookup-only, and
+        # lot-gated like every older spelling, so it matches the same lot
+        # and never a different one (w5/742).
+        older.append(_digest_import_id(per_base, seen[per_counter]))
+    single = _digest_import_id(single_base, occurrence)
+
+    payee = _frame(unicodedata.normalize("NFC", " ".join(str(raw_payee or "").upper().split())), framed)
+    if payee and str(raw_narration or "").strip():
+        base = _hash_base(date, exact, f"{payee}|{description}", nfc_account)
+        paired_escaped = _hash_base(date, exact, f"{escaped_payee}|{escaped}", nfc_account)
+        if paired_escaped != base:
+            paired_counter = f"escaped-paired\\0{paired_escaped}"
+            seen[paired_counter] = seen.get(paired_counter, 0) + 1
+            older.append(_digest_import_id(paired_escaped, seen[paired_counter]))
+        # Keyed apart from the narration-only counter, so a paired base can never
+        # share an occurrence count with a narration that happens to contain `|`.
+        counter = f"paired\0{base}"
+        if exact != units_only:
+            units_paired = _hash_base(date, units_only, f"{payee}|{description}", nfc_account)
+            units_counter = f"paired-units\0{units_paired}"
+            seen[units_counter] = seen.get(units_counter, 0) + 1
+            older.append(_digest_import_id(units_paired, seen[units_counter]))
+        if negative_zero != exact:
+            negative_paired = _hash_base(date, negative_zero, f"{payee}|{description}", nfc_account)
+            negative_paired_counter = f"paired-negzero\0{negative_paired}"
+            seen[negative_paired_counter] = seen.get(negative_paired_counter, 0) + 1
+            older.append(_digest_import_id(negative_paired, seen[negative_paired_counter]))
+        if both_older not in (exact, former_compound, raw_labelled):
+            both_paired = _hash_base(date, both_older, f"{payee}|{description}", nfc_account)
+            both_paired_counter = f"paired-rawlabel-formercompound\0{both_paired}"
+            seen[both_paired_counter] = seen.get(both_paired_counter, 0) + 1
+            older.append(_digest_import_id(both_paired, seen[both_paired_counter]))
+        if unlabelled_compound not in (exact, former_compound, unlabelled):
+            empty_compound_paired = _hash_base(date, unlabelled_compound, f"{payee}|{description}", nfc_account)
+            empty_compound_paired_counter = f"paired-unlabelled-formercompound\0{empty_compound_paired}"
+            seen[empty_compound_paired_counter] = seen.get(empty_compound_paired_counter, 0) + 1
+            older.append(_digest_import_id(empty_compound_paired, seen[empty_compound_paired_counter]))
+        if open_costs != exact:
+            open_paired = _hash_base(date, open_costs, f"{payee}|{description}", nfc_account)
+            open_paired_counter = f"paired-opencosts\0{open_paired}"
+            seen[open_paired_counter] = seen.get(open_paired_counter, 0) + 1
+            older.append(_digest_import_id(open_paired, seen[open_paired_counter]))
+        if former_compound != exact:
+            compound_paired = _hash_base(date, former_compound, f"{payee}|{description}", nfc_account)
+            compound_paired_counter = f"paired-formercompound\0{compound_paired}"
+            seen[compound_paired_counter] = seen.get(compound_paired_counter, 0) + 1
+            older.append(_digest_import_id(compound_paired, seen[compound_paired_counter]))
+        if raw_labelled != exact:
+            raw_paired = _hash_base(date, raw_labelled, f"{payee}|{description}", nfc_account)
+            raw_paired_counter = f"paired-rawlabel\0{raw_paired}"
+            seen[raw_paired_counter] = seen.get(raw_paired_counter, 0) + 1
+            older.append(_digest_import_id(raw_paired, seen[raw_paired_counter]))
+        if unlabelled != exact:
+            unlabelled_paired = _hash_base(date, unlabelled, f"{payee}|{description}", nfc_account)
+            unlabelled_paired_counter = f"paired-unlabelled\0{unlabelled_paired}"
+            seen[unlabelled_paired_counter] = seen.get(unlabelled_paired_counter, 0) + 1
+            older.append(_digest_import_id(unlabelled_paired, seen[unlabelled_paired_counter]))
+        if blind != exact:
+            blind_paired = _hash_base(date, blind, f"{payee}|{description}", nfc_account)
+            blind_paired_counter = f"paired-blind\0{blind_paired}"
+            seen[blind_paired_counter] = seen.get(blind_paired_counter, 0) + 1
+            older.append(_digest_import_id(blind_paired, seen[blind_paired_counter]))
+        if undated != exact:
+            undated_paired = _hash_base(date, undated, f"{payee}|{description}", nfc_account)
+            undated_paired_counter = f"paired-undated\0{undated_paired}"
+            seen[undated_paired_counter] = seen.get(undated_paired_counter, 0) + 1
+            older.append(_digest_import_id(undated_paired, seen[undated_paired_counter]))
+        per_paired = _hash_base(date, per_only, f"{payee}|{description}", nfc_account)
+        per_paired_counter = f"paired-per\0{per_paired}"
+        seen[per_paired_counter] = seen.get(per_paired_counter, 0) + 1
+        if per_only != exact:
+            older.append(_digest_import_id(per_paired, seen[per_paired_counter]))
+    else:
+        # Numbered apart from payee-bearing rows. Releases that counted those
+        # too wrote `single`, which stays one of the spellings to look for.
+        base, counter = single_base, f"single\0{single_base}"
+    seen[counter] = seen.get(counter, 0) + 1
+    # Only the canonical id carries the prefix: every older spelling above
+    # stays `csv:`, the only content-hash prefix a released bea ever wrote,
+    # so a row imported before keeps matching under its stored id.
+    canonical = _digest_import_id(base, seen[counter], prefix=prefix)
+    return _HashedRow(
+        canonical=canonical,
+        base=base,
+        group=single_base,
+        narration_only=tuple(dict.fromkeys([*([canonical] if base == single_base else []), single, *older])),
+        payee=_match_text(entry.payee),
+        date=entry.date,
+        # The fingerprint's legs, lot included, so a claim's content check
+        # compares like with like (w5/349).
+        legs=_legs(entry, account),
+    )
+
+
+def _candidate_key(entry: Any, account: str) -> tuple[Any, ...]:
+    """Date, who was paid, and source amounts: what may flag a possible duplicate.
+
+    The amounts leave lots out; `_possible_twin` compares those. The payee
+    names who was paid. A row with no payee — the documented
+    one-description CSV mapping puts the bank text in `narration` — is named
+    by its narration instead; otherwise every same-day same-amount row would
+    collapse onto date + amount and `--duplicates skip` would drop real ones.
+    """
+    fingerprint = _fingerprint(entry, account)
+    return fingerprint[0], fingerprint[1] or fingerprint[2], _amounts_key(fingerprint)
+
+
+def _narration_key(entry: Any, account: str) -> tuple[Any, ...]:
+    fingerprint = _fingerprint(entry, account)
+    return "narration", fingerprint[0], fingerprint[2], _amounts_key(fingerprint)
+
+
+def _index_twin(fingerprints: dict[tuple[Any, ...], list[Any]], entry: Any, account: str, *, ledger: bool) -> None:
+    """File an entry under who was paid, and a ledger entry also under its narration.
+
+    Rows of one export that differ in whether they name a payee are rows the
+    bank listed apart (w5/140), so only the ledger's entries meet across it.
+    """
+    fingerprints.setdefault(_candidate_key(entry, account), []).append(entry)
+    if ledger:
+        fingerprints.setdefault(_narration_key(entry, account), []).append(entry)
+
+
+def _possible_twin(
+    fingerprints: dict[tuple[Any, ...], list[Any]],
+    entry: Any,
+    account: str,
+    fingerprint: tuple[Any, ...],
+    owners: dict[int, int],
+    index: int,
+) -> Any:
+    """The latest entry sharing the row's candidate key whose lots agree with it, if any.
+
+    Payee meets payee. When either side names none, narration meets
+    narration: an entry keyed by its payee never met a one-description row
+    of the same text, so a bank export of rows beancount-migrate had written
+    as payee + statement text was booked again (w5/602). An entry another
+    row of this import owns by its id is that row's, not this one's twin.
+    """
+    by_narration = [
+        found
+        for found in fingerprints.get(_narration_key(entry, account), [])
+        if owners.get(id(found), index) == index and (not fingerprint[1] or not _match_text(found.payee))
+    ]
+    candidates = [*reversed(fingerprints.get(_candidate_key(entry, account), [])), *reversed(by_narration)]
+    return next(
+        (found for found in candidates if _legs_agree(fingerprint[3], _fingerprint(found, account)[3])),
+        None,
+    )
+
+
+def _source_amounts(entry: Any, account: str) -> str:
+    # `:f` keeps the digits as written and out of scientific notation, which
+    # `str()` chooses below one millionth (`-5.0E-7`) — a spelling input refuses.
+    return ", ".join(f"{p.units.number:f} {p.units.currency}{_lot_text(p)}" for p in _source_postings(entry, account))
+
+
+def _traceback(exc: BaseException) -> str:
+    import traceback
+
+    return "".join(traceback.format_exception(exc))

@@ -1,0 +1,85 @@
+import Router from "@koa/router";
+import { type UIMessage } from "ai";
+import { type AppLayers } from "@/foundation/composition";
+import type { AppConfig } from "@/config/config";
+import { logger } from "@/shared/logger";
+import { BadUserInputError } from "@/shared/errors";
+import { resolveAuthUser } from "../utils/route-guards";
+import { parseClientClock } from "../utils/client-clock";
+import {
+  SelfHostedAgentHandler,
+  type IAgentHandler,
+} from "../service/agent-handler";
+import { createFallbackLanguageModel } from "@/features/llm/utils/fallback-language-model";
+
+const agentLogger = logger.child({ module: "agent-routes" });
+
+export function setAgentRoute(
+  router: Router,
+  layers: AppLayers,
+  config: AppConfig,
+): void {
+  const handler: IAgentHandler = new SelfHostedAgentHandler(
+    createFallbackLanguageModel(),
+    layers.services.aiCfoUsage,
+    layers.services.llm,
+    layers.workflows.ledgerReceipt,
+    layers.services.authorization,
+  );
+
+  router.post("/api-gateway/agent", async (ctx) => {
+    agentLogger.debug("Received agent request");
+
+    const body = ctx.request.body as {
+      messages?: unknown;
+      ledgerId?: unknown;
+      sessionId?: unknown;
+      timeZone?: unknown;
+    };
+    const messages = body.messages as UIMessage[] | undefined;
+    const ledgerId = body.ledgerId as string | undefined;
+    const sessionId =
+      typeof body.sessionId === "string" ? body.sessionId : undefined;
+
+    agentLogger.debug("Agent session", { sessionId, ledgerId });
+
+    if (!messages || !Array.isArray(messages) || messages.length === 0) {
+      throw new BadUserInputError("messages array cannot be empty");
+    }
+    if (!ledgerId || typeof ledgerId !== "string") {
+      throw new BadUserInputError("ledgerId is required");
+    }
+
+    const { user, identity } = await resolveAuthUser(ctx, {
+      models: layers.database.models,
+      db: layers.database.db,
+      config,
+    });
+
+    await handler.handle(
+      {
+        messages,
+        ledgerId,
+        userId: user.id,
+        services: {
+          ledgerShell: layers.services.ledgerShell,
+          ledgerRepo: layers.services.ledgerRepo,
+          ledgerData: layers.services.ledgerData,
+          ledgerFinance: layers.services.ledgerFinance,
+          ledgerJournal: layers.services.ledgerJournal,
+          ledgerAccount: layers.services.ledgerAccount,
+          plaidItem: layers.services.plaidItem,
+          plaidSync: layers.services.plaidSync,
+        },
+        identity,
+        sessionId,
+        // The caller's zone, for the date the agent is told (w21/856).
+        clock: parseClientClock(body.timeZone),
+        onStreamReady: () => {
+          ctx.respond = false;
+        },
+      },
+      ctx.res,
+    );
+  });
+}

@@ -1,0 +1,1348 @@
+export interface TranslationEntry {
+  message: string;
+  description: string;
+}
+
+const enCommon: Record<string, TranslationEntry> = {
+  "common.moreItemsLoaded_one": {
+    message: "Loaded {count} more item",
+    description: "Polite feedback with the number of newly loaded list items",
+  },
+  "common.moreItemsLoaded_other": {
+    message: "Loaded {count} more items",
+    description: "Polite feedback with the number of newly loaded list items",
+  },
+  "common.noMoreResults": {
+    message: "No more results",
+    description: "Visible end-of-list feedback after all results have loaded",
+  },
+  "common.showingResultsRange": {
+    message: "Showing {first}–{last} of {total}",
+    description: "Current pagination range and total result count",
+  },
+
+  "common.writeAccess.signIn": {
+    message: "Sign in",
+    description: "Link to sign in from a write-only page",
+  },
+  "common.accountColumn": {
+    message: "Account",
+    description: "Table column header for account names",
+  },
+  "common.actions": {
+    message: "Actions",
+    description: "Plural form of actions",
+  },
+  "common.back": {
+    message: "Back",
+    description: "Button label to go back to previous page",
+  },
+  "common.beancountLogo": {
+    message: "Beancount Logo",
+    description: "Alt text for Beancount logo",
+  },
+  "common.cancel": {
+    message: "Cancel",
+    description: "Button label to cancel action",
+  },
+  "common.clearInput": {
+    message: "Clear",
+    description: "Aria label for clear input button",
+  },
+  "common.closeDialog": {
+    message: "Close",
+    description: "Screen reader label for close dialog button",
+  },
+  "common.collaboratorsLimit": {
+    message: "Collaborator Limit",
+    description: "Title for collaborator limit information",
+  },
+  "common.collaboratorsLimitReached": {
+    message: "Collaborator Limit Reached",
+    description: "Title when collaborator limit is reached",
+  },
+  "common.collaboratorsUsage_one": {
+    message: "{used} / {max} collaborator",
+    description: "Collaborator quota usage, pluralized by the limit",
+  },
+  "common.collaboratorsUsage_other": {
+    message: "{used} / {max} collaborators",
+    description: "Collaborator quota usage, pluralized by the limit",
+  },
+  "common.copied": {
+    message: "Copied",
+    description: "Status message indicating content was copied",
+  },
+  "common.copy": {
+    message: "Copy",
+    description: "Button label to copy content",
+  },
+  "common.delete": {
+    message: "Delete",
+    description: "Button label to delete item",
+  },
+  "common.directives": {
+    message: "directives",
+    description:
+      "Unit label for beancount directive count (e.g. '842 / 1000 directives')",
+  },
+  "common.directivesLimitApproaching": {
+    message: "Approaching your free plan limit",
+    description:
+      "Secondary text shown when a ledger's directive usage is between 90% and 100% of the free-tier limit",
+  },
+  "common.directivesLimitReached": {
+    message: "Free plan limit reached",
+    description:
+      "Secondary text shown when a ledger's directive usage is at or over the free-tier limit",
+  },
+  "common.edit": {
+    message: "Edit",
+    description: "Button label to edit item",
+  },
+  "common.editorFailedToLoad": {
+    message: "The editor could not load. Reload the page to try again.",
+    description:
+      "Message shown when editor initialization fails, with page reload as recovery",
+  },
+  "common.errorDescription": {
+    message:
+      "We encountered an unexpected error. Please try again or go back to the previous page.",
+    description: "Error page description",
+  },
+  "common.errorDetails": {
+    message: "Error Details",
+    description: "Label for expandable error details section",
+  },
+  "common.errorOccurred": {
+    message: "An error occurred",
+    description: "Generic error message for error pages",
+  },
+  "common.errorTitle": {
+    message: "Something went wrong",
+    description: "Error page title",
+  },
+  "common.failedToLoadData": {
+    message: "Failed to Load Data",
+    description: "Error title when data fails to load",
+  },
+  "common.failedToLoadLedger": {
+    message: "Failed to Load Ledger",
+    description: "Error title when ledger fails to load",
+  },
+  "common.goBack": {
+    message: "Go Back",
+    description: "Button text to go back to previous page",
+  },
+  "common.goHome": {
+    message: "Go Home",
+    description: "Button text to return to home page",
+  },
+  "common.goToNextPage": {
+    message: "Go to next page",
+    description: "Aria label for next page button",
+  },
+  "common.goToPreviousPage": {
+    message: "Go to previous page",
+    description: "Aria label for previous page button",
+  },
+  "common.import": {
+    message: "Import",
+    description: "Label for import dropdown button",
+  },
+  "common.manualImport": {
+    message: "Add an entry",
+    description: "Label for add entry menu item (opens new entry dialog)",
+  },
+  "common.manualImportDesc": {
+    message: "Transaction, balance, or note",
+    description: "Description for add entry menu item",
+  },
+  "common.smartImport": {
+    message: "Smart Import",
+    description: "Label for smart import menu item (navigates to import page)",
+  },
+  "common.smartImportDesc": {
+    message: "Bank statements, CSV, PDF, or scans",
+    description: "Description for smart import menu item",
+  },
+  "common.linkImport": {
+    message: "Connect Bank",
+    description:
+      "Label for link account menu item (navigates to Plaid bank linking page)",
+  },
+  "common.linkImportDesc": {
+    message: "Automatically sync transactions",
+    description:
+      "Description for link account menu item, emphasizing automatic sync via Plaid vs. manual/file import",
+  },
+  "common.uploadReceipt": {
+    message: "Upload Receipt",
+    description:
+      "Label for upload receipt menu item (navigates to receipt page)",
+  },
+  "common.uploadReceiptDesc": {
+    message: "Scan receipt image or PDF with AI",
+    description: "Description for upload receipt menu item",
+  },
+  "common.invalidParameters": {
+    message: "Invalid URL Parameters",
+    description: "Title for validation error page",
+  },
+  "common.invalidParametersDescription": {
+    message:
+      "The URL parameters provided are not valid. Please check the link and try again.",
+    description: "Description for validation error page",
+  },
+  "common.ledgerNavigation": {
+    message: "Ledger",
+    description: "Accessible name for the ledger sidebar navigation landmark",
+  },
+  "common.ledgerSettings": {
+    message: "Ledger Settings",
+    description:
+      "Navigation label for ledger-specific settings page in sidebar",
+  },
+  "common.ledgersLimit": {
+    message: "Ledger Limit",
+    description: "Title for ledger limit information",
+  },
+  "common.ledgersLimitReached": {
+    message: "Ledger Limit Reached",
+    description: "Title when ledger limit is reached",
+  },
+  "common.ledgersUsage_one": {
+    message: "{used} / {max} ledger",
+    description: "Ledger quota usage, pluralized by the limit",
+  },
+  "common.ledgersUsage_other": {
+    message: "{used} / {max} ledgers",
+    description: "Ledger quota usage, pluralized by the limit",
+  },
+  "common.loading": {
+    message: "loading...",
+    description: "Loading state message",
+  },
+  "common.loadingData": {
+    message: "Loading data...",
+    description: "Generic loading state message",
+  },
+  "common.morePages": {
+    message: "More pages",
+    description: "Screen reader label for pagination ellipsis",
+  },
+  "common.nearLimit": {
+    message: "near limit",
+    description: "Indicator that user is close to their limit",
+  },
+  "common.networkConnectionFailed": {
+    message: "Network Connection Failed",
+    description: "Error title when network connection fails",
+  },
+  "common.networkErrorDescription": {
+    message:
+      "Unable to connect to the server. Please check your internet connection and try again.",
+    description: "Detailed description of network error",
+  },
+  "common.next": {
+    message: "Next",
+    description: "Button label to proceed to next step",
+  },
+  "common.nextPage": {
+    message: "Next",
+    description: "Text label for next page button",
+  },
+  "common.noDataFound": {
+    message: "No data found.",
+    description: "Message when no data is available",
+  },
+  "common.notifications": {
+    message: "Notifications",
+    description:
+      "Accessible name of the region every toast notification appears in; its keyboard shortcut (alt+T) is appended after it",
+  },
+  "common.noResultsFound": {
+    message: "No results found.",
+    description: "Message when search returns no results",
+  },
+  "common.otherColumn": {
+    message: "Other",
+    description: "Table column header for other currencies/amounts",
+  },
+  "common.authorizationLinkInvalid": {
+    message: "Sign-in link incomplete",
+    description:
+      "Title of the 404 page for a malformed or expired OAuth authorization link",
+  },
+  "common.authorizationLinkInvalidDescription": {
+    message:
+      "This authorization link is missing information or has expired. Start again from the app or service that sent you here.",
+    description:
+      "Explanation on the 404 page for a malformed or expired OAuth authorization link",
+  },
+  "common.attachmentUnavailable": {
+    message: "Attachment unavailable",
+    description:
+      "Title of the 404 page for a ledger attachment link that is missing or not accessible",
+  },
+  "common.attachmentUnavailableDescription": {
+    message:
+      "This file is not in the ledger, or you don't have access to it. Open the ledger to find its current attachments.",
+    description:
+      "Explanation on the 404 page for a ledger attachment link that is missing or not accessible",
+  },
+  "common.pageNotFound": {
+    message: "Page not found",
+    description: "Title for 404 page",
+  },
+  "common.pageNotFoundDescription": {
+    message:
+      "The page you're looking for doesn't exist or has been moved to a different location.",
+    description: "Description for 404 page",
+  },
+  "common.paginationNav": {
+    message: "pagination",
+    description: "Aria label for pagination navigation",
+  },
+  "common.previous": {
+    message: "Previous",
+    description: "Text label for previous page button",
+  },
+  "common.relatedPages": {
+    message: "Related pages",
+    description: "Aria label for related pages navigation",
+  },
+  "common.save": {
+    message: "Save",
+    description: "Button label to save changes",
+  },
+  "common.saving": {
+    message: "Saving...",
+    description: "Saving state message",
+  },
+  "common.seeAlso": {
+    message: "Related Pages",
+    description: "Heading for related pages navigation section",
+  },
+  "common.selectAView": {
+    message: "Select a view",
+    description: "Placeholder for responsive tab trigger",
+  },
+  "common.dashboardNavigation": {
+    message: "Dashboard",
+    description:
+      "Accessible name for the dashboard sidebar navigation landmark",
+  },
+  "common.dateInputFormat": {
+    message: "Enter a date as {pattern} or {iso}",
+    description:
+      "Tooltip on date inputs naming the accepted formats. {pattern} is the active language's date order and {iso} is the ISO fallback.",
+  },
+  "common.selectDate": {
+    message: "Select date",
+    description: "Screen reader label for date picker button",
+  },
+  "common.userMenu": {
+    message: "User menu",
+    description: "Accessible name for the user account menu trigger",
+  },
+  "common.settings": {
+    message: "Settings",
+    description: "Navigation label for settings page",
+  },
+  "common.sidebar": {
+    message: "Sidebar",
+    description: "Title for sidebar",
+  },
+  "common.sidebarDescription": {
+    message: "Displays the mobile sidebar.",
+    description: "Description of mobile sidebar for screen readers",
+  },
+  "common.skipToContent": {
+    message: "Skip to main content",
+    description:
+      "Skip link that moves keyboard focus past the primary sidebar into the main content region",
+  },
+  "common.stars": {
+    message: "Stars",
+    description: "Navigation label for starred ledgers page",
+  },
+  "common.status": {
+    message: "Status",
+    description: "Table column header for status",
+  },
+  "common.toggleAccountChildren": {
+    message: "Toggle children of {account}",
+    description:
+      "Accessible name for statement hierarchy expand/collapse buttons",
+  },
+  "common.toggleSidebar": {
+    message: "Toggle Sidebar",
+    description: "Tooltip for toggle sidebar button",
+  },
+  "common.tryAgain": {
+    message: "Try Again",
+    description: "Button to retry failed action",
+  },
+  "common.unexpectedError": {
+    message: "An unexpected error occurred while loading the ledger.",
+    description: "Generic unexpected error message",
+  },
+  "common.unknown": {
+    message: "Unknown",
+    description: "Placeholder for unknown or missing values",
+  },
+  "common.updating": {
+    message: "updating...",
+    description: "Updating state message",
+  },
+  "common.upgradeToPro": {
+    message: "Upgrade to Pro",
+    description:
+      "Short CTA button shown in the sidebar directive-usage indicator once a ledger is approaching or over its free-tier directive limit",
+  },
+  "common.billedTwiceAppStore": {
+    message:
+      "You're paying twice: through Stripe and the App Store. Cancel one in Billing, or on your iPhone or iPad.",
+    description:
+      "Banner: an account billed by Stripe and the App Store at once",
+  },
+  "common.billedTwiceGooglePlay": {
+    message:
+      "You're paying twice: through Stripe and Google Play. Cancel one in Billing, or on Google Play.",
+    description: "Banner: an account billed by Stripe and Google Play at once",
+  },
+  "common.billedTwiceByStores": {
+    message:
+      "You're paying twice: two store subscriptions are renewing. Cancel one where you bought it.",
+    description: "Banner: an account with two store subscriptions renewing",
+  },
+  "common.googlePlayPaymentProblem": {
+    message:
+      "Google Play couldn't charge you for this plan. Update your payment method to keep it.",
+    description: "Banner: Google Play could not collect a renewal",
+  },
+  "common.upgradeInIosApp": {
+    message: "Upgrade in the iOS app",
+    description: "Where an App Store subscriber upgrades",
+  },
+  "common.upgradeInAndroidApp": {
+    message: "Upgrade in the Android app",
+    description: "Where a Google Play subscriber upgrades",
+  },
+  "common.ownerDirectiveLimit": {
+    message:
+      "This ledger has reached its owner's limit of {max} entries. Only the owner can raise it.",
+    description: "A collaborator at the ledger owner's entry limit",
+  },
+  "common.ownerCanRaiseLimit": {
+    message: "Only this ledger's owner can raise this limit.",
+    description: "A collaborator at a limit only the ledger owner can raise",
+  },
+  "common.upgradeToUnlock": {
+    message: "Upgrade to unlock",
+    description: "Button text to upgrade subscription",
+  },
+  "common.userEmailFallback": {
+    message: "user@example.com",
+    description: "Fallback email when user email is not available",
+  },
+  "common.userFallback": {
+    message: "User",
+    description: "Fallback username when user data is not available",
+  },
+  "common.download": {
+    message: "Download",
+    description: "Auto-generated from code usage",
+  },
+  "common.downloadFailed": {
+    message: "The file could not be downloaded. Please try again.",
+    description:
+      "Error shown when the browser could not generate a file download",
+  },
+  "common.moreActions": {
+    message: "More actions",
+    description: "Label for dropdown menu with additional actions",
+  },
+  "common.learnMore": {
+    message: "Learn more",
+    description: "Link text to learn more about a topic",
+  },
+  "common.pageDescription.account": {
+    message:
+      "View detailed account information for {ledgerName}. Analyze transactions, balances, and account history.",
+    description: "Description for account page",
+  },
+  "common.pageDescription.ask": {
+    message:
+      "Query balances, inspect transactions, or attach receipts and statements (PDF, CSV, images) to update {ledgerName}.",
+    description: "Description for AI ask page",
+  },
+  "common.pageDescription.balanceSheet": {
+    message:
+      "View the balance sheet for {ledgerName}. Analyze assets, liabilities, and equity at any point in time.",
+    description: "Description for balance sheet page",
+  },
+  "common.pageDescription.cashFlow": {
+    message:
+      "View the cash flow statement for {ledgerName}. Track operating, investing, and financing cash movements over time.",
+    description: "Description for cash flow page",
+  },
+  "common.pageDescription.commodities": {
+    message:
+      "View the commodity price pairs recorded in {ledgerName}, and the exchange-rate history of each one.",
+    description: "Description for commodities page",
+  },
+  "common.pageDescription.documents": {
+    message:
+      "Browse documents attached to transactions in {ledgerName}. View receipts, invoices, and supporting documentation.",
+    description: "Description for documents page",
+  },
+  "common.pageDescription.errors": {
+    message:
+      "View parsing and validation errors in {ledgerName}. Fix issues to ensure accurate financial reports.",
+    description: "Description for errors page",
+  },
+  "common.pageDescription.events": {
+    message:
+      "View the event directives recorded in {ledgerName}. Each entry has a date, a type and a description — a change of location or employer, for example.",
+    description: "Description for events page",
+  },
+  "common.pageDescription.holdings": {
+    message:
+      "Analyze your current holdings and portfolio in {ledgerName}. View asset allocation, market values, and unrealized gains.",
+    description: "Description for holdings page",
+  },
+  "common.pageDescription.import": {
+    message:
+      "Add transactions to {ledgerName} from bank statements or receipts. Supports CSV, PDF, OFX, and image files up to 10 MB.",
+    description: "Description for import page",
+  },
+  "common.pageDescription.incomeStatement": {
+    message:
+      "View income and expenses for {ledgerName}. Track revenue, costs, and profitability over time.",
+    description: "Description for income statement page",
+  },
+  "common.pageDescription.overview": {
+    message:
+      "Financial dashboard for {ledgerName}. View account balances, net worth trends, and income/expense summaries.",
+    description: "Description for overview page",
+  },
+  "common.pageDescription.query": {
+    message:
+      "Run BQL (Beancount Query Language) queries on {ledgerName}. Filter and analyze your financial data with SQL-like syntax.",
+    description: "Description for query page",
+  },
+  "common.pageDescription.settings": {
+    message:
+      "Configure settings for {ledgerName}. Manage its name, description, visibility, and collaborators.",
+    description: "Description for settings page",
+  },
+  "common.pageDescription.statistics": {
+    message:
+      "View ledger statistics for {ledgerName}. Analyze transaction counts, account usage, and data quality metrics.",
+    description: "Description for statistics page",
+  },
+  "common.pageDescription.trialBalance": {
+    message:
+      "View the trial balance for {ledgerName}. Verify that debits equal credits across all accounts.",
+    description: "Description for trial balance page",
+  },
+  "common.postings": {
+    message: "Postings",
+    description: "Auto-generated from code usage",
+  },
+  "common.relatedLinks.balanceSheet": {
+    message: "Balance Sheet",
+    description: "Link label for balance sheet page",
+  },
+  "common.relatedLinks.cashFlow": {
+    message: "Cash Flow",
+    description: "Link label for cash flow page",
+  },
+  "common.relatedLinks.commodities": {
+    message: "Commodities",
+    description: "Link label for commodities page",
+  },
+  "common.relatedLinks.documents": {
+    message: "Documents",
+    description: "Link label for documents page",
+  },
+  "common.relatedLinks.errors": {
+    message: "Errors",
+    description: "Link label for errors page",
+  },
+  "common.relatedLinks.events": {
+    message: "Events",
+    description: "Link label for events page",
+  },
+  "common.relatedLinks.files": {
+    message: "Files",
+    description: "Link label for files page",
+  },
+  "common.relatedLinks.holdings": {
+    message: "Holdings",
+    description: "Link label for holdings page",
+  },
+  "common.relatedLinks.import": {
+    message: "Import",
+    description: "Link label for import page",
+  },
+  "common.relatedLinks.incomeStatement": {
+    message: "Income Statement",
+    description: "Link label for income statement page",
+  },
+  "common.relatedLinks.journal": {
+    message: "Journal",
+    description: "Link label for journal page",
+  },
+  "common.relatedLinks.overview": {
+    message: "Overview",
+    description: "Link label for overview page",
+  },
+  "common.relatedLinks.query": {
+    message: "Query",
+    description: "Link label for query page",
+  },
+  "common.relatedLinks.statistics": {
+    message: "Statistics",
+    description: "Link label for statistics page",
+  },
+  "common.relatedLinks.trialBalance": {
+    message: "Trial Balance",
+    description: "Link label for trial balance page",
+  },
+  "common.relatedLinks.versionHistory": {
+    message: "Version History",
+    description: "Link label for version history page",
+  },
+  "common.results": {
+    message: "Results",
+    description: "Auto-generated from code usage",
+  },
+  "common.success": {
+    message: "Success",
+    description: "Auto-generated from code usage",
+  },
+  // Accounting domain terms
+  "common.assets": {
+    message: "Assets",
+    description: "Assets category in accounting",
+  },
+  "common.liabilities": {
+    message: "Liabilities",
+    description: "Liabilities category in accounting",
+  },
+  "common.income": {
+    message: "Income",
+    description: "Income category in accounting",
+  },
+  "common.expenses": {
+    message: "Expenses",
+    description: "Expenses category in accounting",
+  },
+  "common.equity": {
+    message: "Equity",
+    description: "Equity category in accounting",
+  },
+  "common.netWorth": {
+    message: "Net Worth",
+    description: "Label for net worth section",
+  },
+  "common.netProfit": {
+    message: "Net Profit",
+    description: "Label for net profit section",
+  },
+  "common.overview": {
+    message: "Overview",
+    description: "Navigation label for overview/dashboard page",
+  },
+  "common.reports": {
+    message: "Reports",
+    description: "Navigation group label for financial reports",
+  },
+  "common.advanced": {
+    message: "Advanced",
+    description: "Navigation group label for advanced ledger tools",
+  },
+  "common.helpAndSupport": {
+    message: "Help and support",
+    description: "Accessible label for the help and support menu",
+  },
+  "common.helpCenter": {
+    message: "Help Center",
+    description: "Menu item linking to product documentation",
+  },
+  "common.helpCenterDescription": {
+    message: "Browse guides and documentation",
+    description: "Description for the help center menu item",
+  },
+  "common.communitySupport": {
+    message: "Community Support",
+    description: "Menu item linking to the community support channel",
+  },
+  "common.communitySupportDescription": {
+    message: "Ask the community on Telegram",
+    description: "Description for the community support menu item",
+  },
+  "common.requestFeature": {
+    message: "Request a Feature",
+    description: "Menu item linking to the feature request page on GitHub",
+  },
+  "common.requestFeatureDescription": {
+    message: "Share ideas or report bugs on GitHub",
+    description: "Description for the request a feature menu item",
+  },
+  "common.balanceSheet": {
+    message: "Balance Sheet",
+    description: "Navigation label for balance sheet financial report",
+  },
+  "common.cashFlow": {
+    message: "Cash Flow",
+    description: "Navigation label for cash flow financial report",
+  },
+  "common.incomeStatement": {
+    message: "Income Statement",
+    description: "Navigation label for income statement financial report",
+  },
+  "common.trialBalance": {
+    message: "Trial Balance",
+    description: "Navigation label for trial balance report",
+  },
+  // component.intervalSelect — interval-select.tsx
+  "component.intervalSelect.placeholder": {
+    message: "Select time period",
+    description: "Placeholder for interval select dropdown",
+  },
+  "component.intervalSelect.yearly": {
+    message: "Yearly",
+    description: "Yearly interval option",
+  },
+  "component.intervalSelect.fiscalYear": {
+    message: "Per fiscal year",
+    description:
+      "Fiscal year interval option, shown when the ledger's fiscal year is not the calendar year",
+  },
+  "component.intervalSelect.fiscalQuarter": {
+    message: "Per fiscal quarter",
+    description:
+      "Fiscal quarter interval option, shown when the ledger's fiscal year starts on the first of a month",
+  },
+  "component.intervalSelect.quarterly": {
+    message: "Quarterly",
+    description: "Quarterly interval option",
+  },
+  "component.intervalSelect.daily": {
+    message: "Daily",
+    description: "Daily interval option",
+  },
+  // component.conversionSelect — conversion-select.tsx
+  "component.conversionSelect.placeholder": {
+    message: "Select conversion",
+    description: "Placeholder for conversion select dropdown",
+  },
+  "component.conversionSelect.atCost": {
+    message: "At Cost",
+    description: "Conversion option for cost-based display",
+  },
+  "component.conversionSelect.atMarketValue": {
+    message: "At Market Value",
+    description: "Conversion option for market value display",
+  },
+  "component.conversionSelect.units": {
+    message: "Units",
+    description: "Conversion option for unit display",
+  },
+  "component.conversionSelect.convertedTo": {
+    message: "Converted to",
+    description: "Prefix for currency conversion option",
+  },
+  // component.errorState / component.emptyState — state-components.tsx
+  "component.errorState.title": {
+    message: "Error loading data",
+    description: "Default title for error state component",
+  },
+  "component.errorState.retry": {
+    message: "Please try again later",
+    description: "Default retry message for error state component",
+  },
+  "component.emptyState.title": {
+    message: "No Data Available",
+    description: "Default title for empty state component",
+  },
+  "component.emptyState.noDataForFilters": {
+    message: "No Data For Selected Filters",
+    description: "Empty state message when filters return no results",
+  },
+  // component.combobox — ui/combobox.tsx
+  "component.combobox.placeholder": {
+    message: "Type to search...",
+    description: "Placeholder for search input in combobox",
+  },
+  "component.combobox.noMatchesFound": {
+    message: "No matches found",
+    description: "Message when search returns no results in combobox",
+  },
+  // component.ledgerActivity — ledger-activity.tsx
+  "component.ledgerActivity.committed": {
+    message: "Committed to {ledger}",
+    description:
+      "Activity line for a commit to a ledger, on the dashboard home's Activity feed and a profile's Recent Activity; {ledger} is the ledger's name",
+  },
+  "component.ledgerActivity.created": {
+    message: "Created ledger {ledger}",
+    description:
+      "Activity line for a newly created ledger, on the dashboard home's Activity feed and a profile's Recent Activity; {ledger} is the ledger's name",
+  },
+  // component.searchControls — ledger-search-controls/
+  "component.searchControls.failedToLoad": {
+    message: "Failed to load filter options",
+    description: "Error message when filter options fail to load",
+  },
+  "component.searchControls.filters": {
+    message: "Filters",
+    description: "Button that opens reporting filters on narrow layouts",
+  },
+  "component.searchControls.done": {
+    message: "Done",
+    description:
+      "Button at the foot of the phone filter sheet: filters apply as they are chosen, so this returns to the results",
+  },
+  "component.searchControls.filtersTitle": {
+    message: "Filters",
+    description: "Title of the narrow reporting filters sheet",
+  },
+  "component.searchControls.filtersDescription": {
+    message: "Change the time, account, or payee/tag scope for this page.",
+    description: "Description under the narrow filters sheet title",
+  },
+  "component.searchControls.clearAll": {
+    message: "Clear all",
+    description: "Button text to clear all filters",
+  },
+  "component.searchControls.time": {
+    message: "Time",
+    description: "Placeholder for time filter",
+  },
+  "component.searchControls.account": {
+    message: "Account",
+    description: "Placeholder for account filter",
+  },
+  "component.searchControls.filterByTagPayee": {
+    message: "Filter by tag, payee, ...",
+    description: "Placeholder for filter input with tags and payees",
+  },
+  "component.markFilterLink.filterJournal": {
+    message: "Filter Journal by {mark}",
+    description:
+      "Accessible name and tooltip of a #tag or ^link badge that opens the Journal filtered by it; {mark} is the tag or link, prefix included",
+  },
+  "component.markFilterLink.addToFilter": {
+    message: "Filter by {mark}",
+    description:
+      "Accessible name and tooltip of a #tag or ^link on a Journal row that adds it to the filter of the list it is in; {mark} is the tag or link, prefix included",
+  },
+  // component.accountCombobox — account-combobox.tsx + go-to-account.tsx
+  "component.accountCombobox.noAccountsFound": {
+    message: "No accounts found",
+    description: "Message when no accounts match search",
+  },
+  "component.suggestions.unavailable": {
+    message: "Suggestions couldn't load. You can still type a value.",
+    description:
+      "Notice under a form field when its suggestions failed to load; the field still accepts typed text",
+  },
+  "component.sourceFileCombobox.placeholder": {
+    message: "Search files...",
+    description: "Placeholder for ledger file search",
+  },
+  "component.sourceFileCombobox.noFilesFound": {
+    message: "No files found",
+    description: "Message when no ledger files match search",
+  },
+  "component.accountCombobox.placeholder": {
+    message: "Search accounts...",
+    description: "Placeholder for account search",
+  },
+  "component.accountCombobox.accountList": {
+    message: "Accounts",
+    description:
+      "Accessible name of the list of accounts under the account search field",
+  },
+  // Shared across report pages
+  "common.error": {
+    message: "Error",
+    description: "Generic error label",
+  },
+  "common.draftSessionSignedOut": {
+    message:
+      "You've been signed out. Sign in again in a new tab, then return here to save what you typed.",
+    description:
+      "Notice next to an unsaved draft kept open when the user is signed out",
+  },
+  "common.errors.unauthenticated": {
+    message: "Please sign in to continue.",
+    description: "Error shown when the user must sign in (UNAUTHENTICATED)",
+  },
+  "common.errors.forbidden": {
+    message: "You don't have permission to perform this action.",
+    description: "Error shown when the user lacks permission (FORBIDDEN)",
+  },
+  "common.errors.notFound": {
+    message: "The requested resource could not be found.",
+    description: "Error shown when a resource does not exist (NOT_FOUND)",
+  },
+  "common.errors.badUserInput": {
+    message:
+      "Some of the information provided is invalid. Please check and try again.",
+    description: "Error shown for invalid client input (BAD_USER_INPUT)",
+  },
+  "common.discardDraftTitle": {
+    message: "Discard what you typed?",
+    description:
+      "Title of the confirmation before a dialog with unsaved input closes",
+  },
+  "common.discardDraftDescription": {
+    message: "Your input hasn't been saved.",
+    description:
+      "Body of the confirmation before a dialog with unsaved input closes",
+  },
+  "common.keepEditing": {
+    message: "Keep editing",
+    description: "Button that keeps the dialog and its unsaved input open",
+  },
+  "common.discardDraft": {
+    message: "Discard",
+    description: "Button that closes the dialog and discards its unsaved input",
+  },
+  "common.amountRecordedAs": {
+    message: "Recorded as {value}",
+    description:
+      "Shown under an amount field when the booked ledger decimal differs from what was typed, such as 4,50 recorded as 4.50; {value} is that decimal",
+  },
+  "common.amountAmbiguous": {
+    message: "Which amount do you mean by “{text}”?",
+    description:
+      "Question under an amount field when a lone separator before three digits could be a thousands group or a decimal, as in 4.500 in German; buttons with both readings follow it. {text} is what was typed",
+  },
+  "common.currencyFormat": {
+    message: "Write the currency in capital letters, such as USD.",
+    description:
+      "Form validation for a currency that is not in Beancount's commodity syntax, such as a lowercase usd",
+  },
+  "common.amountTooLong": {
+    message: "Amounts can have at most 28 digits.",
+    description: "Form validation for an amount past the ledger's 28 digits",
+  },
+  "common.errors.invalidCurrency": {
+    message:
+      "“{value}” isn't a valid currency. Write currencies in capital letters, such as USD.",
+    description:
+      "The ledger refused a write because a currency is not valid; {value} is the currency as typed",
+  },
+  "common.errors.invalidAmount": {
+    message:
+      "“{value}” isn't an amount the ledger can read. Write it as a number of at most 28 digits.",
+    description:
+      "The ledger refused a write because an amount is not a number it can read; {value} is the amount as sent",
+  },
+  "common.errors.amountTooLong": {
+    message:
+      "“{value}” has more than 28 digits. Amounts can have at most 28 digits.",
+    description:
+      "The ledger refused a write because an amount has more than 28 digits; {value} is the amount as sent",
+  },
+  "common.errors.invalidAccount": {
+    message: "“{value}” isn't a valid account name.",
+    description:
+      "The ledger refused a write because an account name is not valid; {value} is the name as typed",
+  },
+  "common.errors.invalidTag": {
+    message: "“{value}” isn't a valid tag.",
+    description:
+      "The ledger refused a write because a tag is not valid; {value} is the tag as typed",
+  },
+  "common.errors.invalidLink": {
+    message: "“{value}” isn't a valid link.",
+    description:
+      "The ledger refused a write because a link is not valid; {value} is the link as typed",
+  },
+  "common.errors.invalidFlag": {
+    message: "“{value}” isn't a valid flag.",
+    description:
+      "The ledger refused a write because a flag is not valid; {value} is the flag as typed",
+  },
+  "common.errors.invalidTimeFilter": {
+    message:
+      "The Time filter isn't a date or period this ledger understands. Try 2026, 2026-08, 2026-Q3, month, or a range like 2026-01 - 2026-06.",
+    description:
+      "Error when the header Time filter cannot be parsed; examples are literal filter syntax",
+  },
+  "common.errors.reversedTimeFilter": {
+    message:
+      "The Time range ends before it starts. Put the earlier date first, for example 2026-01 - 2026-06.",
+    description:
+      "Error when the header Time range ends before it begins. The example is literal filter syntax",
+  },
+  "common.errors.invalidFilterExpression": {
+    message:
+      'The filter expression can\'t be read. Check its quotes and syntax, for example payee:"Coffee" or #trip.',
+    description:
+      "Error when the header payee/tag filter expression cannot be parsed; examples are literal filter syntax",
+  },
+  "common.errors.filterPatternTooLong": {
+    message:
+      "A pattern in the Filter field is too long. Use 256 characters or fewer.",
+    description:
+      "Error when a regular expression in the header Filter field exceeds 256 characters",
+  },
+  "common.errors.filterPatternTooComplex": {
+    message:
+      "A pattern in the Filter field is too complex. A repeated part can match the same text in more than one way. Remove an unnecessary repeat such as .*.",
+    description:
+      "Error when a regular expression in the header Filter field contains ambiguous repeats. Keep .* as written.",
+  },
+  "common.errors.filterTooDeep": {
+    message:
+      "The Filter expression nests more than 100 levels deep. Remove unnecessary parentheses or repeated minus signs.",
+    description:
+      "Error when the expression in the header Filter field exceeds 100 nested levels",
+  },
+  "common.errors.tooManyIntervals": {
+    message:
+      "This report would split into more intervals than one report can show (at most ten years of days). Pick a longer interval, or narrow the Time filter.",
+    description:
+      "Error when the ledger refuses a report because its interval splits the period into more intervals than one report holds (3,660, ten years of days); the reader can pick a longer interval or narrow the header Time filter",
+  },
+  "common.errors.unsupportedConversion": {
+    message:
+      "This report can't be converted to the chosen currency. Choose another conversion.",
+    description:
+      "Error when the server refuses a report's conversion (the Converted to <currency> choice in the report's conversion selector); the selector is shown below the message so the reader can pick another conversion, such as At Cost",
+  },
+  "common.errors.invalidAccountFilter": {
+    message:
+      "The Account filter isn't an account name or a pattern this ledger can read. Try Expenses:Food, or a pattern like Assets:Bank:(Checking|Savings) or .*Food.*.",
+    description:
+      "Error when the header Account filter is neither an account name nor a pattern the ledger can compile; examples are literal account syntax",
+  },
+  "common.errors.accountFilterTooLong": {
+    message: "The Account filter is too long. Use 256 characters or fewer.",
+    description: "Error when the header Account filter exceeds 256 characters",
+  },
+  "common.errors.accountFilterTooComplex": {
+    message:
+      "The Account filter pattern is too complex. A repeated part can match the same text in more than one way. Remove an unnecessary repeat such as .*.",
+    description:
+      "Error when the header Account filter contains ambiguous repeats. Keep .* as written.",
+  },
+  "common.errors.validationFailed": {
+    message: "Validation failed. Please review your input and try again.",
+    description: "Error shown when input validation fails (VALIDATION_FAILED)",
+  },
+  "common.errors.billedByAppStore": {
+    message:
+      "This plan is billed through the App Store. Manage it on your iPhone or iPad: Settings → your name → Subscriptions.",
+    description:
+      "A Stripe action refused because the App Store bills this plan (BILLED_BY_STORE)",
+  },
+  "common.errors.billedByGooglePlay": {
+    message:
+      "This plan is billed through Google Play. Manage it on Google Play's subscriptions page.",
+    description:
+      "A Stripe action refused because Google Play bills this plan (BILLED_BY_STORE)",
+  },
+  "common.errors.ownerLimitReached": {
+    message:
+      "This ledger has reached the limit of its owner's plan. The owner can raise it.",
+    description:
+      "A limit set by the ledger owner's plan (RESOURCE_LIMIT_REACHED, LEDGER_OWNER)",
+  },
+  "common.errors.limitReached": {
+    message: "You've reached a limit that upgrading doesn't change.",
+    description: "A limit no plan sets (RESOURCE_LIMIT_REACHED with no owner)",
+  },
+  "common.errors.entryMaybeSaved": {
+    message:
+      "This entry was still being saved, so it may already be in your ledger. Check the journal before saving it again.",
+    description:
+      "Shown when an entry save was still in progress after every retry (w3-routine/m61)",
+  },
+  "common.errors.conflict": {
+    message:
+      "This change conflicts with the current state. Please refresh and try again.",
+    description:
+      "Error shown when a change conflicts with current state (CONFLICT)",
+  },
+  "common.errors.rateLimited": {
+    message: "Too many requests. Please wait a moment and try again.",
+    description: "Error shown when the user is rate limited (RATE_LIMITED)",
+  },
+  "common.errors.internal": {
+    message: "Something went wrong on our end. Please try again later.",
+    description:
+      "Error shown for unexpected server errors (INTERNAL_SERVER_ERROR)",
+  },
+  "common.errors.serviceUnavailable": {
+    message:
+      "The service is temporarily unavailable. Please try again shortly.",
+    description:
+      "Error shown when a backing service is down (SERVICE_UNAVAILABLE)",
+  },
+  "common.errors.resourceLimitReached": {
+    message: "You've reached your plan's limit. Upgrade to continue.",
+    description:
+      "Error shown when a plan resource limit is hit (RESOURCE_LIMIT_REACHED)",
+  },
+  "common.errors.operationNotAllowed": {
+    message: "This action isn't allowed.",
+    description:
+      "Error shown when business rules forbid the action (OPERATION_NOT_ALLOWED)",
+  },
+  "common.errors.premiumRequired": {
+    message: "This feature requires a Premium subscription.",
+    description:
+      "Error shown when a feature needs a premium plan (PREMIUM_REQUIRED)",
+  },
+  "common.errors.unbalanced": {
+    message: "The postings don't balance. Adjust an amount and try again.",
+    description:
+      "Error shown when the ledger refuses a transaction whose postings do not balance (UNBALANCED)",
+  },
+  "common.errors.notConfigured": {
+    message: "This feature isn't set up on this server.",
+    description:
+      "Lead-in shown before the server's own message and operator hint when the deployment has not configured a feature, such as the AI model or file storage (CONFIGURATION_ERROR)",
+  },
+  "common.writeLeftErrors": {
+    message: "Saved, but your ledger now reports an error: {error}",
+    description:
+      "Warning after a write that succeeded but left the ledger with a new validation error; {error} is the first new error",
+  },
+  "common.viewErrors": {
+    message: "View errors",
+    description: "Action that opens the ledger's Errors page",
+  },
+  "common.errors.wouldBreakLedger": {
+    message: "This would add an error to your ledger: {detail}",
+    description:
+      "Error shown when the ledger refuses entries that would add bean-check errors; {detail} is the ledger’s own error text, e.g. Duplicate open directive for Assets:Cash (main.bean:74)",
+  },
+  "common.errors.network": {
+    message:
+      "Connection problem. Please check your internet connection and try again.",
+    description:
+      "Error shown when the network request itself fails (offline, DNS)",
+  },
+  "common.errors.generic": {
+    message: "Something went wrong. Please try again.",
+    description: "Generic fallback error message for unrecognized errors",
+  },
+  "common.errorBoundary.title": {
+    message: "Something went wrong",
+    description: "Title of the error boundary fallback panel",
+  },
+  "common.errorBoundary.description": {
+    message:
+      "This section couldn't be displayed. The rest of the page should still work.",
+    description: "Body of the error boundary fallback panel",
+  },
+  "common.errorBoundary.updateTitle": {
+    message: "A new version is available",
+    description:
+      "Title of the error boundary fallback when the page predates a deploy",
+  },
+  "common.errorBoundary.updateDescription": {
+    message: "This page was updated while you had it open. Reload to continue.",
+    description:
+      "Body of the error boundary fallback when the page predates a deploy",
+  },
+  "common.reloadPage": {
+    message: "Reload page",
+    description: "Button that reloads the whole page",
+  },
+  "common.copyCode": {
+    message: "Copy code",
+    description: "Aria label for the copy button on code blocks",
+  },
+  "common.copiedToClipboard": {
+    message: "Copied to clipboard",
+    description: "Toast after content was copied to the clipboard",
+  },
+  "common.copyFailed": {
+    message: "Failed to copy",
+    description: "Toast when copying to the clipboard failed",
+  },
+  "common.outOfDateRefresh": {
+    message: "Out of date — click to refresh",
+    description: "Tooltip for refreshing a stale ledger",
+  },
+  "common.ledgerRefreshing": {
+    message: "Refreshing ledger…",
+    description:
+      "Notification after the reader starts refreshing a stale ledger",
+  },
+  "common.view": {
+    message: "View",
+    description: "Accessible label for a view selector",
+  },
+  "common.today": {
+    message: "Today",
+    description: "Button that selects today's date",
+  },
+  "common.author": {
+    message: "Author",
+    description: "Label for an author",
+  },
+  "common.from": {
+    message: "From",
+    description: "Label for a source branch or account",
+  },
+  "common.to": {
+    message: "To",
+    description: "Label for a destination branch or account",
+  },
+  "common.option": {
+    message: "Option",
+    description: "Table heading for an option name",
+  },
+  "common.value": {
+    message: "Value",
+    description: "Table heading for an option value",
+  },
+  "common.otherBalancesLabel": {
+    message: "All amounts for {account}",
+    description:
+      "Accessible name for the control that reveals every non-primary commodity amount in a statement row. {account} is the account or summary row name.",
+  },
+  "common.showLess": {
+    message: "Show less",
+    description:
+      "Label that collapses a revealed list back to its compact form",
+  },
+  "common.moreCount": {
+    message: "+{count} more",
+    description: "Count of additional hidden items",
+  },
+  "common.hideCharts": {
+    message: "Hide charts",
+    description: "Accessible label for hiding report charts",
+  },
+  "common.showCharts": {
+    message: "Show charts",
+    description: "Accessible label for showing report charts",
+  },
+  "component.combobox.useCustomValue": {
+    message: 'Press Enter to use "{value}"',
+    description: "Hint for accepting a custom combobox value",
+  },
+  "common.whatsNew": {
+    message: "What's new",
+    description:
+      "Section heading and header control label for product releases",
+  },
+  "common.whatsNewUnread_one": {
+    message: "{count} update since your last visit",
+    description:
+      "Count of releases published since the user's last visit (singular, contains {count})",
+  },
+  "common.whatsNewUnread_other": {
+    message: "{count} updates since your last visit",
+    description:
+      "Count of releases published since the user's last visit (plural, contains {count})",
+  },
+  "common.whatsNewMarkRead": {
+    message: "Mark all as read",
+    description: "Button that clears every unread release flag",
+  },
+  "common.whatsNewChangelog": {
+    message: "Changelog",
+    description: "Link from the What's new block to the full changelog page",
+  },
+  "common.whatsNewUnreadFlag": {
+    message: "Unread",
+    description:
+      "Screen-reader label for the ! flag on a release the user has not seen",
+  },
+  "common.whatsNewReadFlag": {
+    message: "Read",
+    description:
+      "Screen-reader label for the * flag on a release the user has seen",
+  },
+  "common.whatsNewExpand": {
+    message: "Show recent releases",
+    description:
+      "Aria label of the chevron that expands the collapsed What's new line",
+  },
+  "common.whatsNewCollapse": {
+    message: "Hide recent releases",
+    description:
+      "Aria label of the chevron that collapses the expanded What's new block",
+  },
+  "common.whatsNewUnread": {
+    message: "{count} updates since your last visit",
+    description:
+      "Base key for plural selection; i18next picks the _one or _other variant",
+  },
+  "common.whatsNewUpToDate": {
+    message: "You're up to date",
+    description:
+      "Description under the What's new heading when every release has been read",
+  },
+  "common.failedRenewal": {
+    message:
+      "We couldn't charge {card} for {plan}. Update it by {date} to keep {plan}.",
+    description:
+      "Banner while a renewal payment is past due: the card, the plan and the next retry date",
+  },
+  "common.failedRenewalUpdate": {
+    message: "Update payment method",
+    description: "Button that opens the billing portal to fix a failed renewal",
+  },
+  "common.failedRenewalYourCard": {
+    message: "your card",
+    description: "Stands in for the card name when it is unknown",
+  },
+  "common.failedRenewalDismiss": {
+    message: "Dismiss for now",
+    description:
+      "Accessible name of the button that hides the failed-renewal banner for this session",
+  },
+  "common.collapseSidebar": {
+    message: "Collapse sidebar",
+    description:
+      "Control at the bottom of the ledger sidebar that collapses it to its icon rail",
+  },
+  "common.expandSidebar": {
+    message: "Expand sidebar",
+    description:
+      "Control at the bottom of the ledger sidebar's icon rail that expands it to show its labels",
+  },
+  "common.openAccount.currencies": {
+    message: "Currencies",
+    description:
+      "Label of the optional Open Account field naming the only commodities a new account may hold",
+  },
+  "common.openAccount.currenciesHint": {
+    message:
+      "Optional. The only currencies the account may hold, such as USD or EUR, separated by commas. Leave empty to allow any.",
+    description:
+      "Help under the Open Account currencies field; left empty, the account is opened without a currency constraint",
+  },
+  "common.openAccount.booking": {
+    message: "Booking method",
+    description:
+      "Label of the optional Open Account select choosing how sales reduce the account's lots (Beancount's booking method)",
+  },
+  "common.openAccount.bookingDefault": {
+    message: "Ledger default",
+    description:
+      "Booking method choice that writes no method, so the ledger's own default applies",
+  },
+  "common.openAccount.bookingHint": {
+    message: "Optional. How a sale chooses which lots it reduces.",
+    description: "Help under the Open Account booking method select",
+  },
+};
+
+export default enCommon;

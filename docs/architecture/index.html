@@ -1,0 +1,492 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Beancount Africa - Architecture Visualization</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://unpkg.com/reactflow@11/dist/umd/index.js"></script>
+    <link rel="stylesheet" href="https://unpkg.com/reactflow@11/dist/style.css" />
+    <style>
+        .react-flow__node-default {
+            border-radius: 8px;
+            border: 2px solid #3b82f6;
+            background: #ffffff;
+            padding: 12px 16px;
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
+            font-family: 'Inter', system-ui, sans-serif;
+            font-size: 13px;
+            color: #1f2937;
+            min-width: 180px;
+            text-align: center;
+        }
+        .react-flow__node-input {
+            border-color: #10b981;
+        }
+        .react-flow__node-output {
+            border-color: #f59e0b;
+        }
+        .react-flow__node-process {
+            border-color: #8b5cf6;
+        }
+        .react-flow__node-store {
+            border-color: #ec4899;
+        }
+        .react-flow__node-external {
+            border-color: #6b7280;
+            background: #f9fafb;
+        }
+        .react-flow__edge-path {
+            stroke: #9ca3af;
+            stroke-width: 2;
+        }
+        .react-flow__edge.animated .react-flow__edge-path {
+            stroke: #3b82f6;
+        }
+        .view-selector {
+            position: absolute;
+            top: 20px;
+            right: 20px;
+            z-index: 100;
+            background: white;
+            border-radius: 8px;
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
+            padding: 12px;
+        }
+        .legend {
+            position: absolute;
+            bottom: 20px;
+            left: 20px;
+            z-index: 100;
+            background: white;
+            border-radius: 8px;
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);
+            padding: 16px;
+            font-size: 12px;
+        }
+        .legend-item {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            margin: 4px 0;
+        }
+        .legend-color {
+            width: 16px;
+            height: 16px;
+            border-radius: 4px;
+            border: 2px solid;
+        }
+    </style>
+</head>
+<body class="bg-gray-50 min-h-screen">
+    <div class="bg-gradient-to-r from-blue-900 via-purple-900 to-indigo-900 text-white p-6">
+        <div class="max-w-7xl mx-auto">
+            <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-4">
+                <div>
+                    <h1 class="text-3xl md:text-4xl font-bold">Beancount Africa Architecture</h1>
+                    <p class="text-blue-200 mt-2">Interactive visualization of the African-enhanced Beancount platform architecture</p>
+                </div>
+                <div class="flex gap-3">
+                    <span class="px-3 py-1 bg-blue-600 rounded-full text-sm">Mobile FinTech</span>
+                    <span class="px-3 py-1 bg-purple-600 rounded-full text-sm">React Native + Expo</span>
+                    <span class="px-3 py-1 bg-indigo-600 rounded-full text-sm">GraphQL + MCP</span>
+                    <span class="px-3 py-1 bg-green-600 rounded-full text-sm">African Enhanced</span>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="max-w-7xl mx-auto p-6">
+        <div class="bg-white rounded-xl shadow-lg overflow-hidden" style="height: 700px;">
+            <div id="react-flow" style="width: 100%; height: 100%;"></div>
+            
+            <div class="view-selector">
+                <label class="block text-sm font-medium text-gray-700 mb-2">Architecture View</label>
+                <select id="view-selector" class="w-full p-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent">
+                    <option value="overview">System Overview</option>
+                    <option value="mobile">Mobile App</option>
+                    <option value="backend">Backend Services</option>
+                    <option value="data">Data Flow</option>
+                    <option value="ai">AI & MCP Layer</option>
+                    <option value="african">African Features</option>
+                    <option value="deployment">Deployment</option>
+                </select>
+            </div>
+
+            <div class="legend">
+                <div class="font-medium text-gray-700 mb-2">Legend</div>
+                <div class="legend-item">
+                    <div class="legend-color" style="border-color: #3b82f6;"></div>
+                    <span>Frontend / Mobile</span>
+                </div>
+                <div class="legend-item">
+                    <div class="legend-color" style="border-color: #10b981;"></div>
+                    <span>Input / API Gateway</span>
+                </div>
+                <div class="legend-item">
+                    <div class="legend-color" style="border-color: #f59e0b;"></div>
+                    <span>Output / External</span>
+                </div>
+                <div class="legend-item">
+                    <div class="legend-color" style="border-color: #8b5cf6;"></div>
+                    <span>Processing / Services</span>
+                </div>
+                <div class="legend-item">
+                    <div class="legend-color" style="border-color: #ec4899;"></div>
+                    <span>Data Storage</span>
+                </div>
+                <div class="legend-item">
+                    <div class="legend-color" style="border-color: #6b7280; background: #f9fafb;"></div>
+                    <span>External Services</span>
+                </div>
+            </div>
+        </div>
+
+        <div class="mt-6 grid grid-cols-1 md:grid-cols-3 gap-6">
+            <div class="bg-white p-6 rounded-xl shadow-lg">
+                <h3 class="text-lg font-semibold text-gray-900 mb-3">African Mobile Money</h3>
+                <p class="text-gray-600">18+ providers across 30+ countries including M-Pesa, MTN MoMo, Airtel Money, Orange Money, Wave, EcoCash, Paga, OPay, Flutterwave, Chipper Cash, and more.</p>
+            </div>
+            <div class="bg-white p-6 rounded-xl shadow-lg">
+                <h3 class="text-lg font-semibold text-gray-900 mb-3">African Currencies</h3>
+                <p class="text-gray-600">23 African currencies with CFA franc euro-peg support (XOF/XAF). NGN, KES, GHS, ZAR, UGX, TZS, RWF, ETB, ZMW, MWK, BWP, NAD, and more.</p>
+            </div>
+            <div class="bg-white p-6 rounded-xl shadow-lg">
+                <h3 class="text-lg font-semibold text-gray-900 mb-3">African Languages</h3>
+                <p class="text-gray-600">7 African languages supported: Swahili, Luganda, Amharic, Hausa, Yoruba, Zulu, Xhosa with RTL support for Arabic script languages.</p>
+            </div>
+        </div>
+    </div>
+
+    <script type="text/babel">
+        const { useState, useMemo, useCallback } = React;
+        const { ReactFlow, Background, Controls, MiniMap, NodeTypes, EdgeTypes, addEdge, ConnectionLine, useReactFlow } = ReactFlow;
+
+        // Node type components
+        const MobileNode = ({ data }) => (
+            <div className="react-flow__node-default react-flow__node-input">
+                <div className="font-medium">{data.label}</div>
+                <div className="text-xs text-gray-500 mt-1">{data.description}</div>
+            </div>
+        );
+
+        const ServiceNode = ({ data }) => (
+            <div className="react-flow__node-default react-flow__node-process">
+                <div className="font-medium">{data.label}</div>
+                <div className="text-xs text-gray-500 mt-1">{data.description}</div>
+            </div>
+        );
+
+        const StorageNode = ({ data }) => (
+            <div className="react-flow__node-default react-flow__node-store">
+                <div className="font-medium">{data.label}</div>
+                <div className="text-xs text-gray-500 mt-1">{data.description}</div>
+            </div>
+        );
+
+        const ExternalNode = ({ data }) => (
+            <div className="react-flow__node-default react-flow__node-external">
+                <div className="font-medium">{data.label}</div>
+                <div className="text-xs text-gray-500 mt-1">{data.description}</div>
+            </div>
+        );
+
+        const GatewayNode = ({ data }) => (
+            <div className="react-flow__node-default react-flow__node-input" style={{ borderColor: '#f59e0b' }}>
+                <div className="font-medium">{data.label}</div>
+                <div className="text-xs text-gray-500 mt-1">{data.description}</div>
+            </div>
+        );
+
+        const nodeTypes = {
+            mobile: MobileNode,
+            service: ServiceNode,
+            storage: StorageNode,
+            external: ExternalNode,
+            gateway: GatewayNode,
+        };
+
+        // Architecture views data
+        const views = {
+            overview: {
+                nodes: [
+                    { id: 'mobile', type: 'mobile', position: { x: 100, y: 100 }, data: { label: 'Mobile App\n(React Native/Expo)', description: 'iOS & Android' } },
+                    { id: 'dashboard', type: 'mobile', position: { x: 400, y: 100 }, data: { label: 'Web Dashboard\n(React/TypeScript)', description: 'Admin & User UI' } },
+                    { id: 'gateway', type: 'gateway', position: { x: 250, y: 220 }, data: { label: 'API Gateway\n(GraphQL/REST/MCP)', description: 'Backend-v2' } },
+                    { id: 'ledger', type: 'service', position: { x: 100, y: 350 }, data: { label: 'Ledger Engine\n(Rust/Beancount)', description: 'Core Accounting' } },
+                    { id: 'ai', type: 'service', position: { x: 400, y: 350 }, data: { label: 'AI Agent Layer\n(MCP Server)', description: 'Skills & Tools' } },
+                    { id: 'postgres', type: 'storage', position: { x: 100, y: 480 }, data: { label: 'PostgreSQL', description: 'Primary Database' } },
+                    { id: 'redis', type: 'storage', position: { x: 250, y: 480 }, data: { label: 'Redis', description: 'Cache & Sessions' } },
+                    { id: 'sqlite', type: 'storage', position: { x: 400, y: 480 }, data: { label: 'SQLite', description: 'Benchmarks & Local' } },
+                    { id: 'mobile-money', type: 'external', position: { x: 550, y: 200 }, data: { label: 'Mobile Money APIs\n(18+ Providers)', description: 'M-Pesa, MoMo, etc.' } },
+                    { id: 'african-currency', type: 'external', position: { x: 550, y: 320 }, data: { label: 'Currency Services\n(23 Currencies)', description: 'CFA, NGN, KES...' } },
+                    { id: 'plaid', type: 'external', position: { x: 550, y: 440 }, data: { label: 'Plaid / Banks', description: 'Bank Integration' } },
+                ],
+                edges: [
+                    { id: 'e1', source: 'mobile', target: 'gateway', animated: true, style: { stroke: '#3b82f6' } },
+                    { id: 'e2', source: 'dashboard', target: 'gateway', animated: true, style: { stroke: '#3b82f6' } },
+                    { id: 'e3', source: 'gateway', target: 'ledger', animated: true, style: { stroke: '#8b5cf6' } },
+                    { id: 'e4', source: 'gateway', target: 'ai', animated: true, style: { stroke: '#8b5cf6' } },
+                    { id: 'e5', source: 'ledger', target: 'postgres', animated: true, style: { stroke: '#ec4899' } },
+                    { id: 'e6', source: 'gateway', target: 'redis', animated: true, style: { stroke: '#ec4899' } },
+                    { id: 'e7', source: 'ai', target: 'sqlite', animated: true, style: { stroke: '#ec4899' } },
+                    { id: 'e8', source: 'gateway', target: 'mobile-money', animated: true, style: { stroke: '#6b7280' } },
+                    { id: 'e9', source: 'gateway', target: 'african-currency', animated: true, style: { stroke: '#6b7280' } },
+                    { id: 'e10', source: 'gateway', target: 'plaid', animated: true, style: { stroke: '#6b7280' } },
+                ]
+            },
+            mobile: {
+                nodes: [
+                    { id: 'mobile-app', type: 'mobile', position: { x: 250, y: 50 }, data: { label: 'React Native App', description: 'Expo + TypeScript' } },
+                    { id: 'screens', type: 'service', position: { x: 50, y: 180 }, data: { label: 'Screens\n(Transactions, Ledger,\nAccounts, Reports)', description: 'UI Layer' } },
+                    { id: 'components', type: 'service', position: { x: 250, y: 180 }, data: { label: 'Shared Components\n(Charts, Forms, Lists)', description: 'Component Library' } },
+                    { id: 'hooks', type: 'service', position: { x: 450, y: 180 }, data: { label: 'Custom Hooks\n(Auth, Currency,\nOffline, Sync)', description: 'State & Logic' } },
+                    { id: 'translations', type: 'storage', position: { x: 50, y: 320 }, data: { label: 'Translations\n(13+ Languages)', description: 'Incl. 7 African' } },
+                    { id: 'graphql', type: 'service', position: { x: 250, y: 320 }, data: { label: 'Apollo Client\n(GraphQL)', description: 'Generated Types' } },
+                    { id: 'offline', type: 'storage', position: { x: 450, y: 320 }, data: { label: 'Offline Support\n(AsyncStorage)', description: 'Cache & Queue' } },
+                    { id: 'expo', type: 'external', position: { x: 50, y: 450 }, data: { label: 'Expo SDK', description: 'Native Modules' } },
+                    { id: 'store', type: 'external', position: { x: 450, y: 450 }, data: { label: 'App Store /\nPlay Store', description: 'Distribution' } },
+                ],
+                edges: [
+                    { id: 'e1', source: 'mobile-app', target: 'screens' },
+                    { id: 'e2', source: 'mobile-app', target: 'components' },
+                    { id: 'e3', source: 'mobile-app', target: 'hooks' },
+                    { id: 'e4', source: 'screens', target: 'translations' },
+                    { id: 'e5', source: 'screens', target: 'graphql' },
+                    { id: 'e6', source: 'hooks', target: 'offline' },
+                    { id: 'e7', source: 'components', target: 'expo' },
+                    { id: 'e8', source: 'mobile-app', target: 'store' },
+                ]
+            },
+            backend: {
+                nodes: [
+                    { id: 'api-gateway', type: 'gateway', position: { x: 250, y: 50 }, data: { label: 'API Gateway\n(GraphQL + REST + MCP)', description: 'Backend-v2' } },
+                    { id: 'auth', type: 'service', position: { x: 50, y: 180 }, data: { label: 'Auth Service\n(OAuth2 + JWT)', description: 'Identity & Access' } },
+                    { id: 'ledger-svc', type: 'service', position: { x: 250, y: 180 }, data: { label: 'Ledger Service', description: 'Transaction Processing' } },
+                    { id: 'account-svc', type: 'service', position: { x: 450, y: 180 }, data: { label: 'Account Service', description: 'Account Management' } },
+                    { id: 'ai-svc', type: 'service', position: { x: 50, y: 320 }, data: { label: 'AI Agent Service\n(MCP Tools)', description: 'Skills & Automation' } },
+                    { id: 'plaid-svc', type: 'service', position: { x: 250, y: 320 }, data: { label: 'Plaid Integration', description: 'Bank Sync' } },
+                    { id: 'mobile-money-svc', type: 'service', position: { x: 450, y: 320 }, data: { label: 'Mobile Money Service', description: '18+ Providers' } },
+                    { id: 'postgres', type: 'storage', position: { x: 50, y: 460 }, data: { label: 'PostgreSQL\n(Primary)', description: 'ACID Transactions' } },
+                    { id: 'redis', type: 'storage', position: { x: 250, y: 460 }, data: { label: 'Redis\n(Cache/Sessions)', description: 'Performance' } },
+                    { id: 'ledger-engine', type: 'external', position: { x: 450, y: 460 }, data: { label: 'Rust Ledger Engine\n(Beancount Core)', description: 'Double-Entry' } },
+                ],
+                edges: [
+                    { id: 'e1', source: 'api-gateway', target: 'auth' },
+                    { id: 'e2', source: 'api-gateway', target: 'ledger-svc' },
+                    { id: 'e3', source: 'api-gateway', target: 'account-svc' },
+                    { id: 'e4', source: 'ledger-svc', target: 'ai-svc' },
+                    { id: 'e5', source: 'ledger-svc', target: 'plaid-svc' },
+                    { id: 'e6', source: 'ledger-svc', target: 'mobile-money-svc' },
+                    { id: 'e7', source: 'ledger-svc', target: 'postgres' },
+                    { id: 'e8', source: 'api-gateway', target: 'redis' },
+                    { id: 'e9', source: 'ledger-svc', target: 'ledger-engine' },
+                ]
+            },
+            data: {
+                nodes: [
+                    { id: 'user-input', type: 'mobile', position: { x: 100, y: 100 }, data: { label: 'User Input\n(Transactions, Imports)', description: 'Mobile/Web/CLI' } },
+                    { id: 'validation', type: 'service', position: { x: 300, y: 100 }, data: { label: 'Validation\n(Bean-check)', description: 'Integrity Checks' } },
+                    { id: 'processing', type: 'service', position: { x: 500, y: 100 }, data: { label: 'Processing\n(Ledger Engine)', description: 'Double-Entry' } },
+                    { id: 'postgres', type: 'storage', position: { x: 100, y: 250 }, data: { label: 'PostgreSQL\n(Primary Store)', description: 'Committed Data' } },
+                    { id: 'git', type: 'storage', position: { x: 300, y: 250 }, data: { label: 'Git Repository\n(History)', description: 'Version Control' } },
+                    { id: 'cache', type: 'storage', position: { x: 500, y: 250 }, data: { label: 'Redis Cache\n(Query Results)', description: 'Performance' } },
+                    { id: 'reports', type: 'service', position: { x: 100, y: 400 }, data: { label: 'Reports Engine\n(BQL Queries)', description: 'Analytics' } },
+                    { id: 'sync', type: 'service', position: { x: 300, y: 400 }, data: { label: 'Sync Service\n(Plaid, Mobile Money)', description: 'External Data' } },
+                    { id: 'export', type: 'external', position: { x: 500, y: 400 }, data: { label: 'Export\n(CSV, PDF, Beancount)', description: 'Data Portability' } },
+                ],
+                edges: [
+                    { id: 'e1', source: 'user-input', target: 'validation', animated: true },
+                    { id: 'e2', source: 'validation', target: 'processing', animated: true },
+                    { id: 'e3', source: 'processing', target: 'postgres', animated: true },
+                    { id: 'e4', source: 'processing', target: 'git', animated: true },
+                    { id: 'e5', source: 'processing', target: 'cache', animated: true },
+                    { id: 'e6', source: 'postgres', target: 'reports', animated: true },
+                    { id: 'e7', source: 'sync', target: 'processing', animated: true },
+                    { id: 'e8', source: 'reports', target: 'export', animated: true },
+                ]
+            },
+            ai: {
+                nodes: [
+                    { id: 'mcp-server', type: 'service', position: { x: 250, y: 50 }, data: { label: 'MCP Server\n(stdio/HTTP/SSE)', description: 'Multi-Transport' } },
+                    { id: 'bql-tool', type: 'service', position: { x: 50, y: 180 }, data: { label: 'BQL Query Tool', description: 'Structured Queries' } },
+                    { id: 'ledger-tool', type: 'service', position: { x: 250, y: 180 }, data: { label: 'Ledger Tools\n(Read/Write/List)', description: 'Full CRUD' } },
+                    { id: 'receipt-tool', type: 'service', position: { x: 450, y: 180 }, data: { label: 'Receipt Parser\n(AI Vision)', description: 'OCR + ML' } },
+                    { id: 'african-currency-tool', type: 'service', position: { x: 50, y: 320 }, data: { label: 'African Currency\nLookup Tool', description: '23 Currencies' } },
+                    { id: 'african-momo-tool', type: 'service', position: { x: 250, y: 320 }, data: { label: 'African Mobile Money\nLookup Tool', description: '18+ Providers' } },
+                    { id: 'arch-viz-tool', type: 'service', position: { x: 450, y: 320 }, data: { label: 'Architecture Viz\nTool', description: 'React Flow' } },
+                    { id: 'benchmark-tool', type: 'service', position: { x: 50, y: 460 }, data: { label: 'Benchmark Regression\nDetection', description: '5% Threshold' } },
+                    { id: 'skills', type: 'external', position: { x: 250, y: 460 }, data: { label: 'Beancount Skills\n(17+ Skills)', description: 'Workflows' } },
+                    { id: 'llm', type: 'external', position: { x: 450, y: 460 }, data: { label: 'LLM Providers\n(OpenAI, Anthropic)', description: 'AI Backend' } },
+                ],
+                edges: [
+                    { id: 'e1', source: 'mcp-server', target: 'bql-tool' },
+                    { id: 'e2', source: 'mcp-server', target: 'ledger-tool' },
+                    { id: 'e3', source: 'mcp-server', target: 'receipt-tool' },
+                    { id: 'e4', source: 'mcp-server', target: 'african-currency-tool' },
+                    { id: 'e5', source: 'mcp-server', target: 'african-momo-tool' },
+                    { id: 'e6', source: 'mcp-server', target: 'arch-viz-tool' },
+                    { id: 'e7', source: 'mcp-server', target: 'benchmark-tool' },
+                    { id: 'e8', source: 'ledger-tool', target: 'skills' },
+                    { id: 'e9', source: 'receipt-tool', target: 'llm' },
+                ]
+            },
+            african: {
+                nodes: [
+                    { id: 'african-hub', type: 'service', position: { x: 250, y: 50 }, data: { label: 'African Features Hub', description: 'FinTech for Africa' } },
+                    { id: 'momo', type: 'service', position: { x: 50, y: 180 }, data: { label: 'Mobile Money\n(18+ Providers)', description: 'M-Pesa, MTN MoMo,\nAirtel, Orange, Wave,\nEcoCash, Paga, OPay,\nFlutterwave, Chipper,\nWorldRemit, Paystack,\nVodacom, Tigo, Halo,\nEazzy, M-Pawa, MoKash' } },
+                    { id: 'currency', type: 'service', position: { x: 250, y: 180 }, data: { label: 'Currencies\n(23 African)', description: 'NGN, KES, GHS, XOF,\nXAF, ZAR, UGX, TZS,\nRWF, ETB, ZMW, MWK,\nBWP, NAD, CDF, AOA,\nMZN, MUR, SCR, ZWL,\nEGP, MAD, TND, DZD\nCFA Franc Euro-peg' } },
+                    { id: 'languages', type: 'service', position: { x: 450, y: 180 }, data: { label: 'Languages\n(7 African)', description: 'Swahili, Luganda,\nAmharic, Hausa,\nYoruba, Zulu, Xhosa\nRTL Support' } },
+                    { id: 'compliance', type: 'service', position: { x: 50, y: 380 }, data: { label: 'Regulatory\nCompliance', description: 'Central Banks,\nRevenue Authorities,\nFIUs, Data Protection' } },
+                    { id: 'mcp-tools', type: 'service', position: { x: 250, y: 380 }, data: { label: 'MCP African Tools', description: 'Currency Lookup,\nMobile Money Lookup,\nTransaction Categorization' } },
+                    { id: 'templates', type: 'storage', position: { x: 450, y: 380 }, data: { label: 'Business Templates\n(FinTech, Agriculture,\nHealthcare, Gov)', description: 'Pre-built Ledgers' } },
+                ],
+                edges: [
+                    { id: 'e1', source: 'african-hub', target: 'momo', animated: true, style: { stroke: '#10b981' } },
+                    { id: 'e2', source: 'african-hub', target: 'currency', animated: true, style: { stroke: '#3b82f6' } },
+                    { id: 'e3', source: 'african-hub', target: 'languages', animated: true, style: { stroke: '#8b5cf6' } },
+                    { id: 'e4', source: 'african-hub', target: 'compliance', animated: true, style: { stroke: '#f59e0b' } },
+                    { id: 'e5', source: 'momo', target: 'mcp-tools' },
+                    { id: 'e6', source: 'currency', target: 'mcp-tools' },
+                    { id: 'e7', source: 'languages', target: 'templates' },
+                    { id: 'e8', source: 'compliance', target: 'templates' },
+                ]
+            },
+            deployment: {
+                nodes: [
+                    { id: 'github', type: 'external', position: { x: 100, y: 100 }, data: { label: 'GitHub\n(Source Control)', description: 'CI/CD Trigger' } },
+                    { id: 'ci', type: 'service', position: { x: 300, y: 100 }, data: { label: 'GitHub Actions\n(CI Pipeline)', description: 'Test, Lint, Build,\nSecurity Scan' } },
+                    { id: 'security', type: 'service', position: { x: 500, y: 100 }, data: { label: 'Security Scanning\n(TruffleHog, Semgrep,\nOSV, SBOM)', description: 'Supply Chain' } },
+                    { id: 'docker', type: 'service', position: { x: 100, y: 250 }, data: { label: 'Docker Images\n(Multi-arch)', description: 'Container Build' } },
+                    { id: 'registry', type: 'storage', position: { x: 300, y: 250 }, data: { label: 'Container Registry\n(GHCR)', description: 'Image Storage' } },
+                    { id: 'deploy', type: 'service', position: { x: 500, y: 250 }, data: { label: 'Deployment\n(Docker Compose/\nKubernetes)', description: 'Production' } },
+                    { id: 'prod', type: 'external', position: { x: 100, y: 400 }, data: { label: 'Production\n(beancount.io)', description: 'Live Service' } },
+                    { id: 'monitoring', type: 'service', position: { x: 300, y: 400 }, data: { label: 'Monitoring\n(Prometheus/Grafana)', description: 'Observability' } },
+                    { id: 'mobile-stores', type: 'external', position: { x: 500, y: 400 }, data: { label: 'App Store /\nPlay Store', description: 'Mobile Distribution' } },
+                ],
+                edges: [
+                    { id: 'e1', source: 'github', target: 'ci', animated: true },
+                    { id: 'e2', source: 'ci', target: 'security', animated: true },
+                    { id: 'e3', source: 'ci', target: 'docker', animated: true },
+                    { id: 'e4', source: 'docker', target: 'registry', animated: true },
+                    { id: 'e5', source: 'registry', target: 'deploy', animated: true },
+                    { id: 'e6', source: 'deploy', target: 'prod', animated: true },
+                    { id: 'e7', source: 'prod', target: 'monitoring', animated: true },
+                    { id: 'e8', source: 'deploy', target: 'mobile-stores', animated: true },
+                ]
+            }
+        };
+
+        function ArchitectureView() {
+            const [currentView, setCurrentView] = useState('overview');
+            const { fitView } = useReactFlow();
+
+            const viewData = useMemo(() => views[currentView], [currentView]);
+
+            const handleViewChange = useCallback((e) => {
+                setCurrentView(e.target.value);
+                // Fit view after a brief delay to allow nodes to render
+                setTimeout(() => fitView({ padding: 0.1 }), 100);
+            }, [fitView]);
+
+            return (
+                <div style={{ width: '100%', height: '100%' }}>
+                    <ReactFlow
+                        nodes={viewData.nodes}
+                        edges={viewData.edges}
+                        nodeTypes={nodeTypes}
+                        fitView
+                        attributionPosition="bottom-right"
+                    >
+                        <Background color="#e5e7eb" gap={16} />
+                        <Controls />
+                        <MiniMap />
+                        <ConnectionLine />
+                    </ReactFlow>
+                </div>
+            );
+        }
+
+        // Render the view selector separately
+        const ViewSelector = () => {
+            const [currentView, setCurrentView] = useState('overview');
+            const { fitView } = useReactFlow();
+
+            const handleChange = (e) => {
+                setCurrentView(e.target.value);
+                setTimeout(() => fitView({ padding: 0.1 }), 100);
+            };
+
+            return (
+                <div className="view-selector">
+                    <label className="block text-sm font-medium text-gray-700 mb-2">Architecture View</label>
+                    <select 
+                        value={currentView}
+                        onChange={handleChange}
+                        className="w-full p-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                    >
+                        <option value="overview">System Overview</option>
+                        <option value="mobile">Mobile App</option>
+                        <option value="backend">Backend Services</option>
+                        <option value="data">Data Flow</option>
+                        <option value="ai">AI & MCP Layer</option>
+                        <option value="african">African Features</option>
+                        <option value="deployment">Deployment</option>
+                    </select>
+                </div>
+            );
+        };
+
+        // We need to render the main app
+        const App = () => {
+            const [currentView, setCurrentView] = useState('overview');
+            const reactFlowWrapper = useReactFlow();
+            const viewData = useMemo(() => views[currentView], [currentView]);
+
+            return (
+                <div style={{ width: '100%', height: '100%', position: 'relative' }}>
+                    <ReactFlow
+                        nodes={viewData.nodes}
+                        edges={viewData.edges}
+                        nodeTypes={nodeTypes}
+                        fitView
+                        attributionPosition="bottom-right"
+                        onInit={setReactFlowWrapper}
+                    >
+                        <Background color="#e5e7eb" gap={16} />
+                        <Controls />
+                        <MiniMap />
+                        <ConnectionLine />
+                    </ReactFlow>
+                    
+                    <div className="view-selector">
+                        <label className="block text-sm font-medium text-gray-700 mb-2">Architecture View</label>
+                        <select 
+                            value={currentView}
+                            onChange={(e) => {
+                                setCurrentView(e.target.value);
+                                setTimeout(() => reactFlowWrapper?.fitView({ padding: 0.1 }), 100);
+                            }}
+                            className="w-full p-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-blue-500 focus:border-transparent"
+                        >
+                            <option value="overview">System Overview</option>
+                            <option value="mobile">Mobile App</option>
+                            <option value="backend">Backend Services</option>
+                            <option value="data">Data Flow</option>
+                            <option value="ai">AI & MCP Layer</option>
+                            <option value="african">African Features</option>
+                            <option value="deployment">Deployment</option>
+                        </select>
+                    </div>
+                </div>
+            );
+        };
+
+        const root = ReactDOM.createRoot(document.getElementById('react-flow'));
+        root.render(<App />);
+    </script>
+</body>
+</html>

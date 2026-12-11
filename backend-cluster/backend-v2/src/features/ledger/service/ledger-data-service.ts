@@ -1,0 +1,553 @@
+import { parseLedgerId } from "@/shared/str";
+import { BadUserInputError } from "@/shared/errors";
+import { unwrapFavaResponse } from "@/foundation/fava";
+import { filterNullish } from "@/shared/tools";
+import type { Identity } from "@/server/api/identity";
+import {
+  authorizeLedger,
+  AuthorizedLedgerService,
+} from "@/features/ledger/utils/authorize-ledger";
+import type {
+  AttributesPublic,
+  CommodityPairWithPricesPublic,
+  EventPublic,
+  DocumentPublic,
+  TransactionPublic,
+  BeancountErrorPublic,
+  AccountLastEntryPublic,
+  EntriesCountPerTypePublic,
+  PostingsPerAccountPublic,
+  AccountReportPublic,
+  DateAndBalanceWithAccountBalancePublic,
+  ManagedPriceSourcePublic,
+  FavaApiClient,
+} from "@/foundation/fava";
+import { AUTHORIZATION_ACTIONS } from "@/server/api/authorization/authorization-contract";
+
+type BaseParams = { ledgerId: string; identity: Identity | undefined };
+type FilterParams = { account?: string; filter?: string; time?: string };
+type ConversionParams = FilterParams & {
+  conversion?: string;
+  interval?: string;
+};
+type AccountReportParams = ConversionParams & { accountName: string };
+
+export interface ILedgerDataService {
+  getAttributes(params: BaseParams): Promise<AttributesPublic>;
+
+  /**
+   * Commodity pairs and their prices. A `time` window keeps each pair's
+   * points inside it and drops a pair left with none, as Fava's filtered
+   * `prices()`; the pairs themselves come from the whole ledger.
+   */
+  getCommodities(
+    params: BaseParams & Pick<FilterParams, "time">,
+  ): Promise<CommodityPairWithPricesPublic[]>;
+
+  getEvents(params: BaseParams & FilterParams): Promise<EventPublic[]>;
+
+  getDocuments(params: BaseParams & FilterParams): Promise<DocumentPublic[]>;
+
+  getPayeeTransactions(
+    params: BaseParams & { payee: string },
+  ): Promise<TransactionPublic | null>;
+
+  getNarrationTransactions(
+    params: BaseParams & { narration: string },
+  ): Promise<TransactionPublic | null>;
+
+  getPayeeAccounts(params: BaseParams & { payee: string }): Promise<string[]>;
+
+  /**
+   * What `bean-check` fails on. The engine's warnings (a one-posting entry,
+   * closing an account with a balance) are left out unless asked for: every
+   * client counted them as errors on a ledger `bean-check` accepts, and the
+   * bell, Notifications and the agent's checks all read this (w21/188).
+   */
+  getErrors(
+    params: BaseParams & { includeWarnings?: boolean },
+  ): Promise<BeancountErrorPublic[]>;
+
+  /**
+   * Status of every managed price include the ledger names (ADR 015 §8):
+   * feed identity, revision, newest price date, fetched/next-refresh times,
+   * freshness and the last refresh error. Empty for a ledger with no managed include.
+   */
+  getManagedPrices(params: BaseParams): Promise<ManagedPriceSourcePublic[]>;
+
+  /**
+   * Make every managed price feed the ledger names due now and return the
+   * re-resolved status (ADR 015 §5). Never touches the repository; a failed
+   * re-fetch keeps the last validated revision and reports its error.
+   */
+  refreshManagedPrices(params: BaseParams): Promise<ManagedPriceSourcePublic[]>;
+
+  getCurrencies(params: BaseParams): Promise<string[]>;
+
+  getSourceFiles(params: BaseParams): Promise<string[]>;
+
+  getTags(params: BaseParams): Promise<string[]>;
+
+  getYears(params: BaseParams): Promise<string[]>;
+
+  getLinks(params: BaseParams): Promise<string[]>;
+
+  getNarrations(params: BaseParams): Promise<string[]>;
+
+  getPayees(params: BaseParams): Promise<string[]>;
+
+  getAccountLastEntries(
+    params: BaseParams & FilterParams,
+  ): Promise<AccountLastEntryPublic[]>;
+
+  getEntriesCountPerType(
+    params: BaseParams & FilterParams,
+  ): Promise<EntriesCountPerTypePublic[]>;
+
+  getPostingsPerAccount(
+    params: BaseParams & FilterParams,
+  ): Promise<PostingsPerAccountPublic[]>;
+
+  getAccountReport(
+    params: BaseParams & AccountReportParams,
+  ): Promise<AccountReportPublic>;
+
+  getIntervalTotals(
+    params: BaseParams & AccountReportParams,
+  ): Promise<DateAndBalanceWithAccountBalancePublic[]>;
+  getIntervalTotalsForSummary(
+    params: BaseParams & AccountReportParams,
+  ): Promise<{
+    data: DateAndBalanceWithAccountBalancePublic[];
+    operatingCurrencies: string[];
+  }>;
+}
+
+export class LedgerDataService
+  extends AuthorizedLedgerService
+  implements ILedgerDataService
+{
+  private async getClient(
+    ledgerId: string,
+    identity: Identity | undefined,
+    action:
+      | typeof AUTHORIZATION_ACTIONS.LEDGER_REPORTS_READ
+      | typeof AUTHORIZATION_ACTIONS.LEDGER_FILES_READ
+      | typeof AUTHORIZATION_ACTIONS.LEDGER_ENTRIES_WRITE = AUTHORIZATION_ACTIONS.LEDGER_REPORTS_READ,
+  ) {
+    // Every verb but the managed price refresh is a read. The seam runs on
+    // every call (ADR 0006 D4); the refresh alone asks for write capability.
+    await authorizeLedger(identity, ledgerId, action, this.authDeps);
+    const { ledgerOwner, ledgerName } = parseLedgerId(ledgerId);
+    const favaApiClient = await this.favaClientFactory.getPublicApiClient(
+      ledgerId,
+      identity?.userId,
+    );
+    return { favaApiClient, ledgerOwner, ledgerName };
+  }
+
+  async getAttributes(params: BaseParams): Promise<AttributesPublic> {
+    const { ledgerId, identity } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerAttributes(ledgerOwner, ledgerName),
+      "get ledger filter options",
+    );
+  }
+
+  async getCommodities(
+    params: BaseParams & Pick<FilterParams, "time">,
+  ): Promise<CommodityPairWithPricesPublic[]> {
+    const { ledgerId, identity, time } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerCommodities(ledgerOwner, ledgerName, {
+        time,
+      }),
+      "get ledger commodities",
+    );
+  }
+
+  async getEvents(params: BaseParams & FilterParams): Promise<EventPublic[]> {
+    const { ledgerId, identity, ...rest } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerEvents(
+        ledgerOwner,
+        ledgerName,
+        filterNullish(rest),
+      ),
+      "get ledger events",
+    );
+  }
+
+  async getDocuments(
+    params: BaseParams & FilterParams,
+  ): Promise<DocumentPublic[]> {
+    const { ledgerId, identity, ...rest } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerDocuments(
+        ledgerOwner,
+        ledgerName,
+        filterNullish(rest),
+      ),
+      "get ledger documents",
+    );
+  }
+
+  async getPayeeTransactions(
+    params: BaseParams & { payee: string },
+  ): Promise<TransactionPublic | null> {
+    const { ledgerId, identity, payee } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerPayeeTransactions(
+        ledgerOwner,
+        ledgerName,
+        { payee },
+      ),
+      "get ledger payee transactions",
+    );
+  }
+
+  async getNarrationTransactions(
+    params: BaseParams & { narration: string },
+  ): Promise<TransactionPublic | null> {
+    const { ledgerId, identity, narration } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerNarrationTransactions(
+        ledgerOwner,
+        ledgerName,
+        { narration },
+      ),
+      "get ledger narration transactions",
+    );
+  }
+
+  async getPayeeAccounts(
+    params: BaseParams & { payee: string },
+  ): Promise<string[]> {
+    const { ledgerId, identity, payee } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerPayeeAccounts(ledgerOwner, ledgerName, {
+        payee,
+      }),
+      "get ledger payee accounts",
+    );
+  }
+
+  async getErrors(
+    params: BaseParams & { includeWarnings?: boolean },
+  ): Promise<BeancountErrorPublic[]> {
+    const { ledgerId, identity, includeWarnings = false } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    const errors = await unwrapFavaResponse(
+      favaApiClient.reports.getLedgerErrors(ledgerOwner, ledgerName),
+      "get ledger errors",
+    );
+    return includeWarnings
+      ? errors
+      : errors.filter((error) => error.severity !== "warning");
+  }
+
+  async getManagedPrices(
+    params: BaseParams,
+  ): Promise<ManagedPriceSourcePublic[]> {
+    const { ledgerId, identity } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerManagedPrices(ledgerOwner, ledgerName),
+      "get ledger managed prices",
+    );
+  }
+
+  async refreshManagedPrices(
+    params: BaseParams,
+  ): Promise<ManagedPriceSourcePublic[]> {
+    const { ledgerId, identity } = params;
+    // Write capability, not read — why is on its op-class entry.
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+      AUTHORIZATION_ACTIONS.LEDGER_ENTRIES_WRITE,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.refreshLedgerManagedPrices(ledgerOwner, ledgerName),
+      "refresh ledger managed prices",
+    );
+  }
+
+  async getCurrencies(params: BaseParams): Promise<string[]> {
+    const { ledgerId, identity } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerCurrencies(ledgerOwner, ledgerName),
+      "get ledger currencies",
+    );
+  }
+
+  /**
+   * The ledger's Beancount source files (`main.bean` plus everything it
+   * transitively `include`s) — i.e. the set of valid targets for a new entry.
+   */
+  async getSourceFiles(params: BaseParams): Promise<string[]> {
+    const { ledgerId, identity } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+      AUTHORIZATION_ACTIONS.LEDGER_FILES_READ,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerSourceFiles(ledgerOwner, ledgerName),
+      "get ledger source files",
+    );
+  }
+
+  async getTags(params: BaseParams): Promise<string[]> {
+    const { ledgerId, identity } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerTags(ledgerOwner, ledgerName),
+      "get ledger tags",
+    );
+  }
+
+  async getYears(params: BaseParams): Promise<string[]> {
+    const { ledgerId, identity } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerYears(ledgerOwner, ledgerName),
+      "get ledger years",
+    );
+  }
+
+  async getLinks(params: BaseParams): Promise<string[]> {
+    const { ledgerId, identity } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerLinks(ledgerOwner, ledgerName),
+      "get ledger links",
+    );
+  }
+
+  async getNarrations(params: BaseParams): Promise<string[]> {
+    const { ledgerId, identity } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerNarrations(ledgerOwner, ledgerName),
+      "get ledger narrations",
+    );
+  }
+
+  async getPayees(params: BaseParams): Promise<string[]> {
+    const { ledgerId, identity } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerPayees(ledgerOwner, ledgerName),
+      "get ledger payees",
+    );
+  }
+
+  async getAccountLastEntries(
+    params: BaseParams & FilterParams,
+  ): Promise<AccountLastEntryPublic[]> {
+    const { ledgerId, identity, ...rest } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerAccountLastEntries(
+        ledgerOwner,
+        ledgerName,
+        filterNullish(rest),
+      ),
+      "get ledger account last entries",
+    );
+  }
+
+  async getEntriesCountPerType(
+    params: BaseParams & FilterParams,
+  ): Promise<EntriesCountPerTypePublic[]> {
+    const { ledgerId, identity, ...rest } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerEntriesCountPerType(
+        ledgerOwner,
+        ledgerName,
+        filterNullish(rest),
+      ),
+      "get ledger entries by type",
+    );
+  }
+
+  async getPostingsPerAccount(
+    params: BaseParams & FilterParams,
+  ): Promise<PostingsPerAccountPublic[]> {
+    const { ledgerId, identity, ...rest } = params;
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerPostingsPerAccount(
+        ledgerOwner,
+        ledgerName,
+        filterNullish(rest),
+      ),
+      "get ledger postings per account",
+    );
+  }
+
+  async getAccountReport(
+    params: BaseParams & AccountReportParams,
+  ): Promise<AccountReportPublic> {
+    const { ledgerId, identity, accountName, ...rest } = params;
+    // Empty or whitespace-only accountName strings pass REST/MCP string schemas
+    // and GraphQL's non-null String, so guard here for all three surfaces before
+    // authorizing or calling the ledger (w31-routine/040).
+    if (accountName.trim() === "") {
+      throw new BadUserInputError("accountName is required", "accountName");
+    }
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerAccountReport(
+        ledgerOwner,
+        ledgerName,
+        filterNullish({ ...rest, account_name: accountName }) as {
+          account_name: string;
+        },
+      ),
+      "get ledger account report",
+    );
+  }
+
+  async getIntervalTotals(
+    params: BaseParams & AccountReportParams,
+  ): Promise<DateAndBalanceWithAccountBalancePublic[]> {
+    const { ledgerId, identity, ...rest } = params;
+    this.assertNotBlankIntervalAccountName(rest.accountName);
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    return this.readIntervalTotals(
+      favaApiClient,
+      ledgerOwner,
+      ledgerName,
+      rest,
+    );
+  }
+
+  /**
+   * Interval totals and the operating currencies their summary's headline
+   * defers to, under one authorization (w1/216).
+   */
+  async getIntervalTotalsForSummary(
+    params: BaseParams & AccountReportParams,
+  ): Promise<{
+    data: DateAndBalanceWithAccountBalancePublic[];
+    operatingCurrencies: string[];
+  }> {
+    const { ledgerId, identity, ...rest } = params;
+    this.assertNotBlankIntervalAccountName(rest.accountName);
+    const { favaApiClient, ledgerOwner, ledgerName } = await this.getClient(
+      ledgerId,
+      identity,
+    );
+    const [data, options] = await Promise.all([
+      this.readIntervalTotals(favaApiClient, ledgerOwner, ledgerName, rest),
+      unwrapFavaResponse(
+        favaApiClient.reports.getLedgerOptions(ledgerOwner, ledgerName),
+        "get ledger options",
+      ),
+    ]);
+    return { data, operatingCurrencies: options?.operating_currency ?? [] };
+  }
+
+  private assertNotBlankIntervalAccountName(accountName: string): void {
+    // Omitted or empty accountName means all accounts (GraphQL types
+    // accountName as String!), whereas a non-empty whitespace-only string
+    // passes REST/MCP/GraphQL schemas and silently yields all-zero intervals
+    // unless refused before authorizing or calling the ledger (w31-routine/045).
+    if (accountName && accountName.trim() === "") {
+      throw new BadUserInputError(
+        "accountName must not be blank",
+        "accountName",
+      );
+    }
+  }
+
+  private readIntervalTotals(
+    favaApiClient: Pick<FavaApiClient, "reports">,
+    ledgerOwner: string,
+    ledgerName: string,
+    params: Omit<BaseParams & AccountReportParams, "ledgerId" | "identity">,
+  ): Promise<DateAndBalanceWithAccountBalancePublic[]> {
+    const { accountName, ...rest } = params;
+    return unwrapFavaResponse(
+      favaApiClient.reports.getLedgerIntervalTotals(
+        ledgerOwner,
+        ledgerName,
+        filterNullish({ ...rest, account_name: accountName }) as {
+          account_name: string;
+        },
+      ),
+      "get ledger interval totals",
+    );
+  }
+}

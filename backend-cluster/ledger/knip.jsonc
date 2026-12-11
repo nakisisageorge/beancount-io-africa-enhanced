@@ -1,0 +1,20 @@
+{
+  "$schema": "./node_modules/knip/schema-jsonc.json",
+  "entry": [
+    "server.ts",
+    "scripts/**/*.ts",
+    // swagger-typescript-api loads this through its --custom-config flag.
+    "scripts/gitea-client.config.cjs",
+    // Worker threads load this computed path at runtime, so Knip cannot infer
+    // its reachability from a static import graph.
+    "src/foundation/rustledger/rustledger-worker.ts",
+    // The retired parity harness remains executable historical tooling.
+    "parity/**/*.{ts,js}",
+    "jest.parity.config.js",
+  ],
+  "ignoreIssues": {
+    // Generated clients intentionally expose their complete wire contracts.
+    "src/features/gitea/client/gitea-api.ts": ["exports", "types"],
+    "src/foundation/ledger-api-types/index.ts": ["exports", "types"],
+  },
+}

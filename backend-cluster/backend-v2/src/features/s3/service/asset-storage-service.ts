@@ -1,0 +1,433 @@
+import {
+  S3Client,
+  PutObjectCommand,
+  GetObjectCommand,
+  HeadObjectCommand,
+  CopyObjectCommand,
+  DeleteObjectCommand,
+} from "@aws-sdk/client-s3";
+import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
+import { extname } from "path";
+import { nanoid } from "nanoid";
+import type { AssetS3Config } from "@/config/config";
+import {
+  BadUserInputError,
+  ConfigurationError,
+  NotFoundError,
+} from "@/shared/errors";
+import { S3_PREFIX_TMP } from "@/features/s3/temp-asset-key";
+import { assertTempAssetKey } from "@/features/s3/temp-asset-key";
+import { isMediaType } from "@/shared/media-type";
+import type { Identity } from "@/server/api/identity";
+import {
+  AUTHORIZATION_ACTIONS,
+  TEMP_ASSET_NOT_FOUND_HINT,
+  tempAssetResource,
+  type IAuthorizationService,
+  userResource,
+} from "@/server/api/authorization";
+
+export { S3_PREFIX_TMP } from "@/features/s3/temp-asset-key";
+
+/**
+ * A key that holds no object — issued but never uploaded, or already promoted
+ * and deleted — is the caller's to fix, not a server fault (w1/190). S3 says
+ * `NotFound` on a HEAD and `NoSuchKey` on a copy or GET; S3-compatible stores
+ * agree on the 404. It reads as the concealed temp-asset miss authorization
+ * already gives a foreign or unknown key, hint included.
+ */
+function refuseMissingObject(error: unknown): never {
+  const status = (error as { $metadata?: { httpStatusCode?: number } })
+    ?.$metadata?.httpStatusCode;
+  const name = error instanceof Error ? error.name : undefined;
+  if (name === "NotFound" || name === "NoSuchKey" || status === 404) {
+    throw new NotFoundError(
+      "Temporary asset",
+      undefined,
+      TEMP_ASSET_NOT_FOUND_HINT,
+    );
+  }
+  throw error;
+}
+export const S3_PREFIX_ASSETS = "assets";
+
+// Uploaders are addressed by one path segment: user ids are ObjectId hex or
+// prefixed base58 nanoids, so this charset covers every shape without
+// admitting separators that would break out of the segment.
+const OWNER_ID_RE = /^[A-Za-z0-9_-]+$/;
+
+const MAX_MIME_TYPE_LENGTH = 255;
+
+// Safe object-key extension appended to tmp/{ownerId}/{date}-{id}{ext}, keeping
+// keys URL/S3-safe and well under S3's 1,024-byte ceiling (w31-routine/043).
+const SAFE_EXTENSION_RE = /^\.[A-Za-z0-9]{1,16}$/;
+
+function hasControlChars(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || (code >= 0x7f && code <= 0x9f)) return true;
+  }
+  return false;
+}
+
+function validateMimeType(mimeType: string | undefined): string | undefined {
+  if (mimeType === undefined || mimeType === "") return undefined;
+  if (
+    hasControlChars(mimeType) ||
+    mimeType.length > MAX_MIME_TYPE_LENGTH ||
+    !isMediaType(mimeType)
+  ) {
+    throw new BadUserInputError(
+      "mimeType must be a valid media type (type/subtype) without control characters",
+      "mimeType",
+      "Pass an RFC 6838 media type such as `application/pdf`, `image/jpeg`, or `text/csv`, or omit `mimeType`.",
+    );
+  }
+  return mimeType;
+}
+
+function extractSafeExtension(filename: string | undefined): string {
+  if (filename === undefined || filename === "") return "";
+  if (hasControlChars(filename)) {
+    throw new BadUserInputError(
+      "filename must not contain control characters",
+      "filename",
+      "Pass a plain filename such as `receipt.pdf` without control characters, or omit `filename`.",
+    );
+  }
+  const ext = extname(filename);
+  if (ext !== "" && !SAFE_EXTENSION_RE.test(ext)) {
+    throw new BadUserInputError(
+      "filename extension must be 1 to 16 ASCII letters or digits",
+      "filename",
+      "Use a simple file extension such as `.pdf`, `.jpg`, or `.csv`, or omit `filename`.",
+    );
+  }
+  return ext;
+}
+
+/** Build the S3 object key for a ledger repo asset: assets/repo_{repoId}/{filename} */
+export function buildLedgerRepoAssetKey(
+  repoId: number,
+  filename: string,
+): string {
+  return `${S3_PREFIX_ASSETS}/repo_${repoId}/${filename}`;
+}
+
+/**
+ * AssetStorageService - Object-storage gateway for assets in S3.
+ *
+ * Accepts an AssetS3Config directly, allowing the same class to be used
+ * for both temporary and permanent S3 buckets.
+ */
+export type CopyTempToPermanentInput = {
+  objectKey: string;
+  /** Optional sub-directory inserted between assets/ and the filename. */
+  scope?: string;
+};
+
+export type CopyTempToPermanentOutput = {
+  /** The new permanent object key under assets/. */
+  objectKey: string;
+  /** The filename portion (the path relative to the tmp/ prefix). */
+  filename: string;
+};
+
+export type GenerateUploadUrlInput = {
+  filename?: string;
+  mimeType?: string;
+};
+
+export type GenerateUploadUrlOutput = {
+  uploadUrl: string;
+  objectKey: string;
+  expiresIn: number;
+  /** Headers the PUT must send: the declared `mimeType`, which is signed. */
+  uploadHeaders?: { "Content-Type": string };
+};
+
+export interface IAssetStorageService {
+  generateUploadUrl(
+    identity: Identity,
+    params: GenerateUploadUrlInput,
+  ): Promise<GenerateUploadUrlOutput>;
+  /**
+   * Copy a temporary object to permanent storage. Idempotent: re-running with
+   * the same input overwrites the destination. Does NOT delete the source —
+   * call {@link deleteTempAsset} only after the dependent write has committed.
+   */
+  copyTempToPermanent(
+    params: CopyTempToPermanentInput,
+  ): Promise<CopyTempToPermanentOutput>;
+  /** Delete a temporary object (must live under the tmp/ prefix). */
+  deleteTempAsset(objectKey: string): Promise<void>;
+  generateDownloadUrl(objectKey: string): Promise<{
+    downloadUrl: string;
+    expiresIn: number;
+  }>;
+  /**
+   * Presign a GET for a temporary asset after verifying the caller owns it.
+   * The only presign path that accepts a caller-supplied key without a
+   * ledger-authorization seam in front of it, so ownership is checked here.
+   */
+  generateTempDownloadUrl(
+    identity: Identity,
+    objectKey: string,
+  ): Promise<{
+    downloadUrl: string;
+    expiresIn: number;
+  }>;
+  getObjectMetadata(objectKey: string): Promise<{
+    contentType?: string;
+    contentLength?: number;
+    lastModified?: Date;
+  }>;
+}
+
+export class AssetStorageService implements IAssetStorageService {
+  private s3Client: S3Client;
+
+  constructor(
+    private config: AssetS3Config,
+    private readonly authorization: IAuthorizationService,
+  ) {
+    this.s3Client = new S3Client({
+      region: config.region,
+      endpoint: config.endpoint,
+      credentials: {
+        accessKeyId: config.accessKeyId,
+        secretAccessKey: config.secretAccessKey,
+      },
+      // The SDK's default checksum put the CRC32 of an empty body into every
+      // presigned upload URL: Wasabi ignores it, AWS S3 would reject every
+      // non-empty upload (w1/231).
+      requestChecksumCalculation: "WHEN_REQUIRED",
+    });
+  }
+
+  /**
+   * Refuse before the AWS SDK can fail with its own internals (w2/m26): an
+   * empty bucket reaches the client as "No value provided for input HTTP
+   * label: Bucket.", which no agent or operator can act on. Every public
+   * method calls this first, so uploads, downloads, copies, deletes, and
+   * metadata reads all report the missing deployment configuration instead.
+   */
+  private assertConfigured(): void {
+    if (
+      !this.config.bucket ||
+      !this.config.accessKeyId ||
+      !this.config.secretAccessKey
+    ) {
+      throw new ConfigurationError(
+        "Object storage is not configured on this deployment",
+        "Set TEMP_ASSETS_AWS_S3_BUCKET, TEMP_ASSETS_AWS_S3_ACCESS_KEY_ID, and TEMP_ASSETS_AWS_S3_SECRET_ACCESS_KEY (see .env.example)",
+      );
+    }
+  }
+
+  /**
+   * Generate presigned upload URL
+   *
+   * Generates a unique objectKey bound to the uploader under the tmp/ prefix:
+   * tmp/{ownerId}/{year}-{month}-{day}-{nanoid(8)}{.ext}
+   *
+   * @param params - Optional filename and mimeType; ownership comes from identity
+   * @returns Presigned upload URL, generated objectKey, and expiry
+   */
+  async generateUploadUrl(
+    identity: Identity,
+    params: GenerateUploadUrlInput,
+  ): Promise<GenerateUploadUrlOutput> {
+    this.assertConfigured();
+    await this.authorization.authorizeOrThrow({
+      principal: identity,
+      action: AUTHORIZATION_ACTIONS.TEMP_ASSET_UPLOAD_CREATE,
+      resource: userResource(identity.userId),
+    });
+    const ownerId = identity.userId;
+    if (!OWNER_ID_RE.test(ownerId)) {
+      throw new BadUserInputError("ownerId must be a single path segment");
+    }
+
+    const ext = extractSafeExtension(params.filename);
+    const contentType = validateMimeType(params.mimeType);
+    const now = new Date();
+    const year = now.getFullYear();
+    const month = String(now.getMonth() + 1).padStart(2, "0");
+    const day = String(now.getDate()).padStart(2, "0");
+    const objectKey = `${S3_PREFIX_TMP}/${ownerId}/${year}-${month}-${day}-${nanoid(8)}${ext}`;
+
+    const command = new PutObjectCommand({
+      Bucket: this.config.bucket,
+      Key: objectKey,
+      ContentType: contentType,
+    });
+
+    // A declared type is signed, so the PUT must send it: unsigned, a client
+    // that sent none stored `binary/octet-stream` and the parser refused the
+    // file, and one that sent another type stored that one (w1/231).
+    const uploadUrl = await getSignedUrl(this.s3Client, command, {
+      expiresIn: this.config.uploadUrlExpiration,
+      ...(contentType && { signableHeaders: new Set(["content-type"]) }),
+    });
+
+    return {
+      uploadUrl,
+      objectKey,
+      expiresIn: this.config.uploadUrlExpiration,
+      ...(contentType && {
+        uploadHeaders: { "Content-Type": contentType },
+      }),
+    };
+  }
+
+  /**
+   * Copy a temporary object to permanent storage.
+   *
+   * Copies from tmp/{path} to assets/{scope}/{path} (scope is optional). This is
+   * idempotent — re-running overwrites the destination — and does NOT delete the
+   * source. Callers must invoke {@link deleteTempAsset} only after the dependent
+   * write (e.g. a ledger entry) has committed, so a failure leaves the source
+   * intact and the whole operation safely retryable.
+   *
+   * @param objectKey - Must start with "tmp/"
+   * @param scope - Optional sub-directory; must contain only alphanumeric, hyphen, or underscore characters
+   * @returns The new permanent objectKey under assets/ and its filename
+   */
+  async copyTempToPermanent(
+    params: CopyTempToPermanentInput,
+  ): Promise<CopyTempToPermanentOutput> {
+    this.assertConfigured();
+    const { objectKey, scope } = params;
+
+    if (!objectKey.startsWith(`${S3_PREFIX_TMP}/`)) {
+      throw new BadUserInputError(
+        `objectKey must start with "${S3_PREFIX_TMP}/"`,
+      );
+    }
+
+    if (scope !== undefined && !/^[a-zA-Z0-9_-]+$/.test(scope)) {
+      throw new BadUserInputError(
+        `scope must contain only alphanumeric, hyphen, or underscore characters`,
+      );
+    }
+
+    const relativePath = objectKey.slice(`${S3_PREFIX_TMP}/`.length);
+    // Temp keys embed the uploader as their first segment
+    // (tmp/{ownerId}/{filename}). The owner is addressing, not content, so it
+    // never becomes part of the permanent key or the served filename; keys
+    // without the segment (minted before owner binding) pass through whole.
+    const filename = relativePath.slice(relativePath.indexOf("/") + 1);
+    const newObjectKey = scope
+      ? `${S3_PREFIX_ASSETS}/${scope}/${filename}`
+      : `${S3_PREFIX_ASSETS}/${filename}`;
+
+    await this.s3Client
+      .send(
+        new CopyObjectCommand({
+          Bucket: this.config.bucket,
+          CopySource: `${this.config.bucket}/${objectKey}`,
+          Key: newObjectKey,
+        }),
+      )
+      .catch(refuseMissingObject);
+
+    return {
+      objectKey: newObjectKey,
+      filename,
+    };
+  }
+
+  /**
+   * Delete a temporary object. Intended to be called after the copy has been
+   * promoted and the dependent write has committed, so an earlier failure never
+   * destroys a still-needed source object.
+   *
+   * @param objectKey - Must start with "tmp/"
+   */
+  async deleteTempAsset(objectKey: string): Promise<void> {
+    this.assertConfigured();
+    if (!objectKey.startsWith(`${S3_PREFIX_TMP}/`)) {
+      throw new BadUserInputError(
+        `objectKey must start with "${S3_PREFIX_TMP}/"`,
+      );
+    }
+
+    await this.s3Client.send(
+      new DeleteObjectCommand({
+        Bucket: this.config.bucket,
+        Key: objectKey,
+      }),
+    );
+  }
+
+  /**
+   * Generate presigned download URL
+   *
+   * @param objectKey - S3 object key
+   * @returns Presigned download URL
+   */
+  async generateDownloadUrl(objectKey: string): Promise<{
+    downloadUrl: string;
+    expiresIn: number;
+  }> {
+    this.assertConfigured();
+    const command = new GetObjectCommand({
+      Bucket: this.config.bucket,
+      Key: objectKey,
+    });
+
+    const downloadUrl = await getSignedUrl(this.s3Client, command, {
+      expiresIn: this.config.downloadUrlExpiration,
+    });
+
+    return {
+      downloadUrl,
+      expiresIn: this.config.downloadUrlExpiration,
+    };
+  }
+
+  async generateTempDownloadUrl(
+    identity: Identity,
+    objectKey: string,
+  ): Promise<{
+    downloadUrl: string;
+    expiresIn: number;
+  }> {
+    assertTempAssetKey(objectKey, "objectKey");
+    await this.authorization.authorizeOrThrow({
+      principal: identity,
+      action: AUTHORIZATION_ACTIONS.TEMP_ASSET_DOWNLOAD_READ,
+      resource: tempAssetResource(objectKey),
+    });
+    return this.generateDownloadUrl(objectKey);
+  }
+
+  /**
+   * Get object metadata including content type
+   *
+   * @param objectKey - S3 object key
+   * @returns Object metadata including contentType
+   */
+  async getObjectMetadata(objectKey: string): Promise<{
+    contentType?: string;
+    contentLength?: number;
+    lastModified?: Date;
+  }> {
+    this.assertConfigured();
+    const command = new HeadObjectCommand({
+      Bucket: this.config.bucket,
+      Key: objectKey,
+    });
+
+    const response = await this.s3Client
+      .send(command)
+      .catch(refuseMissingObject);
+
+    return {
+      contentType: response.ContentType,
+      contentLength: response.ContentLength,
+      lastModified: response.LastModified,
+    };
+  }
+}

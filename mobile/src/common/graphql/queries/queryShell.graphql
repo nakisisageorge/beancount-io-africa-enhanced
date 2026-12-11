@@ -1,0 +1,11 @@
+query QueryShell($ledgerId: String!, $query: String!) {
+  queryShell(ledgerId: $ledgerId, query: $query) {
+    table {
+      rows
+      types {
+        name
+        dtype
+      }
+    }
+  }
+}

@@ -1,0 +1,1471 @@
+import "reflect-metadata";
+import { createHash } from "node:crypto";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { LedgerAccountService } from "@/features/ledger/service/ledger-account-service";
+import { LedgerRepoService } from "@/features/ledger/service/ledger-repo-service";
+import { AuthorizationService } from "@/server/api/authorization";
+import { assembleMcpRegistry } from "@/server/api/composition-root";
+import { startV1TestServer } from "@/server/rest/__tests__/v1-test-server";
+import { DIRECTORY_NOT_FILE_HINT } from "@/features/ledger/utils/directory-listing";
+import type { AppConfig } from "@/config/config";
+import type { AppLayers } from "@/foundation/composition";
+import type { Identity } from "@/server/api/identity";
+import type { McpRequestContext } from "../mcp-context";
+
+/**
+ * w23-routine/m15. A file write that adds bean-check errors the ledger did not have
+ * is refused with VALIDATION_FAILED, identically on REST (PUT, DELETE) and
+ * MCP (create, update, delete), on commit and on dry run; `allowInvalid` /
+ * `allow_invalid` commits deliberately; errors the ledger already had never
+ * block.
+ */
+const config = { api: { scopeEnforcement: "enforce" } } as AppConfig;
+const writer: Identity = {
+  userId: "usr_alice",
+  method: "oauth",
+  scopes: new Set(["ledger.read", "ledger.write"]),
+  ledgerScope: "alice/main",
+};
+const shaOf = (path: string) =>
+  createHash("sha1").update(`sha-${path}`).digest("hex");
+const STALE_SHA = "b".repeat(40);
+const NEW_ERROR = {
+  message: "Account Assets:Chekcing was never opened",
+  source: { filename: "main.bean", lineno: 3 },
+};
+
+async function fixture(opts: {
+  current?: unknown[];
+  projected: unknown[];
+  readOnly?: boolean;
+  /** Files' text as they stand; any other path not starting `n` reads "; content". */
+  files?: Record<string, string>;
+  /** The accounts the ledger opens. */
+  accounts?: string[];
+  /** The files the ledger loads; a write's deletions leave it. */
+  loaded?: string[];
+}) {
+  const identity: Identity = opts.readOnly
+    ? { ...writer, scopes: new Set(["ledger.read"]) }
+    : writer;
+  const changeLedgerFiles = jest.fn(async () => ({
+    data: { success: true, data: {} },
+  }));
+  const authorization = new AuthorizationService(
+    { check: jest.fn().mockResolvedValue(true) },
+    jest.fn(),
+  );
+  // The ledger's opens, as the journal answers them: each `open` line in the
+  // files with its currencies and place, then any other account the ledger
+  // has as a plugin's open, which names none (w1/444).
+  const fileOpens = Object.entries(opts.files ?? {}).flatMap(([path, text]) =>
+    text.split("\n").flatMap((line, index) => {
+      const open = /^\d{4}-\d{2}-\d{2} open (\S+)(.*)$/.exec(line);
+      if (!open) return [];
+      const currencies = open[2].split(/[\s,]+/).filter(Boolean);
+      return [
+        {
+          directive_type: "Open",
+          account: open[1],
+          currencies: currencies.length > 0 ? currencies : null,
+          source: { path, lineno: index + 1 },
+        },
+      ];
+    }),
+  );
+  const opens = [
+    ...fileOpens,
+    ...(opts.accounts ?? [])
+      .filter((account) => !fileOpens.some((open) => open.account === account))
+      .map((account) => ({
+        directive_type: "Open",
+        account,
+        currencies: null,
+        source: null,
+      })),
+  ];
+  // The ledger's closes, each `close` line in the files at its place (w1/468).
+  const closes = Object.entries(opts.files ?? {}).flatMap(([path, text]) =>
+    text.split("\n").flatMap((line, index) => {
+      const close = /^(\d{4}-\d{2}-\d{2}) close (\S+)/.exec(line);
+      return close
+        ? [
+            {
+              directive_type: "Close",
+              account: close[2],
+              date: close[1],
+              source: { path, lineno: index + 1 },
+            },
+          ]
+        : [];
+    }),
+  );
+  const favaClients = {
+    getPublicApiClient: async () => ({
+      journal: {
+        getJournal: async (
+          _owner: string,
+          _name: string,
+          query?: { directive_types?: string[] },
+        ) => {
+          const items = query?.directive_types?.includes("Close")
+            ? closes
+            : opens;
+          return {
+            data: { success: true, data: { items, total: items.length } },
+          };
+        },
+      },
+      reports: {
+        checkProjectedErrors: async () => ({
+          data: { success: true, data: opts.projected },
+        }),
+        getLedgerAccounts: async () => ({
+          data: {
+            success: true,
+            data: Object.fromEntries(
+              (opts.accounts ?? []).map((account) => [account, {}]),
+            ),
+          },
+        }),
+        ...(opts.loaded && {
+          getProjectedSourceFiles: async (
+            _owner: string,
+            _name: string,
+            { files }: { files: { path: string; content: string | null }[] },
+          ) => ({
+            data: {
+              success: true,
+              data: opts.loaded!.filter(
+                (path) =>
+                  !files.some(
+                    (file) => file.path === path && file.content === null,
+                  ),
+              ),
+            },
+          }),
+        }),
+      },
+      ledgers: {
+        changeLedgerFiles,
+        getLedgerFilesContent: async (
+          _owner: string,
+          _name: string,
+          { files }: { files: string[] },
+        ) => ({
+          data: {
+            success: true,
+            data: files
+              .filter((path) => !path.startsWith("n"))
+              .map((path) =>
+                path === "FY2026"
+                  ? {
+                      path,
+                      name: path,
+                      type: "dir",
+                      sha: shaOf(path),
+                      content: null,
+                    }
+                  : {
+                      path,
+                      name: path,
+                      type: "file",
+                      sha: shaOf(path),
+                      content: opts.files?.[path] ?? "; content\n",
+                    },
+              ),
+          },
+        }),
+        getLedgerDirContent: async () => ({
+          data: { success: true, data: [] },
+        }),
+      },
+    }),
+  } as never;
+  const services = {
+    ledgerData: { getErrors: jest.fn().mockResolvedValue(opts.current ?? []) },
+    ledgerRepo: new LedgerRepoService(favaClients, authorization),
+    ledgerAccount: new LedgerAccountService(favaClients, authorization),
+  };
+  const rest = await startV1TestServer(
+    { services } as unknown as AppLayers,
+    config,
+    { apiKeys: false },
+  );
+  rest.setIdentity(identity);
+  const server = assembleMcpRegistry(
+    { identity, services } as unknown as McpRequestContext,
+    config,
+  );
+  const client = new Client({ name: "file-write-gate", version: "1" });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await Promise.all([client.connect(a), server.connect(b)]);
+  const url = (path: string) =>
+    `${rest.url}/api-gateway/v1/ledgers/alice/main/files/${path}`;
+  const send = (method: string, path: string, body: object) =>
+    fetch(url(path), {
+      method,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  return {
+    changeLedgerFiles,
+    send,
+    put: (body: object) =>
+      send("PUT", "new.bean", { content: "; x\n", message: "m", ...body }),
+    del: (body: object) =>
+      send("DELETE", "old.bean", {
+        sha: shaOf("old.bean"),
+        message: "m",
+        ...body,
+      }),
+    mcp: (name: string, args: object) =>
+      client.callTool({ name, arguments: { description: "tidy", ...args } }),
+    close: async () => {
+      await client.close();
+      await server.close();
+      await rest.close();
+    },
+  };
+}
+
+async function withFixture(
+  opts: Parameters<typeof fixture>[0],
+  run: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>,
+) {
+  const f = await fixture(opts);
+  try {
+    await run(f);
+  } finally {
+    await f.close();
+  }
+}
+
+describe("file writes refuse new bean-check errors on every surface", () => {
+  it("refuses a REST PUT and DELETE commit", () =>
+    withFixture({ projected: [NEW_ERROR] }, async (f) => {
+      for (const response of [await f.put({}), await f.del({})]) {
+        expect(response.status).toBe(400);
+        const body = (await response.json()) as any;
+        expect(body.error.code).toBe("VALIDATION_FAILED");
+        expect(JSON.stringify(body)).toContain("Assets:Chekcing");
+      }
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    }));
+
+  // w23-routine/219: a preview reports the would-be errors instead of refusing.
+  it("previews a REST PUT and DELETE dryRun as invalid, committing nothing", () =>
+    withFixture({ projected: [NEW_ERROR] }, async (f) => {
+      for (const response of [
+        await f.put({ dryRun: true }),
+        await f.del({ dryRun: true }),
+      ]) {
+        expect(response.status).toBe(200);
+        const body = (await response.json()) as any;
+        expect(body).toMatchObject({ dryRun: true, valid: false });
+        expect(body.newErrors.length).toBeGreaterThan(0);
+        expect(JSON.stringify(body.newErrors)).toContain("Assets:Chekcing");
+      }
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    }));
+
+  const mcpCalls = [
+    ["createLedgerFiles", { files: [{ path: "n.bean", content: "x" }] }],
+    [
+      "updateLedgerFiles",
+      { files: [{ path: "a.bean", content: "x", sha: shaOf("a.bean") }] },
+    ],
+    [
+      "deleteLedgerFiles",
+      { files: [{ path: "a.bean", sha: shaOf("a.bean") }] },
+    ],
+  ] as const;
+
+  it("refuses the MCP create, update and delete tools on commit", () =>
+    withFixture({ projected: [NEW_ERROR] }, async (f) => {
+      for (const [name, args] of mcpCalls) {
+        const result = await f.mcp(name, { ...args, dry_run: false });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: { code: "VALIDATION_FAILED" },
+        });
+      }
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    }));
+
+  it("previews the MCP create, update and delete tools as invalid on dry_run", () =>
+    withFixture({ projected: [NEW_ERROR] }, async (f) => {
+      for (const [name, args] of mcpCalls) {
+        const result = await f.mcp(name, { ...args, dry_run: true });
+        expect(result.isError).toBeFalsy();
+        const body = result.structuredContent as any;
+        expect(body.ok).toBe(true);
+        expect(body.result.dry_run).toBe(true);
+        expect(body.result.validation.valid).toBe(false);
+        expect(JSON.stringify(body.result.validation.newErrors)).toContain(
+          "Assets:Chekcing",
+        );
+      }
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    }));
+
+  it("commits deliberately with allowInvalid / allow_invalid", () =>
+    withFixture({ projected: [NEW_ERROR] }, async (f) => {
+      expect((await f.put({ allowInvalid: true })).status).toBe(200);
+      expect((await f.del({ allow_invalid: true })).status).toBe(200);
+      const result = await f.mcp("createLedgerFiles", {
+        files: [{ path: "n.bean", content: "x" }],
+        allow_invalid: true,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(f.changeLedgerFiles).toHaveBeenCalledTimes(3);
+    }));
+
+  it("lets a dryRun with allowInvalid preview without committing", () =>
+    withFixture({ projected: [NEW_ERROR] }, async (f) => {
+      const response = await f.put({ dryRun: true, allowInvalid: true });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ dryRun: true });
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    }));
+
+  it("never blocks on errors the ledger already had", () =>
+    withFixture({ current: [NEW_ERROR], projected: [NEW_ERROR] }, async (f) => {
+      expect((await f.put({})).status).toBe(200);
+      expect((await f.del({})).status).toBe(200);
+      expect(f.changeLedgerFiles).toHaveBeenCalledTimes(2);
+    }));
+});
+
+describe("a read-only credential is refused FORBIDDEN before any file lookup", () => {
+  it("refuses a missing-file delete and update and a non-matching edit, REST and MCP", () =>
+    withFixture({ projected: [], readOnly: true }, async (f) => {
+      const calls = [
+        ["deleteLedgerFiles", { files: [{ path: "nope.bean" }] }],
+        [
+          "updateLedgerFiles",
+          { files: [{ path: "nope.bean", content: "x", sha: "s" }] },
+        ],
+        [
+          "updateLedgerFiles",
+          {
+            files: [
+              { path: "a.bean", old_string: "zzz-not-there", new_string: "b" },
+            ],
+          },
+        ],
+      ] as const;
+      for (const [name, args] of calls) {
+        for (const dry_run of [false, true]) {
+          const result = await f.mcp(name, { ...args, dry_run });
+          expect(result.isError).toBe(true);
+          expect(result.structuredContent).toMatchObject({
+            error: { code: "FORBIDDEN" },
+          });
+        }
+      }
+      const response = await f.del({ dryRun: true });
+      expect(response.status).toBe(403);
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    }));
+});
+
+// w1/219: REST previewed an update or delete from a stale read as valid,
+// and only the commit was refused; MCP refused the preview.
+// w31-routine/066: malformed SHAs are refused upfront as BAD_USER_INPUT instead of
+// round-tripping to Gitea and answering CONFLICT.
+describe("a stale sha is refused as CONFLICT on preview and commit", () => {
+  it.each([
+    ["a stale 40-hex", STALE_SHA],
+    ["a stale 64-hex", "c".repeat(64)],
+  ])("refuses %s sha on a REST PUT and DELETE, dryRun or not", (_k, sha) =>
+    withFixture({ projected: [] }, async (f) => {
+      for (const dryRun of [true, false]) {
+        for (const response of [
+          await f.send("PUT", "a.bean", { content: "; x\n", sha, dryRun }),
+          await f.send("DELETE", "a.bean", { sha, dryRun }),
+        ]) {
+          expect(response.status).toBe(409);
+          const body = (await response.json()) as any;
+          expect(body.error.code).toBe("CONFLICT");
+          expect(body.error.message).toContain(
+            "a.bean changed since you read it",
+          );
+        }
+      }
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    }),
+  );
+
+  it.each(["", "   ", "not-a-sha", "A".repeat(40)])(
+    "refuses malformed sha=%j as 400 BAD_USER_INPUT on REST PUT and DELETE, dryRun or not",
+    (sha) =>
+      withFixture({ projected: [] }, async (f) => {
+        for (const dryRun of [true, false]) {
+          for (const response of [
+            await f.send("PUT", "a.bean", { content: "; x\n", sha, dryRun }),
+            await f.send("DELETE", "a.bean", { sha, dryRun }),
+          ]) {
+            expect(response.status).toBe(400);
+            const body = (await response.json()) as any;
+            expect(body.error.code).toBe("BAD_USER_INPUT");
+            expect(body.error.metadata?.field).toBe("sha");
+          }
+        }
+        expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+      }),
+  );
+
+  it("refuses the same on the MCP update and delete tools", () =>
+    withFixture({ projected: [] }, async (f) => {
+      for (const dry_run of [true, false]) {
+        for (const [name, args] of [
+          [
+            "updateLedgerFiles",
+            { files: [{ path: "a.bean", content: "x", sha: STALE_SHA }] },
+          ],
+          [
+            "deleteLedgerFiles",
+            { files: [{ path: "a.bean", sha: STALE_SHA }] },
+          ],
+        ] as const) {
+          const result = await f.mcp(name, { ...args, dry_run });
+          expect(result.isError).toBe(true);
+          expect(result.structuredContent).toMatchObject({
+            error: {
+              code: "CONFLICT",
+              message: expect.stringContaining(
+                "a.bean changed since you read it",
+              ),
+            },
+          });
+        }
+      }
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    }));
+
+  it("still previews a current sha as valid", () =>
+    withFixture({ projected: [] }, async (f) => {
+      const response = await f.send("PUT", "a.bean", {
+        content: "; x\n",
+        sha: shaOf("a.bean"),
+        dryRun: true,
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        dryRun: true,
+        valid: true,
+      });
+    }));
+});
+
+// w31-routine/075: REST DELETE with dryRun: true and no sha skipped the repository
+// lookup and returned 200 OK for a nonexistent file or directory, diverging
+// from dryRun: false and MCP deleteLedgerFiles.
+describe("a SHA-less delete checks target existence and file type on preview (w31-routine/075)", () => {
+  it("refuses deleting a nonexistent file without sha as 404 NOT_FOUND on REST dryRun and MCP dry_run", () =>
+    withFixture({ projected: [] }, async (f) => {
+      for (const dryRun of [true, false]) {
+        const response = await f.send("DELETE", "nonexistent.bean", {
+          message: "test",
+          dryRun,
+        });
+        expect(response.status).toBe(404);
+        expect(await response.json()).toMatchObject({
+          ok: false,
+          error: {
+            code: "NOT_FOUND",
+            message: "File with ID 'nonexistent.bean' not found",
+          },
+        });
+
+        const mcpResult = await f.mcp("deleteLedgerFiles", {
+          dry_run: dryRun,
+          files: [{ path: "nonexistent.bean" }],
+        });
+        expect(mcpResult.isError).toBe(true);
+        expect(mcpResult.structuredContent).toMatchObject({
+          error: {
+            code: "NOT_FOUND",
+            message: expect.stringContaining(
+              "File with ID 'nonexistent.bean' not found",
+            ),
+          },
+        });
+      }
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    }));
+
+  // w31-routine/410: the hint names each surface's directory listing; it named MCP's
+  // and REST's in a shorthand. GraphQL's file writes take no preview and do
+  // not reach this check.
+  it("refuses deleting a directory without sha as 400 BAD_USER_INPUT on REST dryRun and MCP dry_run", () =>
+    withFixture({ projected: [] }, async (f) => {
+      for (const dryRun of [true, false]) {
+        const response = await f.send("DELETE", "FY2026", {
+          message: "test",
+          dryRun,
+        });
+        expect(response.status).toBe(400);
+        expect(await response.json()).toMatchObject({
+          ok: false,
+          error: {
+            code: "BAD_USER_INPUT",
+            message: "FY2026 is a directory, not a file",
+            metadata: { hint: DIRECTORY_NOT_FILE_HINT },
+          },
+        });
+
+        const mcpResult = await f.mcp("deleteLedgerFiles", {
+          dry_run: dryRun,
+          files: [{ path: "FY2026" }],
+        });
+        expect(mcpResult.isError).toBe(true);
+        expect(mcpResult.structuredContent).toMatchObject({
+          error: {
+            code: "BAD_USER_INPUT",
+            message: expect.stringContaining(
+              "FY2026 is a directory, not a file",
+            ),
+            hint: DIRECTORY_NOT_FILE_HINT,
+          },
+        });
+      }
+      expect(DIRECTORY_NOT_FILE_HINT).toContain(
+        "REST `GET /api-gateway/v1/ledgers/{owner}/{name}/files?dir=`",
+      );
+      expect(DIRECTORY_NOT_FILE_HINT).toContain(
+        "MCP `listLedgerFiles` and `dir_path`",
+      );
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    }));
+
+  it("still previews deleting an existing file without sha as 200 OK", () =>
+    withFixture({ projected: [] }, async (f) => {
+      const response = await f.send("DELETE", "old.bean", {
+        message: "test",
+        dryRun: true,
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        ok: true,
+        path: "old.bean",
+        dryRun: true,
+        valid: true,
+        newErrors: [],
+      });
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    }));
+});
+
+// w31-routine/168: bean-check never reads a `custom "budget"` account, so a file write
+// committed a budget on an account the ledger never opens as "No new
+// bean-check errors", while addLedgerEntries, appendLedgerText and
+// updateEntrySource refused the same line.
+describe("a file write that adds a budget on an unopened account is a new error", () => {
+  const OPENS = [
+    "2026-01-01 open Expenses:Food:Groceries USD",
+    "2026-01-01 open Expenses:Food:Coffee USD",
+    "2026-01-01 open Expenses:Food:Restaurants USD",
+  ].join("\n");
+  const MAIN = `${OPENS}\n`;
+  const BUDGET = (account: string) =>
+    `2026-09-01 custom "budget" ${account} "monthly" 500.00 USD`;
+  const UNOPENED =
+    "budget account Expenses:Food:Grocery is not opened in this ledger, nor is any account under it; nearest: Expenses:Food:Coffee, Expenses:Food:Groceries, Expenses:Food:Restaurants";
+  const ledger = (files: Record<string, string> = { "main.bean": MAIN }) => ({
+    projected: [],
+    files,
+    accounts: [
+      "Expenses:Food:Groceries",
+      "Expenses:Food:Coffee",
+      "Expenses:Food:Restaurants",
+    ],
+  });
+  /** The three writes the note names, each adding `line` after the file's last. */
+  const writes = (line: string, file = MAIN) => ({
+    edit: {
+      files: [
+        {
+          path: "main.bean",
+          old_string: OPENS.split("\n").at(-1)!,
+          new_string: `${OPENS.split("\n").at(-1)}\n${line}`,
+        },
+      ],
+    },
+    whole: {
+      files: [
+        {
+          path: "main.bean",
+          content: `${file}${line}\n`,
+          sha: shaOf("main.bean"),
+        },
+      ],
+    },
+    put: { content: `${file}${line}\n`, sha: shaOf("main.bean") },
+  });
+
+  it("previews updateLedgerFiles (edit and whole content) and REST PUT as invalid, naming the account and its line", () =>
+    withFixture(ledger(), async (f) => {
+      const { edit, whole, put } = writes(BUDGET("Expenses:Food:Grocery"));
+      for (const args of [edit, whole]) {
+        const result = await f.mcp("updateLedgerFiles", {
+          ...args,
+          dry_run: true,
+        });
+        expect(result.isError).toBeFalsy();
+        const { validation } = (result.structuredContent as any).result;
+        expect(validation).toMatchObject({
+          valid: false,
+          newErrors: [{ message: UNOPENED, source: "main.bean:4" }],
+        });
+      }
+      const response = await f.send("PUT", "main.bean", {
+        ...put,
+        dryRun: true,
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        dryRun: true,
+        valid: false,
+        newErrors: [{ message: UNOPENED, source: "main.bean:4" }],
+      });
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    }));
+
+  it("refuses the commits VALIDATION_FAILED with nothing written", () =>
+    withFixture(ledger(), async (f) => {
+      const { edit, whole, put } = writes(BUDGET("Expenses:Food:Grocery"));
+      const created = {
+        files: [
+          {
+            path: "new-budgets.bean",
+            content: `${BUDGET("Expenses:Food:Grocery")}\n`,
+          },
+        ],
+      };
+      for (const [name, args] of [
+        ["updateLedgerFiles", edit],
+        ["updateLedgerFiles", whole],
+        ["createLedgerFiles", created],
+      ] as const) {
+        const result = await f.mcp(name, { ...args, dry_run: false });
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: "VALIDATION_FAILED",
+            message: expect.stringContaining(UNOPENED),
+          },
+        });
+      }
+      const response = await f.send("PUT", "main.bean", put);
+      expect(response.status).toBe(400);
+      const body = (await response.json()) as any;
+      expect(body.error.code).toBe("VALIDATION_FAILED");
+      expect(body.error.message).toContain(UNOPENED);
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    }));
+
+  it("commits it with allow_invalid / allowInvalid, reporting the budget", () =>
+    withFixture(ledger(), async (f) => {
+      const { edit, put } = writes(BUDGET("Expenses:Food:Grocery"));
+      const result = await f.mcp("updateLedgerFiles", {
+        ...edit,
+        dry_run: false,
+        allow_invalid: true,
+      });
+      expect(result.isError).toBeFalsy();
+      const response = await f.send("PUT", "main.bean", {
+        ...put,
+        allowInvalid: true,
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        valid: false,
+        newErrors: [{ message: UNOPENED }],
+      });
+      expect(f.changeLedgerFiles).toHaveBeenCalledTimes(2);
+    }));
+
+  it.each([
+    ["a parent of opened accounts", BUDGET("Expenses:Food")],
+    [
+      "an account the same write opens",
+      `2026-09-01 open Expenses:Food:Grocery USD\n${BUDGET("Expenses:Food:Grocery")}`,
+    ],
+  ])("previews a budget on %s as valid", (_kind, line) =>
+    withFixture(ledger(), async (f) => {
+      const { edit, whole, put } = writes(line);
+      for (const args of [edit, whole]) {
+        const result = await f.mcp("updateLedgerFiles", {
+          ...args,
+          dry_run: true,
+        });
+        expect(
+          (result.structuredContent as any).result.validation,
+        ).toMatchObject({ valid: true, newErrors: [] });
+      }
+      const response = await f.send("PUT", "main.bean", {
+        ...put,
+        dryRun: true,
+      });
+      expect(await response.json()).toMatchObject({
+        valid: true,
+        newErrors: [],
+      });
+    }),
+  );
+
+  // Errors the ledger already had never block: a budget the files already
+  // held stays as it was, kept or moved to another file.
+  it("passes a write that keeps or moves a budget the ledger already had", () => {
+    const orphan = `${MAIN}${BUDGET("Expenses:Food:Grocery")}\n`;
+    return withFixture(ledger({ "main.bean": orphan }), async (f) => {
+      const kept = writes("; groceries are budgeted above", orphan);
+      const result = await f.mcp("updateLedgerFiles", {
+        ...kept.whole,
+        dry_run: false,
+      });
+      expect(result.isError).toBeFalsy();
+      const moved = await f.mcp("updateLedgerFiles", {
+        files: [
+          { path: "main.bean", content: MAIN, sha: shaOf("main.bean") },
+          {
+            path: "budgets.bean",
+            content: `${BUDGET("Expenses:Food:Grocery")}\n`,
+            sha: shaOf("budgets.bean"),
+          },
+        ],
+        dry_run: false,
+      });
+      expect(moved.isError).toBeFalsy();
+      expect(f.changeLedgerFiles).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  it("reads a budget dated as Beancount also reads dates, `2026/9/1`", () =>
+    withFixture(ledger(), async (f) => {
+      const line =
+        '2026/9/1 custom "budget" Expenses:Food:Grocery "monthly" 1 USD';
+      const response = await f.send("PUT", "main.bean", {
+        ...writes(line).put,
+        dryRun: true,
+      });
+      expect(await response.json()).toMatchObject({
+        valid: false,
+        newErrors: [{ message: UNOPENED, source: "main.bean:4" }],
+      });
+    }));
+});
+
+// w1/444: `bea add custom` and the entry writes refuse a budget in a currency
+// no open under its account allows; a file write that adds one names it at its
+// line among the new errors, as it does a budget on an unopened account.
+describe("a file write that adds a budget in a currency its account's open forbids is a new error", () => {
+  const OPENS = [
+    "2026-01-01 open Expenses:Food:Groceries USD",
+    "2026-01-01 open Expenses:Food:Coffee USD",
+  ].join("\n");
+  const MAIN = `${OPENS}\n`;
+  const BUDGET = (account: string, currency: string) =>
+    `2026-09-01 custom "budget" ${account} "monthly" 500.00 ${currency}`;
+  const GROCERIES =
+    "Expenses:Food:Groceries is opened at main.bean:1 for USD only, so a EUR budget on Expenses:Food:Groceries would match no spending: budget reports never convert currencies. Budget in USD, or widen that open.";
+  const ledger = (files: Record<string, string> = { "main.bean": MAIN }) => ({
+    projected: [],
+    files,
+    accounts: ["Expenses:Food:Groceries", "Expenses:Food:Coffee"],
+  });
+  const append = (line: string) => ({
+    edit: {
+      files: [
+        {
+          path: "main.bean",
+          old_string: OPENS.split("\n").at(-1)!,
+          new_string: `${OPENS.split("\n").at(-1)}\n${line}`,
+        },
+      ],
+    },
+    put: { content: `${MAIN}${line}\n`, sha: shaOf("main.bean") },
+  });
+
+  it("previews updateLedgerFiles and REST PUT as invalid, naming the open, its currencies and the budget's line", () =>
+    withFixture(ledger(), async (f) => {
+      const { edit, put } = append(BUDGET("Expenses:Food:Groceries", "EUR"));
+      const result = await f.mcp("updateLedgerFiles", {
+        ...edit,
+        dry_run: true,
+      });
+      expect((result.structuredContent as any).result.validation).toMatchObject(
+        {
+          valid: false,
+          newErrors: [{ message: GROCERIES, source: "main.bean:3" }],
+        },
+      );
+      const response = await f.send("PUT", "main.bean", {
+        ...put,
+        dryRun: true,
+      });
+      expect(await response.json()).toMatchObject({
+        valid: false,
+        newErrors: [{ message: GROCERIES, source: "main.bean:3" }],
+      });
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    }));
+
+  it("refuses the commits VALIDATION_FAILED with nothing written, naming every limiting open in another file", () =>
+    withFixture(ledger(), async (f) => {
+      const { edit, put } = append(BUDGET("Expenses:Food:Groceries", "EUR"));
+      const updated = await f.mcp("updateLedgerFiles", {
+        ...edit,
+        dry_run: false,
+      });
+      expect(updated.structuredContent).toMatchObject({
+        error: {
+          code: "VALIDATION_FAILED",
+          message: expect.stringContaining(`${GROCERIES} (main.bean:3)`),
+        },
+      });
+      const created = await f.mcp("createLedgerFiles", {
+        files: [
+          {
+            path: "new-budgets.bean",
+            content: `${BUDGET("Expenses:Food", "EUR")}\n`,
+          },
+        ],
+        dry_run: false,
+      });
+      expect(created.structuredContent).toMatchObject({
+        error: {
+          code: "VALIDATION_FAILED",
+          message: expect.stringContaining(
+            "Every account opened at or under Expenses:Food allows other currencies only (Expenses:Food:Coffee at main.bean:2 for USD; Expenses:Food:Groceries at main.bean:1 for USD), so a EUR budget on Expenses:Food would match no spending: budget reports never convert currencies. Budget in USD, or widen one of those opens. (new-budgets.bean:1)",
+          ),
+        },
+      });
+      const response = await f.send("PUT", "main.bean", put);
+      expect(response.status).toBe(400);
+      expect(((await response.json()) as any).error).toMatchObject({
+        code: "VALIDATION_FAILED",
+        message: expect.stringContaining(GROCERIES),
+      });
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    }));
+
+  it("commits it with allow_invalid / allowInvalid, reporting the budget", () =>
+    withFixture(ledger(), async (f) => {
+      const { put } = append(BUDGET("Expenses:Food:Groceries", "EUR"));
+      const response = await f.send("PUT", "main.bean", {
+        ...put,
+        allowInvalid: true,
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        valid: false,
+        newErrors: [{ message: GROCERIES }],
+      });
+      expect(f.changeLedgerFiles).toHaveBeenCalledTimes(1);
+    }));
+
+  it.each([
+    ["its open's own currency", BUDGET("Expenses:Food:Groceries", "USD")],
+    [
+      "a currency the same write opens a child for",
+      `2026-09-01 open Expenses:Food:Abroad EUR\n${BUDGET("Expenses:Food", "EUR")}`,
+    ],
+    [
+      "any currency once the same write opens a child without a list",
+      `2026-09-01 open Expenses:Food:Misc\n${BUDGET("Expenses:Food", "GBP")}`,
+    ],
+  ])("previews a budget in %s as valid", (_kind, line) =>
+    withFixture(ledger(), async (f) => {
+      const response = await f.send("PUT", "main.bean", {
+        ...append(line).put,
+        dryRun: true,
+      });
+      expect(await response.json()).toMatchObject({
+        valid: true,
+        newErrors: [],
+      });
+    }),
+  );
+
+  it("reads the write's own opens, not the ones it replaces: widening the open passes", () =>
+    withFixture(ledger(), async (f) => {
+      const response = await f.send("PUT", "main.bean", {
+        content: `${MAIN.replace("Groceries USD", "Groceries USD,EUR")}${BUDGET("Expenses:Food:Groceries", "EUR")}\n`,
+        sha: shaOf("main.bean"),
+        dryRun: true,
+      });
+      expect(await response.json()).toMatchObject({
+        valid: true,
+        newErrors: [],
+      });
+    }));
+
+  // w31-routine/276: Beancount reads `40 + 10 USD` as 50 USD and `50.00EUR` as
+  // 50.00 EUR; the check read the `+` as the currency.
+  const ARITHMETIC = (amount: string) =>
+    `2026-09-01 custom "budget" Expenses:Food:Groceries "monthly" ${amount}`;
+
+  it.each(["40 + 10 USD", "600 / 12 USD"])(
+    "previews and commits a budget of %s, and an edit into one, as valid (w31-routine/276)",
+    (amount) => {
+      const had = `${MAIN}${ARITHMETIC("50.00 USD")}\n`;
+      return withFixture(ledger({ "main.bean": had }), async (f) => {
+        const edit = {
+          files: [
+            {
+              path: "main.bean",
+              old_string: "50.00 USD",
+              new_string: amount,
+            },
+          ],
+        };
+        const preview = await f.mcp("updateLedgerFiles", {
+          ...edit,
+          dry_run: true,
+        });
+        expect(
+          (preview.structuredContent as any).result.validation,
+        ).toMatchObject({ valid: true, newErrors: [] });
+        const committed = await f.mcp("updateLedgerFiles", {
+          ...edit,
+          dry_run: false,
+        });
+        expect(committed.isError).toBeFalsy();
+        const response = await f.send("PUT", "main.bean", {
+          content: `${had}${ARITHMETIC(amount)}\n`,
+          sha: shaOf("main.bean"),
+        });
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({
+          valid: true,
+          newErrors: [],
+        });
+        expect(f.changeLedgerFiles).toHaveBeenCalledTimes(2);
+      });
+    },
+  );
+
+  it.each(["50.00EUR", "(40 + 10) EUR"])(
+    "refuses a budget of %s as a EUR budget (w31-routine/276)",
+    (amount) =>
+      withFixture(ledger(), async (f) => {
+        const { edit, put } = append(ARITHMETIC(amount));
+        const updated = await f.mcp("updateLedgerFiles", {
+          ...edit,
+          dry_run: false,
+        });
+        expect(updated.structuredContent).toMatchObject({
+          error: {
+            code: "VALIDATION_FAILED",
+            message: expect.stringContaining(`${GROCERIES} (main.bean:3)`),
+          },
+        });
+        const response = await f.send("PUT", "main.bean", put);
+        expect(response.status).toBe(400);
+        expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+      }),
+  );
+
+  // An error the ledger already had never blocks: the files held this budget.
+  it("passes a write that keeps a budget the ledger already had", () => {
+    const had = `${MAIN}${BUDGET("Expenses:Food:Groceries", "EUR")}\n`;
+    return withFixture(ledger({ "main.bean": had }), async (f) => {
+      const response = await f.send("PUT", "main.bean", {
+        content: `${had}; still budgeted above\n`,
+        sha: shaOf("main.bean"),
+        dryRun: true,
+      });
+      expect(await response.json()).toMatchObject({
+        valid: true,
+        newErrors: [],
+      });
+    });
+  });
+});
+
+// w1/468: `bea add custom` and the entry writes refuse a budget dated on or
+// after the close of its account and of every account under it (w1/467); a
+// file write that adds one names it at its line among the new errors, as it
+// does a budget on an unopened account.
+describe("a file write that adds a budget on an account closed by its date is a new error", () => {
+  const ACCOUNTS = [
+    "2026-01-01 open Expenses:Food:Groceries USD",
+    "2026-01-01 open Expenses:Rent USD",
+    "2026-03-31 close Expenses:Rent",
+  ].join("\n");
+  const MAIN = `${ACCOUNTS}\n`;
+  const BUDGET = (account: string, day: string) =>
+    `${day} custom "budget" ${account} "monthly" 1500.00 USD`;
+  const RENT = (day: string) =>
+    `budget account Expenses:Rent is closed on 2026-03-31 at main.bean:3, on or before the budget's date ${day}, so a budget report would match no spending to it: Beancount refuses every posting to a closed account. Budget an account still open on ${day} (nearest open: Expenses:Food:Groceries), or open a new one first.`;
+  const ledger = (files: Record<string, string> = { "main.bean": MAIN }) => ({
+    projected: [],
+    files,
+    accounts: ["Expenses:Food:Groceries", "Expenses:Rent"],
+  });
+  const append = (line: string) => ({
+    edit: {
+      files: [
+        {
+          path: "main.bean",
+          old_string: ACCOUNTS.split("\n").at(-1)!,
+          new_string: `${ACCOUNTS.split("\n").at(-1)}\n${line}`,
+        },
+      ],
+    },
+    put: { content: `${MAIN}${line}\n`, sha: shaOf("main.bean") },
+  });
+
+  it.each(["2026-04-01", "2026-03-31"])(
+    "previews updateLedgerFiles and REST PUT of one dated %s as invalid, naming the close and the budget's line",
+    (day) =>
+      withFixture(ledger(), async (f) => {
+        const { edit, put } = append(BUDGET("Expenses:Rent", day));
+        const result = await f.mcp("updateLedgerFiles", {
+          ...edit,
+          dry_run: true,
+        });
+        expect(
+          (result.structuredContent as any).result.validation,
+        ).toMatchObject({
+          valid: false,
+          newErrors: [{ message: RENT(day), source: "main.bean:4" }],
+        });
+        const response = await f.send("PUT", "main.bean", {
+          ...put,
+          dryRun: true,
+        });
+        expect(await response.json()).toMatchObject({
+          valid: false,
+          newErrors: [{ message: RENT(day), source: "main.bean:4" }],
+        });
+        expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+      }),
+  );
+
+  it("refuses the commits VALIDATION_FAILED with nothing written, naming a close in another file", () =>
+    withFixture(ledger(), async (f) => {
+      const { edit, put } = append(BUDGET("Expenses:Rent", "2026-04-01"));
+      const updated = await f.mcp("updateLedgerFiles", {
+        ...edit,
+        dry_run: false,
+      });
+      expect(updated.structuredContent).toMatchObject({
+        error: {
+          code: "VALIDATION_FAILED",
+          message: expect.stringContaining(
+            `${RENT("2026-04-01")} (main.bean:4)`,
+          ),
+        },
+      });
+      const created = await f.mcp("createLedgerFiles", {
+        files: [
+          {
+            path: "new-budgets.bean",
+            content: `${BUDGET("Expenses:Rent", "2026-05-01")}\n`,
+          },
+        ],
+        dry_run: false,
+      });
+      expect(created.structuredContent).toMatchObject({
+        error: {
+          code: "VALIDATION_FAILED",
+          message: expect.stringContaining(
+            `${RENT("2026-05-01")} (new-budgets.bean:1)`,
+          ),
+        },
+      });
+      const response = await f.send("PUT", "main.bean", put);
+      expect(response.status).toBe(400);
+      expect(((await response.json()) as any).error).toMatchObject({
+        code: "VALIDATION_FAILED",
+        message: expect.stringContaining(RENT("2026-04-01")),
+      });
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    }));
+
+  it("commits it with allow_invalid / allowInvalid, reporting the budget", () =>
+    withFixture(ledger(), async (f) => {
+      const { edit, put } = append(BUDGET("Expenses:Rent", "2026-04-01"));
+      const updated = await f.mcp("updateLedgerFiles", {
+        ...edit,
+        allow_invalid: true,
+        dry_run: false,
+      });
+      expect(updated.isError).toBeFalsy();
+      const response = await f.send("PUT", "main.bean", {
+        ...put,
+        allowInvalid: true,
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        valid: false,
+        newErrors: [{ message: RENT("2026-04-01") }],
+      });
+      expect(f.changeLedgerFiles).toHaveBeenCalledTimes(2);
+    }));
+
+  it.each([
+    ["one dated before the close", BUDGET("Expenses:Rent", "2026-03-30")],
+    [
+      "a parent with an account under it still open",
+      BUDGET("Expenses", "2026-04-01"),
+    ],
+  ])("previews %s as valid", (_kind, line) =>
+    withFixture(ledger(), async (f) => {
+      const response = await f.send("PUT", "main.bean", {
+        ...append(line).put,
+        dryRun: true,
+      });
+      expect(await response.json()).toMatchObject({
+        valid: true,
+        newErrors: [],
+      });
+    }),
+  );
+
+  it("reads the write's own closes, not the ones it replaces", () =>
+    withFixture(ledger(), async (f) => {
+      // Dropping the close reopens the account: the budget matches again.
+      const reopened = await f.send("PUT", "main.bean", {
+        content: `${MAIN.replace("2026-03-31 close Expenses:Rent\n", "")}${BUDGET("Expenses:Rent", "2026-04-01")}\n`,
+        sha: shaOf("main.bean"),
+        dryRun: true,
+      });
+      expect(await reopened.json()).toMatchObject({
+        valid: true,
+        newErrors: [],
+      });
+      // Closing Groceries in the same write leaves nothing open under Food.
+      const closed = await f.send("PUT", "main.bean", {
+        content: `${MAIN}2026-03-31 close Expenses:Food:Groceries\n${BUDGET("Expenses:Food", "2026-04-01")}\n`,
+        sha: shaOf("main.bean"),
+        dryRun: true,
+      });
+      expect(await closed.json()).toMatchObject({
+        valid: false,
+        newErrors: [
+          {
+            message: expect.stringContaining(
+              "Every account opened at or under Expenses:Food is closed on or before the budget's date 2026-04-01 (Expenses:Food:Groceries on 2026-03-31 at main.bean:4)",
+            ),
+            source: "main.bean:5",
+          },
+        ],
+      });
+    }));
+
+  // An error the ledger already had never blocks: the files held this budget.
+  it("passes a write that keeps a budget the ledger already had, and refuses moving its date past the close", () => {
+    const had = `${MAIN}${BUDGET("Expenses:Rent", "2026-04-01")}\n`;
+    return withFixture(ledger({ "main.bean": had }), async (f) => {
+      const kept = await f.send("PUT", "main.bean", {
+        content: `${had}; still budgeted above\n`,
+        sha: shaOf("main.bean"),
+        dryRun: true,
+      });
+      expect(await kept.json()).toMatchObject({ valid: true, newErrors: [] });
+      const moved = await f.send("PUT", "main.bean", {
+        content: had.replace("2026-04-01 custom", "2026-05-01 custom"),
+        sha: shaOf("main.bean"),
+        dryRun: true,
+      });
+      expect(await moved.json()).toMatchObject({
+        valid: false,
+        newErrors: [{ message: RENT("2026-05-01"), source: "main.bean:4" }],
+      });
+    });
+  });
+});
+
+// w31-routine/169: the reverse of w31-routine/168. A write or delete that drops an account's
+// only `open` while a budget on it stays in another file committed with
+// "No new bean-check errors", leaving a budget that matches nothing.
+describe("a file write that drops the only open of a budget's account is a new error", () => {
+  const GROCERIES = "2026-01-01 open Expenses:Food:Groceries USD";
+  const OTHERS = [
+    "2026-01-01 open Expenses:Food:Coffee USD",
+    "2026-01-01 open Expenses:Food:Restaurants USD",
+  ].join("\n");
+  const MAIN = `${GROCERIES}\n${OTHERS}\n`;
+  const BUDGET = (account: string) =>
+    `2026-09-01 custom "budget" ${account} "monthly" 500.00 USD`;
+  const ORPHANED =
+    "budget account Expenses:Food:Groceries is not opened in this ledger, nor is any account under it; nearest: Expenses:Food:Coffee, Expenses:Food:Restaurants";
+  const ACCOUNTS = [
+    "Expenses:Food:Groceries",
+    "Expenses:Food:Coffee",
+    "Expenses:Food:Restaurants",
+  ];
+  /** main.bean opens the accounts; budgets.bean budgets groceries on line 2. */
+  const ledger = (files: Record<string, string> = {}) => {
+    const all = {
+      "main.bean": MAIN,
+      "budgets.bean": `* Budgets\n${BUDGET("Expenses:Food:Groceries")}\n`,
+      ...files,
+    };
+    return {
+      projected: [],
+      files: all,
+      accounts: ACCOUNTS,
+      loaded: Object.keys(all),
+    };
+  };
+  /** The writes that drop the groceries `open` from main.bean. */
+  const drop = {
+    edit: {
+      files: [
+        { path: "main.bean", old_string: `${GROCERIES}\n`, new_string: "" },
+      ],
+    },
+    whole: {
+      files: [
+        { path: "main.bean", content: `${OTHERS}\n`, sha: shaOf("main.bean") },
+      ],
+    },
+    put: { content: `${OTHERS}\n`, sha: shaOf("main.bean") },
+  };
+  /** The same `open` in a file of its own, which the deletes remove. */
+  const split = () =>
+    ledger({ "main.bean": `${OTHERS}\n`, "opens.bean": `${GROCERIES}\n` });
+  const AT_BUDGET = { message: ORPHANED, source: "budgets.bean:2" };
+
+  it("previews the edit, the whole write, the deletes and REST PUT/DELETE as invalid, naming the budget's line", async () => {
+    await withFixture(ledger(), async (f) => {
+      for (const args of [drop.edit, drop.whole]) {
+        const result = await f.mcp("updateLedgerFiles", {
+          ...args,
+          dry_run: true,
+        });
+        expect(result.isError).toBeFalsy();
+        expect(
+          (result.structuredContent as any).result.validation,
+        ).toMatchObject({ valid: false, newErrors: [AT_BUDGET] });
+      }
+      const response = await f.send("PUT", "main.bean", {
+        ...drop.put,
+        dryRun: true,
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        dryRun: true,
+        valid: false,
+        newErrors: [AT_BUDGET],
+      });
+    });
+    await withFixture(split(), async (f) => {
+      const result = await f.mcp("deleteLedgerFiles", {
+        files: [{ path: "opens.bean", sha: shaOf("opens.bean") }],
+        dry_run: true,
+      });
+      expect(result.isError).toBeFalsy();
+      expect((result.structuredContent as any).result.validation).toMatchObject(
+        { valid: false, newErrors: [AT_BUDGET] },
+      );
+      const response = await f.send("DELETE", "opens.bean", {
+        sha: shaOf("opens.bean"),
+        message: "m",
+        dryRun: true,
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        dryRun: true,
+        valid: false,
+        newErrors: [AT_BUDGET],
+      });
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    });
+  });
+
+  it("refuses every commit VALIDATION_FAILED with nothing written", async () => {
+    const refused = (structured: unknown) =>
+      expect(structured).toMatchObject({
+        error: {
+          code: "VALIDATION_FAILED",
+          message: expect.stringContaining(`${ORPHANED} (budgets.bean:2)`),
+        },
+      });
+    await withFixture(ledger(), async (f) => {
+      for (const args of [drop.edit, drop.whole]) {
+        const result = await f.mcp("updateLedgerFiles", {
+          ...args,
+          dry_run: false,
+        });
+        expect(result.isError).toBe(true);
+        refused(result.structuredContent);
+      }
+      const response = await f.send("PUT", "main.bean", drop.put);
+      expect(response.status).toBe(400);
+      refused(await response.json());
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    });
+    await withFixture(split(), async (f) => {
+      const result = await f.mcp("deleteLedgerFiles", {
+        files: [{ path: "opens.bean", sha: shaOf("opens.bean") }],
+        dry_run: false,
+      });
+      expect(result.isError).toBe(true);
+      refused(result.structuredContent);
+      const response = await f.send("DELETE", "opens.bean", {
+        sha: shaOf("opens.bean"),
+        message: "m",
+      });
+      expect(response.status).toBe(400);
+      refused(await response.json());
+      expect(f.changeLedgerFiles).not.toHaveBeenCalled();
+    });
+  });
+
+  it("commits it with allow_invalid / allowInvalid, reporting the budget", () =>
+    withFixture(ledger(), async (f) => {
+      const result = await f.mcp("updateLedgerFiles", {
+        ...drop.edit,
+        dry_run: false,
+        allow_invalid: true,
+      });
+      expect(result.isError).toBeFalsy();
+      const response = await f.send("PUT", "main.bean", {
+        ...drop.put,
+        allowInvalid: true,
+      });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        valid: false,
+        newErrors: [AT_BUDGET],
+      });
+      expect(f.changeLedgerFiles).toHaveBeenCalledTimes(2);
+    }));
+
+  // The line a preview names is the one the file holds now, before the edit
+  // moves it; a whole write names the line the budget lands on.
+  it("names a budget in the file the write edits at its line as it stands", () =>
+    withFixture(
+      ledger({
+        "main.bean": `${MAIN}${BUDGET("Expenses:Food:Groceries")}\n`,
+        "budgets.bean": "; none\n",
+      }),
+      async (f) => {
+        const edited = await f.mcp("updateLedgerFiles", {
+          ...drop.edit,
+          dry_run: true,
+        });
+        expect(
+          (edited.structuredContent as any).result.validation,
+        ).toMatchObject({
+          valid: false,
+          newErrors: [{ message: ORPHANED, source: "main.bean:4" }],
+        });
+        const response = await f.send("PUT", "main.bean", {
+          content: `${OTHERS}\n${BUDGET("Expenses:Food:Groceries")}\n`,
+          sha: shaOf("main.bean"),
+          dryRun: true,
+        });
+        expect(await response.json()).toMatchObject({
+          valid: false,
+          newErrors: [{ message: ORPHANED, source: "main.bean:3" }],
+        });
+      },
+    ));
+
+  it("refuses dropping the last open under a budgeted parent", () =>
+    withFixture(
+      ledger({ "budgets.bean": `${BUDGET("Expenses:Food")}\n` }),
+      async (f) => {
+        const response = await f.send("PUT", "main.bean", {
+          content: "; nothing opened\n",
+          sha: shaOf("main.bean"),
+          dryRun: true,
+        });
+        expect(await response.json()).toMatchObject({
+          valid: false,
+          newErrors: [
+            {
+              message:
+                "budget account Expenses:Food is not opened in this ledger, nor is any account under it",
+              source: "budgets.bean:1",
+            },
+          ],
+        });
+      },
+    ));
+
+  it.each([
+    [
+      "the same write opens the account in another file",
+      ledger(),
+      {
+        files: [
+          ...drop.whole.files,
+          {
+            path: "opens.bean",
+            content: `${GROCERIES}\n`,
+            sha: shaOf("opens.bean"),
+          },
+        ],
+      },
+    ],
+    [
+      "another loaded file still opens it",
+      ledger({ "more-opens.bean": `${GROCERIES}\n` }),
+      drop.whole,
+    ],
+    [
+      "the same write drops the budget too",
+      ledger(),
+      {
+        files: [
+          ...drop.whole.files,
+          {
+            path: "budgets.bean",
+            content: "* Budgets\n",
+            sha: shaOf("budgets.bean"),
+          },
+        ],
+      },
+    ],
+    [
+      "the budget is on a parent another opened account is under",
+      ledger({ "budgets.bean": `${BUDGET("Expenses:Food")}\n` }),
+      drop.whole,
+    ],
+    [
+      "no budget names the account",
+      ledger({ "budgets.bean": `${BUDGET("Expenses:Food:Coffee")}\n` }),
+      drop.whole,
+    ],
+    // An orphan the ledger already had is an error it already had.
+    [
+      "the only orphaned budget was orphaned before",
+      ledger({
+        "budgets.bean": `${BUDGET("Expenses:Food:Grocery")}\n`,
+      }),
+      drop.whole,
+    ],
+  ])("commits the write when %s", (_kind, opts, args) =>
+    withFixture(opts, async (f) => {
+      const result = await f.mcp("updateLedgerFiles", {
+        ...args,
+        dry_run: false,
+      });
+      expect(result.isError).toBeFalsy();
+      expect(f.changeLedgerFiles).toHaveBeenCalledTimes(1);
+    }),
+  );
+
+  it("refuses a budget the write adds on an account the same write unopens", () =>
+    withFixture(ledger({ "budgets.bean": "; none\n" }), async (f) => {
+      const response = await f.send("PUT", "main.bean", {
+        content: `${OTHERS}\n${BUDGET("Expenses:Food:Groceries")}\n`,
+        sha: shaOf("main.bean"),
+        dryRun: true,
+      });
+      expect(await response.json()).toMatchObject({
+        valid: false,
+        newErrors: [{ message: ORPHANED, source: "main.bean:3" }],
+      });
+    }));
+});

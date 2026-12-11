@@ -1,0 +1,66 @@
+name: CI (backend parity)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend-cluster/backend-v2/**"
+      # The BQL claims the served text makes are pinned here (served-bql-claims.test.ts).
+      - "backend-cluster/ledger/scripts/served-bql/**"
+      # Client operations must be first-party metric labels (first-party-operations.test.ts).
+      - "dashboard/src/**/*.graphql"
+      - "mobile/src/common/graphql/**"
+      - "cli/openapi/v1.json"
+      - ".github/workflows/ci-backend-parity.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "backend-cluster/backend-v2/**"
+      # The BQL claims the served text makes are pinned here (served-bql-claims.test.ts).
+      - "backend-cluster/ledger/scripts/served-bql/**"
+      # Client operations must be first-party metric labels (first-party-operations.test.ts).
+      - "dashboard/src/**/*.graphql"
+      - "mobile/src/common/graphql/**"
+      - "cli/openapi/v1.json"
+      - ".github/workflows/ci-backend-parity.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  backend-parity:
+    name: backend-v2 parity and contracts
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend-cluster/backend-v2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      # backend-v2 uses Yarn Classic and has no tracked lockfile yet.
+      - run: yarn install
+      - run: yarn typecheck
+      # ESLint without --fix, so CI reports instead of rewriting (`yarn lint`
+      # fixes). Includes the GraphQL access-decorator rule.
+      - run: yarn lint:check
+      # Unused files, exports and exported types fail the lint gate the root
+      # AGENTS.md promises every JS/TS package (w23-routine/223).
+      - run: yarn lint:deadcode
+      # Source stays prettier-clean so a PR's diff carries only its own change
+      # (w23-routine/225). Scoped to src: the marketplace submission records under
+      # docs are evidence and keep the form they were filed in.
+      - run: yarn format:check
+      # The whole unit suite: surface-parity's exact zero-debt gate, op-class
+      # coverage, and the cross-surface behavioral contract tests.
+      - run: yarn test
+      # The published v1 contract must match the committed snapshot.
+      - run: yarn generate-v1-openapi
+      - run: git diff --exit-code docs/openapi/v1.json
+      # The CLI ships a pinned copy of this contract: when the regen above
+      # moves the spec, the same change must re-pin it and regenerate the
+      # CLI client (from cli/: make spec-sync && make codegen), or CI (cli)
+      # fails its spec-check on main.
+      - run: diff -q docs/openapi/v1.json ../../cli/openapi/v1.json

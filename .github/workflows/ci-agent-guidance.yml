@@ -1,0 +1,81 @@
+name: CI (agent guidance)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "AGENTS.md"
+      - "**/AGENTS.md"
+      - ".claude/settings.json"
+      - ".claude/skills"
+      - ".agents/skills"
+      - ".agents/skills/**"
+      - "skills/**"
+      - "scripts/check-agent-guidance.py"
+      - "**/CLAUDE.md"
+      - "**/GEMINI.md"
+      - "**/.cursorrules"
+      - "**/.windsurfrules"
+      - "**/.clinerules"
+      - "**/.cursor/**"
+      - "**/copilot-instructions.md"
+      - ".github/instructions/**"
+      - ".claude/commands/**"
+      - "scripts/git-guard.py"
+      - "scripts/test_git_guard.py"
+      - "scripts/loopx-guard.py"
+      - "scripts/test_loopx_guard.py"
+      - "scripts/bash-rm-guard.py"
+      - "scripts/test_bash_rm_guard.py"
+      - "scripts/rt-pre-pr-check.sh"
+      - "scripts/rt-pre-pr-check.test.sh"
+      - ".github/workflows/ci-agent-guidance.yml"
+  pull_request:
+    branches: [main]
+    paths:
+      - "AGENTS.md"
+      - "**/AGENTS.md"
+      - ".claude/settings.json"
+      - ".claude/skills"
+      - ".agents/skills"
+      - ".agents/skills/**"
+      - "skills/**"
+      - "scripts/check-agent-guidance.py"
+      - "**/CLAUDE.md"
+      - "**/GEMINI.md"
+      - "**/.cursorrules"
+      - "**/.windsurfrules"
+      - "**/.clinerules"
+      - "**/.cursor/**"
+      - "**/copilot-instructions.md"
+      - ".github/instructions/**"
+      - ".claude/commands/**"
+      - "scripts/git-guard.py"
+      - "scripts/test_git_guard.py"
+      - "scripts/loopx-guard.py"
+      - "scripts/test_loopx_guard.py"
+      - "scripts/bash-rm-guard.py"
+      - "scripts/test_bash_rm_guard.py"
+      - "scripts/rt-pre-pr-check.sh"
+      - "scripts/rt-pre-pr-check.test.sh"
+      - ".github/workflows/ci-agent-guidance.yml"
+
+concurrency:
+  group: agent-guidance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  links:
+    name: canonical links
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/check-agent-guidance.py
+      - name: loopx stop-guard tests
+        run: python3 scripts/test_loopx_guard.py
+      - name: background rm-guard hook tests
+        run: python3 scripts/test_bash_rm_guard.py
+      - name: worktree and no-verify guard hook tests
+        run: python3 scripts/test_git_guard.py
+      - name: routine pre-PR check tests
+        run: bash scripts/rt-pre-pr-check.test.sh

@@ -1,0 +1,470 @@
+/* Class names come from src/ only. Unpinned, Tailwind scans the whole package
+   minus what .gitignore lists, and the Docker build context has no .gitignore:
+   the server build then also scanned the client build's fresh .output/ and
+   compiled a different stylesheet, so every page linked a file that was never
+   emitted (w5/1467). scripts/check-linked-assets.mjs fails the build on that. */
+@import "tailwindcss" source("./");
+@import "tw-animate-css";
+/* Geist for the interface, Geist Mono for amounts: self-hosted (OFL-1.1), so
+   no page asks a font service for anything. Scripts Geist does not cover
+   (CJK, Persian) fall back to the system face per glyph. */
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+@import "./features/ai-agent/styles/chat-markdown.css";
+@import "./features/bql/components/query-result-card.css";
+@import "./common/components/diff-viewer/diff-viewer.css";
+@import "./common/components/ledger-layout/ledger-print.css";
+@import "./features/reports/export/statement-print.css";
+
+@custom-variant dark {
+  @media not print {
+    &:is(.dark *) {
+      @slot;
+    }
+  }
+  @media print {
+    &:is(.dark *):where(:not(html:has([data-ledger-layout]) *)) {
+      @slot;
+    }
+  }
+}
+
+/* The sidebar as its icon rail: collapsed by the reader, or on a tablet or
+   small laptop (768–1279px), where it rests as the rail unless opened over
+   the page. The media query answers from the first paint, before script
+   knows the width (components/ui/sidebar.tsx, the three tiers). */
+@custom-variant rail {
+  &:is([data-slot="sidebar"][data-collapsible="icon"] *) {
+    @slot;
+  }
+  /* A workspace page (Files) keeps the rail at every width from 768px. */
+  &:is([data-slot="sidebar"][data-rail="always"] *) {
+    @slot;
+  }
+  @media (width >= 48rem) and (width < 80rem) {
+    &:is([data-slot="sidebar"][data-rail="auto"] *) {
+      @slot;
+    }
+  }
+}
+
+/* On a touch screen the rail's buttons are 44px, a finger's target, so the
+   rail is 56px wide (44px plus its 6px padding each side). The provider sets
+   the width inline; this wins for coarse pointers only. */
+@media (pointer: coarse) {
+  [data-slot="sidebar-wrapper"] {
+    --sidebar-width-icon: 3.5rem !important;
+  }
+}
+
+/* The selected look of a pressed, highlighted or chosen control in forced
+   colors (w4/m43). Add it behind the control's own state variant, such as
+   `aria-pressed:forced-selected` or `data-[state=active]:forced-selected`.
+   The user's palette replaces author colours, so a selected fill or shadow
+   painted like its neighbours; system colours survive, so the selection
+   claims Highlight. The browser still drew a Canvas backplate behind text,
+   which hid the label on that fill, so this element alone opts out of
+   adjustment and paints what forced colors would, with the system pair. Its
+   descendants no longer adjust either, so they lose their author fills and
+   take HighlightText. Important, so `dark:` and hover rules cannot bring
+   author colours back. */
+@utility forced-selected {
+  @media (forced-colors: active) {
+    forced-color-adjust: none;
+    border-color: Highlight !important;
+    background-color: Highlight !important;
+    color: HighlightText !important;
+    box-shadow: none !important;
+
+    & * {
+      background-color: transparent !important;
+      color: HighlightText !important;
+    }
+  }
+}
+
+/* Brand: #5FC535 — a vivid green, at oklch(0.7344 0.2016 138.3122).
+   It is used VERBATIM in dark mode, where it sits at 8.8:1 on the dark ground.
+   Light mode CANNOT use it as-is: at L=0.73 it gives only 2.2:1 against white,
+   so white-on-button text and green-on-white link text would both fail WCAG AA.
+   Light mode therefore uses the same hue darkened to L=0.52 (#2B7E00, 5.1:1).
+   Same brand, rendered legibly per theme — do not "fix" light mode back to the
+   literal hex.
+
+   NOTE: the structure of this token set (and everything except the brand hue)
+   still mirrors the marketing site (beancount-cms-v2, src/style.css), but the
+   brand color itself now DIVERGES from it: the CMS is still on olive #3F572C. */
+:root {
+  font-family: var(--font-sans);
+  line-height: 1.5;
+  font-weight: 400;
+
+  color-scheme: light dark;
+
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+
+  --radius: 0.65rem;
+  @apply light-theme-colors;
+}
+
+@utility light-theme-colors {
+  /* Light theme — clean white base with the brand green darkened to stay
+     readable (#2B7E00: 5.1:1 for white button text and for link text on white).
+     Neutrals carry only a whisper of warmth (chroma ≤0.02) so the page reads
+     crisp-white rather than cream. */
+  --background: oklch(1 0 0);
+  --foreground: oklch(0.21 0.016 130);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.21 0.016 130);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.21 0.016 130);
+  --primary: oklch(0.52 0.17 138);
+  --primary-foreground: oklch(0.985 0.004 106);
+  --secondary: oklch(0.968 0.004 106);
+  --secondary-foreground: oklch(0.3 0.018 130);
+  --muted: oklch(0.968 0.004 106);
+  --muted-foreground: oklch(0.44 0.014 125);
+  --accent: oklch(0.955 0.012 122);
+  --accent-foreground: oklch(0.26 0.02 130);
+  --destructive: oklch(0.55 0.24 27);
+  --border: oklch(0.905 0.004 106);
+  /* A field's edge at 3:1 against the page and muted surfaces (WCAG
+     1.4.11): the box is what says "type here". */
+  --input: oklch(0.62 0.01 110);
+  --ring: oklch(0.52 0.17 138);
+
+  /* Semantic money colors — positive/negative amounts, deltas, diffs.
+     --loss is the same red as --chart-8 so charts can reserve it for
+     negative values and filter it out of the series palette. */
+  --gain: oklch(0.52 0.14 150);
+  --loss: oklch(0.55 0.22 25);
+
+  /* Chart series. --chart-1 is the brand; the rest are spaced around the hue
+     wheel so that every pair is at least ~16 ΔE00 apart — far enough that two
+     adjacent series in a chart or Sankey never read as the same color. The
+     brand green now occupies hue 138, so --chart-2 sits at 164 (sea green) and
+     --chart-9 at 6 (rose); at their old hues (150 / 105) they collided with the
+     brand and with --chart-3 respectively. Re-check ΔE00 before retuning. */
+  --chart-1: oklch(0.52 0.17 138);
+  --chart-2: oklch(0.53 0.14 164);
+  --chart-3: oklch(0.58 0.13 78);
+  --chart-4: oklch(0.55 0.2 330);
+  --chart-5: oklch(0.58 0.16 48);
+  --chart-6: oklch(0.53 0.11 195);
+  --chart-7: oklch(0.55 0.14 262);
+  --chart-8: oklch(0.55 0.22 25);
+  --chart-9: oklch(0.56 0.13 6);
+
+  --sidebar: oklch(0.985 0.003 106);
+  --sidebar-foreground: oklch(0.21 0.016 130);
+  --sidebar-primary: oklch(0.52 0.17 138);
+  --sidebar-primary-foreground: oklch(0.985 0.004 106);
+  --sidebar-accent: oklch(0.955 0.012 122);
+  --sidebar-accent-foreground: oklch(0.26 0.02 130);
+  --sidebar-border: oklch(0.905 0.004 106);
+  --sidebar-ring: oklch(0.52 0.17 138);
+}
+
+@theme inline {
+  --font-sans:
+    "Geist Variable", ui-sans-serif, system-ui, sans-serif, "Apple Color Emoji",
+    "Segoe UI Emoji";
+  --font-mono:
+    "Geist Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Smaller than Tailwind's smallest default. The public ledger header holds a
+     sidebar trigger, a filters button and a sign-in action side by side, and
+     the longest translations (German's "Anmelden / Registrieren") overflow a
+     320px screen. Below this width those actions drop to icons. */
+  --breakpoint-xs: 22rem;
+
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-chart-6: var(--chart-6);
+  --color-chart-7: var(--chart-7);
+  --color-chart-8: var(--chart-8);
+  --color-chart-9: var(--chart-9);
+  --color-gain: var(--gain);
+  --color-loss: var(--loss);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+}
+
+.dark {
+  color-scheme: dark;
+
+  /* Dark theme — deep green-charcoal (hue ~145 at low chroma, so it reads as a
+     clean near-black with a subtle green cast rather than muddy green). Primary
+     is the brand #5FC535 EXACTLY: oklch(0.7344 0.2016 138.3122) round-trips to
+     that hex, and it lands at 8.8:1 on this ground. Its foreground is a near
+     black-green (8.3:1 on the button) — white text here would be 2.2:1. */
+  --background: oklch(0.16 0.008 145);
+  --foreground: oklch(0.94 0.006 106);
+  --card: oklch(0.198 0.009 145);
+  --card-foreground: oklch(0.94 0.006 106);
+  --popover: oklch(0.198 0.009 145);
+  --popover-foreground: oklch(0.94 0.006 106);
+  --primary: oklch(0.7344 0.2016 138.3122);
+  --primary-foreground: oklch(0.19 0.03 138);
+  --secondary: oklch(0.25 0.008 145);
+  --secondary-foreground: oklch(0.87 0.01 106);
+  --muted: oklch(0.25 0.008 145);
+  --muted-foreground: oklch(0.71 0.016 115);
+  --accent: oklch(0.27 0.012 138);
+  --accent-foreground: oklch(0.91 0.008 106);
+  --destructive: oklch(0.65 0.22 25);
+  --border: oklch(0.28 0.01 142);
+  /* 3:1 against the page, cards and muted surfaces; fills that tint with
+     it (bg-input/10) keep the old depth. */
+  --input: oklch(0.55 0.012 138);
+  --ring: oklch(0.7344 0.2016 138.3122);
+
+  --gain: oklch(0.7 0.15 150);
+  --loss: oklch(0.65 0.22 25);
+
+  --chart-1: oklch(0.7344 0.2016 138.3122);
+  --chart-2: oklch(0.7 0.15 164);
+  --chart-3: oklch(0.75 0.13 78);
+  --chart-4: oklch(0.7 0.2 330);
+  --chart-5: oklch(0.72 0.16 48);
+  --chart-6: oklch(0.68 0.12 195);
+  --chart-7: oklch(0.7 0.13 262);
+  --chart-8: oklch(0.65 0.22 25);
+  --chart-9: oklch(0.73 0.14 6);
+
+  --sidebar: oklch(0.178 0.008 145);
+  --sidebar-foreground: oklch(0.94 0.006 106);
+  --sidebar-primary: oklch(0.7344 0.2016 138.3122);
+  --sidebar-primary-foreground: oklch(0.19 0.03 138);
+  --sidebar-accent: oklch(0.25 0.008 145);
+  --sidebar-accent-foreground: oklch(0.91 0.008 106);
+  --sidebar-border: oklch(0.28 0.01 142);
+  --sidebar-ring: oklch(0.7344 0.2016 138.3122);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  body {
+    @apply bg-background text-foreground;
+  }
+
+  /* Keep Korean words together. The body's overflow fallback still wraps
+     a word wider than its line. */
+  :lang(ko) {
+    word-break: keep-all;
+  }
+
+  /* Baseline keyboard-focus indicator, matching the marketing site: every
+     focusable element gets a visible ring in the brand color. Components with
+     their own focus-visible:ring-* styles override this; this only guarantees
+     no interactive control is ever focus-invisible. */
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+}
+
+/* Hide Monaco Editor cursor in read-only mode */
+.hide-cursor .cursor,
+.hide-cursor .cursors-layer {
+  display: none !important;
+}
+
+/* Hide Monaco's raw floating touch-keyboard overlay on narrow viewports */
+/* Safari on an iPhone zooms the page in on focusing an input under 16px, and
+   Monaco gives its invisible one the editor's size. Only that input grows. */
+@media (pointer: coarse) {
+  .monaco-editor textarea.inputarea {
+    font-size: 16px !important;
+  }
+}
+
+/* A suggestion's name keeps clear of the list's edge. */
+.monaco-editor .suggest-widget .monaco-list-row > .contents {
+  padding-inline: 0.5rem;
+}
+
+.monaco-editor .iPadShowKeyboard {
+  display: none !important;
+}
+
+/* Highlighted line in Monaco Editor */
+.highlighted-line {
+  background: rgba(255, 235, 59, 0.15) !important;
+}
+
+.dark .highlighted-line {
+  background: rgba(255, 235, 59, 0.1) !important;
+}
+
+.highlighted-line-inline {
+  background: rgba(255, 235, 59, 0.08) !important;
+}
+
+.dark .highlighted-line-inline {
+  background: rgba(255, 235, 59, 0.05) !important;
+}
+
+/* A read-only file's editor hides its caret, and Monaco's focused input is a
+   1px node, so keyboard focus in it marks the editor's area (w4/1053): a ring
+   over the whole frame, on a layer above the editor (which sits on its own),
+   so no part of it is painted over. A click is no focus to announce, though
+   Chrome calls any focus in text input "visible": the frame notes a pointer
+   started it (TextFileView). */
+[data-slot="editor-frame"][data-read-only]:not([data-pointer-focus]):has(
+    .monaco-editor :is(textarea, .native-edit-context):focus-visible
+  )::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  pointer-events: none;
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
+/* A line that holds a ledger error, gutter included (TextEditor). */
+.ledger-error-line {
+  background: color-mix(in oklch, var(--destructive) 9%, transparent);
+}
+
+.dark .ledger-error-line {
+  background: color-mix(in oklch, var(--destructive) 16%, transparent);
+}
+
+/* Ledger source is left to right. Monaco draws every token part of a line
+   holding Hebrew or Arabic-script letters as its own right-to-left isolate,
+   so `Assets:Qa:` was drawn after the Persian segment and the amount landed
+   inside the account path. Each such part stays an isolate, but left to
+   right; the RTL words themselves (`rtl-isolation.ts` decorations) take their
+   direction from their own letters, over Monaco's inline style (w2/118). */
+.monaco-editor .view-line span[dir="rtl"] {
+  direction: ltr;
+}
+
+.monaco-editor .view-line .bidi-isolate {
+  unicode-bidi: plaintext !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+    transition: none !important;
+  }
+
+  /* Run one near-instant cycle so a popup can finish its exit animation and
+     elements that rely on final keyframes still reach them. Keep progress
+     spinners running. */
+  :not(.animate-spin),
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+  }
+
+  .monaco-editor .scrollbar,
+  .monaco-editor .scrollbar > .slider,
+  .monaco-editor .cursor {
+    animation: none !important;
+  }
+}
+
+/**
+ * Global Scrollbar Styling
+ * 
+ * Provides theme-aware, modern scrollbar styling across the entire application.
+ * Inspired by shadcn/ui ScrollArea component design patterns.
+ * 
+ * Design Principles:
+ * - Theme-aware: Uses CSS custom properties (--border, --muted-foreground) that
+ *   automatically adapt to light/dark mode
+ * - Minimal: Thin scrollbars (10px) with transparent tracks for a clean look
+ * - Modern: Fully rounded thumbs with smooth hover transitions
+ * - Consistent: Matches the visual style of shadcn/ui components
+ * 
+ * Cross-browser Support:
+ * - Firefox: Uses scrollbar-width and scrollbar-color properties
+ * - Webkit (Chrome, Safari, Edge): Uses ::-webkit-scrollbar pseudo-elements
+ */
+
+/* Firefox scrollbar styling */
+* {
+  /* Thin scrollbar width for a modern, minimal appearance */
+  scrollbar-width: thin;
+  /* Theme-aware colors: thumb uses border color, track is transparent */
+  scrollbar-color: var(--border) transparent;
+}
+
+/* Webkit browsers (Chrome, Safari, Edge) scrollbar styling */
+*::-webkit-scrollbar {
+  /* 10px width matches shadcn/ui ScrollArea component (w-2.5 = 10px) */
+  width: 10px;
+  height: 10px;
+}
+
+*::-webkit-scrollbar-track {
+  /* Transparent track for a clean, minimal appearance */
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  /* Theme-aware thumb color using border variable */
+  background-color: var(--border);
+  /* Fully rounded thumb for modern appearance */
+  border-radius: 9999px;
+  /* Transparent border with padding creates visual spacing from edges */
+  border: 2px solid transparent;
+  /* Ensures background doesn't extend into border area */
+  background-clip: padding-box;
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  /* Darker color on hover for better interactivity feedback */
+  background-color: var(--muted-foreground);
+  background-clip: padding-box;
+}
+
+*::-webkit-scrollbar-corner {
+  /* Transparent corner where vertical and horizontal scrollbars meet */
+  background: transparent;
+}

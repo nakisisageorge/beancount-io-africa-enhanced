@@ -1,0 +1,97 @@
+query QueryShell($ledgerId: String!, $query: String!) {
+  queryShell(ledgerId: $ledgerId, query: $query) {
+    text {
+      t
+      contents
+    }
+    table {
+      types {
+        name
+        dtype
+      }
+      t
+      rows
+    }
+    resultType
+  }
+}
+
+query GetLedgerErrors($ledgerId: String!) {
+  getLedgerErrors(ledgerId: $ledgerId) {
+    message
+    lineno
+    filename
+    hint
+  }
+}
+
+query GetLedgerAttributes($ledgerId: String!) {
+  getLedgerAttributes(ledgerId: $ledgerId) {
+    accounts
+    tags
+    years
+    links
+    payees
+    currencies
+  }
+}
+
+query GetLedgerAccounts($ledgerId: String!, $status: String) {
+  getLedgerAccounts(ledgerId: $ledgerId, status: $status)
+}
+
+query GetLedgerCurrencies($ledgerId: String!) {
+  getLedgerCurrencies(ledgerId: $ledgerId)
+}
+
+query GetLedgerNarrations($ledgerId: String!) {
+  getLedgerNarrations(ledgerId: $ledgerId)
+}
+
+query GetLedgerPayees($ledgerId: String!) {
+  getLedgerPayees(ledgerId: $ledgerId)
+}
+
+# The last transaction for a payee or a narration, as a template New Entry
+# fills from (Fava's payee_transaction and narration_transaction).
+fragment TransactionTemplateFields on Transaction {
+  payee
+  narration
+  postings {
+    account
+    amount
+    commodity
+    price
+  }
+}
+
+query GetLedgerPayeeTransactions($ledgerId: String!, $payee: String!) {
+  getLedgerPayeeTransactions(ledgerId: $ledgerId, payee: $payee) {
+    ...TransactionTemplateFields
+    tags
+    links
+  }
+}
+
+query GetLedgerNarrationTransactions($ledgerId: String!, $narration: String!) {
+  getLedgerNarrationTransactions(ledgerId: $ledgerId, narration: $narration) {
+    ...TransactionTemplateFields
+    tags
+    links
+  }
+}
+
+query GetLedgerPayeeTransactionsLegacy($ledgerId: String!, $payee: String!) {
+  getLedgerPayeeTransactions(ledgerId: $ledgerId, payee: $payee) {
+    ...TransactionTemplateFields
+  }
+}
+
+query GetLedgerNarrationTransactionsLegacy(
+  $ledgerId: String!
+  $narration: String!
+) {
+  getLedgerNarrationTransactions(ledgerId: $ledgerId, narration: $narration) {
+    ...TransactionTemplateFields
+  }
+}

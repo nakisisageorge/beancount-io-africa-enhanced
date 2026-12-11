@@ -1,0 +1,277 @@
+import { AiCfoUsageService, FEATURE_KEY_AI_CFO } from "../ai-cfo-usage-service";
+import { billingMonthReset } from "../feature-usage-service";
+import type { IFeatureUsageService } from "../feature-usage-service";
+import { SubscriptionTier } from "@/features/stripe/service/stripe";
+import type { IStripeService } from "@/features/stripe/service/stripe-service";
+import { getUserTier } from "@/features/stripe/operations/get-user-tier";
+import type { Identity } from "@/server/api/identity";
+import { AUTHORIZATION_ACTIONS } from "@/server/api/authorization";
+
+// Mock the cross-service tier operation; the pure getTierLimits runs for real.
+jest.mock("@/features/stripe/operations/get-user-tier");
+
+const mockGetUserTier = getUserTier as jest.Mock;
+
+// Real tier-limit token caps (from TIER_LIMITS)
+const FREE_TOKENS = 20_000;
+const PREMIUM_TOKENS = 500_000;
+
+describe("AiCfoUsageService", () => {
+  let service: AiCfoUsageService;
+  // Typed against the INTERFACE: no `as unknown as` cast, and every
+  // `mockResolvedValue` below is checked against the real method signatures.
+  let mockFeatureUsageService: jest.Mocked<IFeatureUsageService>;
+  // stripe is forwarded to getUserTier (mocked) and never called here.
+  const mockStripe = {} as jest.Mocked<IStripeService>;
+  const identity: Identity = {
+    userId: "user1",
+    method: "session",
+    scopes: new Set(),
+  };
+  const authorizeOrThrow = jest.fn();
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+
+    mockFeatureUsageService = {
+      checkUsage: jest.fn(),
+      addTokenUsage: jest.fn(),
+      reserveUsage: jest.fn(),
+      settleUsage: jest.fn(),
+      getUsage: jest.fn(),
+      getCurrentBillingMonth: jest.fn(),
+    };
+
+    service = new AiCfoUsageService(mockFeatureUsageService, mockStripe, {
+      authorize: jest.fn(),
+      authorizeOrThrow,
+    });
+  });
+
+  describe("assertQuotaAvailable", () => {
+    it("says the spent allowance is the requester's own plan", async () => {
+      mockGetUserTier.mockResolvedValue(SubscriptionTier.FREE);
+      mockFeatureUsageService.checkUsage.mockResolvedValue({
+        allowed: false,
+        currentCount: 20_000,
+        maxAllowed: 20_000,
+        billingMonth: "2026-11",
+      });
+
+      await expect(
+        service.assertQuotaAvailable("user-1"),
+      ).rejects.toMatchObject({
+        category: "RATE_LIMITED",
+        metadata: { limitOwner: "REQUESTER" },
+      });
+    });
+
+    it("names the account's monthly quota and when it resets", async () => {
+      mockGetUserTier.mockResolvedValue(SubscriptionTier.FREE);
+      mockFeatureUsageService.checkUsage.mockResolvedValue({
+        allowed: false,
+        currentCount: 20_000,
+        maxAllowed: 20_000,
+        billingMonth: "2026-12",
+      });
+
+      const error = await service
+        .assertQuotaAvailable("user-1")
+        .catch((e: unknown) => e);
+
+      expect(error).toMatchObject({
+        category: "RATE_LIMITED",
+        metadata: {
+          quotaScope: "account_monthly",
+          blockedUntil: "2027-01-01T00:00:00.000Z",
+        },
+      });
+      expect((error as Error).message).toBe(
+        "This account's monthly AI quota is used up (20000 of 20000 tokens in 2026-12). It resets at 2027-01-01T00:00:00.000Z.",
+      );
+      expect(
+        (error as { metadata: Record<string, unknown> }).metadata,
+      ).not.toHaveProperty("retryAfter");
+    });
+  });
+
+  describe("billingMonthReset", () => {
+    it.each([
+      ["2026-11", "2026-12-01T00:00:00.000Z"],
+      ["2026-12", "2027-01-01T00:00:00.000Z"],
+    ])("resets %s at %s", (month, reset) => {
+      expect(billingMonthReset(month)).toBe(reset);
+    });
+  });
+
+  describe("FEATURE_KEY_AI_CFO", () => {
+    it("should equal ai_cfo", () => {
+      expect(FEATURE_KEY_AI_CFO).toBe("ai_cfo");
+    });
+  });
+
+  describe("check", () => {
+    it("should resolve user tier and delegate to FeatureUsageService.checkUsage", async () => {
+      mockGetUserTier.mockResolvedValue(SubscriptionTier.FREE);
+      mockFeatureUsageService.checkUsage.mockResolvedValue({
+        allowed: true,
+        currentCount: 1000,
+        maxAllowed: FREE_TOKENS,
+        billingMonth: "2025-01",
+      });
+
+      const result = await service.check("user1");
+
+      expect(mockGetUserTier).toHaveBeenCalledWith({
+        stripe: mockStripe,
+        userId: "user1",
+      });
+      expect(mockFeatureUsageService.checkUsage).toHaveBeenCalledWith(
+        "user1",
+        FEATURE_KEY_AI_CFO,
+        FREE_TOKENS,
+      );
+      expect(result.allowed).toBe(true);
+    });
+
+    it("should return denied result when token limit is exceeded", async () => {
+      mockGetUserTier.mockResolvedValue(SubscriptionTier.FREE);
+      mockFeatureUsageService.checkUsage.mockResolvedValue({
+        allowed: false,
+        currentCount: FREE_TOKENS,
+        maxAllowed: FREE_TOKENS,
+        billingMonth: "2025-01",
+      });
+
+      const result = await service.check("user1");
+
+      expect(result.allowed).toBe(false);
+      expect(result.currentCount).toBe(FREE_TOKENS);
+      expect(result.maxAllowed).toBe(FREE_TOKENS);
+    });
+
+    it("should use PREMIUM tier limits when user is PREMIUM", async () => {
+      mockGetUserTier.mockResolvedValue(SubscriptionTier.PREMIUM);
+      mockFeatureUsageService.checkUsage.mockResolvedValue({
+        allowed: true,
+        currentCount: 0,
+        maxAllowed: PREMIUM_TOKENS,
+        billingMonth: "2025-01",
+      });
+
+      await service.check("user1");
+
+      expect(mockFeatureUsageService.checkUsage).toHaveBeenCalledWith(
+        "user1",
+        FEATURE_KEY_AI_CFO,
+        PREMIUM_TOKENS,
+      );
+    });
+  });
+
+  describe("addTokenUsage", () => {
+    it("should delegate to FeatureUsageService.addTokenUsage with the correct key", async () => {
+      mockFeatureUsageService.addTokenUsage.mockResolvedValue(5000);
+
+      await service.addTokenUsage("user1", 2500);
+
+      expect(mockFeatureUsageService.addTokenUsage).toHaveBeenCalledWith(
+        "user1",
+        FEATURE_KEY_AI_CFO,
+        2500,
+      );
+    });
+  });
+
+  describe("reserve", () => {
+    it.each([
+      [SubscriptionTier.FREE, FREE_TOKENS],
+      [SubscriptionTier.PREMIUM, PREMIUM_TOKENS],
+    ])(
+      "holds the estimate against the %s tier's token limit",
+      async (tier, limit) => {
+        mockGetUserTier.mockResolvedValue(tier);
+        const reservation = {
+          allowed: true,
+          currentCount: 700,
+          maxAllowed: limit,
+          billingMonth: "2026-11",
+          reservedTokens: 700,
+        };
+        mockFeatureUsageService.reserveUsage.mockResolvedValue(reservation);
+
+        await expect(service.reserve("user1", 700)).resolves.toEqual(
+          reservation,
+        );
+        expect(mockFeatureUsageService.reserveUsage).toHaveBeenCalledWith(
+          "user1",
+          FEATURE_KEY_AI_CFO,
+          limit,
+          700,
+        );
+      },
+    );
+  });
+
+  describe("settle", () => {
+    it("settles the reservation under the AI CFO key", async () => {
+      const reservation = { billingMonth: "2026-11", reservedTokens: 700 };
+
+      await service.settle("user1", reservation, 640);
+
+      expect(mockFeatureUsageService.settleUsage).toHaveBeenCalledWith(
+        "user1",
+        FEATURE_KEY_AI_CFO,
+        reservation,
+        640,
+      );
+    });
+  });
+
+  describe("getUsage", () => {
+    it("should return usage info with tier and tier limits", async () => {
+      mockGetUserTier.mockResolvedValue(SubscriptionTier.FREE);
+      mockFeatureUsageService.getUsage.mockResolvedValue({
+        currentCount: 3000,
+        billingMonth: "2025-01",
+      });
+
+      const result = await service.getUsage(identity);
+
+      expect(result.currentCount).toBe(3000);
+      expect(result.maxAllowed).toBe(FREE_TOKENS);
+      expect(result.tier).toBe(SubscriptionTier.FREE);
+      expect(result.billingMonth).toBe("2025-01");
+    });
+
+    it("should call getUsage with correct feature key", async () => {
+      mockGetUserTier.mockResolvedValue(SubscriptionTier.FREE);
+      mockFeatureUsageService.getUsage.mockResolvedValue({
+        currentCount: 0,
+        billingMonth: "2025-01",
+      });
+
+      await service.getUsage({ ...identity, userId: "user123" });
+
+      expect(mockFeatureUsageService.getUsage).toHaveBeenCalledWith(
+        "user123",
+        FEATURE_KEY_AI_CFO,
+      );
+    });
+
+    it("authorizes exact-self usage before reading billing or usage data", async () => {
+      const denied = new Error("denied");
+      authorizeOrThrow.mockRejectedValueOnce(denied);
+
+      await expect(service.getUsage(identity)).rejects.toBe(denied);
+
+      expect(authorizeOrThrow).toHaveBeenCalledWith({
+        principal: identity,
+        action: AUTHORIZATION_ACTIONS.USER_AI_USAGE_READ,
+        resource: "user:user1",
+      });
+      expect(mockGetUserTier).not.toHaveBeenCalled();
+      expect(mockFeatureUsageService.getUsage).not.toHaveBeenCalled();
+    });
+  });
+});

@@ -1,0 +1,69 @@
+/**
+ * Holdings queries.
+ *
+ * Each statement selects what the ledger records, units and cost, plus the
+ * `currency` and `cost_currency` its valuation reads. None asks the engine for
+ * a price: BQL `getprice` and `value` read prices the engine implies from
+ * `{cost}` and `@` postings, so a later purchase priced an earlier lot
+ * (w5/1231). `holdings-valuation.ts` adds the price, market value and gain
+ * from {@link holdingsPricesStatement}, the ledger's `price` directives on or
+ * before today, as the hosted holdings read and `bea report holdings` do.
+ */
+
+import { postingNumberPlaces } from "@/common/lib/beancount/recorded-places";
+
+/** The ledger's `price` directives up to today, oldest first. */
+export const holdingsPricesStatement =
+  "SELECT date, currency, number(amount) AS rate, currency(amount) AS quote FROM prices WHERE date <= today() ORDER BY date";
+
+// The places each held unit's postings were written with, which the value
+// columns are shown at. A per-unit rate, a `{cost}` as much as a `price`,
+// sets none: `{20.0000 USD}` is not an amount written to four places
+// (w5/1580).
+const recordedPlaces = `
+  max(${postingNumberPlaces}) as unit_places`;
+
+export const holdingsStatement = `SELECT
+  account,
+  units(sum(position)) as units,
+  cost_number as cost,
+  cost(sum(position)) as book_value,
+  cost_date as acquisition_date,${recordedPlaces},
+  currency,
+  cost_currency
+WHERE account_sortkey(account) ~ "^[01]"
+GROUP BY account, cost_date, currency, cost_currency, cost_number, account_sortkey(account)
+ORDER BY account_sortkey(account), currency, cost_date`;
+
+export const holdingsStatementByAccount = `SELECT
+  account,
+  units(sum(position)) as units,
+  cost(sum(position)) as book_value,${recordedPlaces},
+  currency,
+  cost_currency
+WHERE account_sortkey(account) ~ "^[01]"
+GROUP BY account, cost_currency, account_sortkey(account), currency
+ORDER BY account_sortkey(account), currency
+`;
+
+export const holdingsStatementByCurrency = `SELECT
+  units(sum(position)) as units,
+  safediv(number(only(first(cost_currency), cost(sum(position)))), number(only(first(currency), units(sum(position))))) as average_cost,
+  cost(sum(position)) as book_value,${recordedPlaces},
+  currency,
+  cost_currency
+WHERE account_sortkey(account) ~ "^[01]"
+GROUP BY currency, cost_currency
+ORDER BY currency, cost_currency
+`;
+
+/** One row per commodity of each cost currency; the valuation adds them up. */
+export const holdingsStatementByCostCurrency = `SELECT
+  units(sum(position)) as units,
+  sum(cost(position)) as book_value,${recordedPlaces},
+  currency,
+  cost_currency
+WHERE account_sortkey(account) ~ "^[01]"
+GROUP BY cost_currency, currency
+ORDER BY cost_currency, currency
+`;

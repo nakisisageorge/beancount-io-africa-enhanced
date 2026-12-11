@@ -1,0 +1,87 @@
+@media print {
+  html.dark:has([data-ledger-layout]) {
+    @apply light-theme-colors;
+    color-scheme: light;
+  }
+
+  /* The screen shell is one viewport tall. Printing needs ordinary document
+     flow so the outlet can fragment across paper pages. */
+  [data-ledger-layout],
+  [data-ledger-layout] > div,
+  [data-ledger-layout] > div > main,
+  [data-ledger-layout] [data-scroll-restoration-id="ledger-content"],
+  [data-ledger-layout] [data-scroll-restoration-id="ledger-content"] > div {
+    display: block;
+    height: auto;
+    min-height: 0;
+    overflow: visible;
+  }
+
+  [data-ledger-layout] > div > :not(main),
+  [data-ledger-layout]
+    > div
+    > main
+    > :not([data-scroll-restoration-id="ledger-content"]),
+  body:has([data-ledger-layout])
+    > :is(
+      [data-slot="sheet-overlay"],
+      [data-slot="sheet-content"],
+      [data-slot="sidebar"][data-mobile]
+    ) {
+    display: none;
+  }
+
+  [data-ledger-layout] [data-scroll-restoration-id="ledger-content"] {
+    padding: 0;
+  }
+
+  /* A horizontally scrollable table wrapper also computes to overflow-y:auto.
+     Let both it and any table card split across pages. */
+  [data-ledger-layout] [data-slot="table-container"],
+  [data-ledger-layout] .overflow-clip:has(table) {
+    overflow: visible;
+  }
+
+  [data-ledger-layout] :is(thead, th) {
+    position: static;
+  }
+
+  [data-ledger-layout] tr {
+    break-inside: avoid;
+  }
+
+  /* A chart keeps its screen width on paper: print layout fires neither
+     resize nor ResizeObserver, and ECharts fixes its wrapper and canvases in
+     inline pixels. A chart wider than the page then cut off at its card or
+     shrank the whole printout. Fit the wrapper to the chart's box (a pixel
+     width would still widen a content-sized grid track) and cap the canvases
+     at it, height following, so the chart prints as a scaled picture of the
+     screen. The first canvas joins the flow to give the wrapper its height;
+     later layers still stack over it. The tooltip and hover layer stay off
+     paper. */
+  [data-ledger-layout] [_echarts_instance_] {
+    height: auto !important;
+  }
+
+  [data-ledger-layout] [_echarts_instance_] > div:first-child {
+    width: auto !important;
+    height: auto !important;
+  }
+
+  [data-ledger-layout] [_echarts_instance_] > div:first-child > canvas {
+    max-width: 100%;
+    height: auto !important;
+  }
+
+  [data-ledger-layout]
+    [_echarts_instance_]
+    > div:first-child
+    > canvas:first-child {
+    position: static !important;
+  }
+
+  [data-ledger-layout] [_echarts_instance_] > :not(:first-child),
+  [data-ledger-layout] [_echarts_instance_] [data-zr-dom-id="zr_100000"] {
+    display: none !important;
+  }
+}

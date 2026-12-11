@@ -1,0 +1,372 @@
+import type { BeancountErrorPublic } from "@/foundation/ledger-api-types";
+import { withStockLines } from "@/foundation/rustledger/stock-lines";
+import {
+  NewLedgerErrorsError,
+  UnbalancedTransactionError,
+  type LedgerWriteAction,
+} from "@/shared/errors";
+
+/**
+ * The engine's imbalance wording, shared with the structural balance check's
+ * message (`transaction-balance.ts`). An edit whose ONLY new error speaks it
+ * is refused as UNBALANCED like an add, not VALIDATION_FAILED (w23-routine/087).
+ */
+const IMBALANCE_PREFIX = "Transaction does not balance";
+const RESIDUAL_SUFFIX = withStockLines(/residual (.+)$/);
+
+/**
+ * `onecommodity`'s error, once per account (`one-commodity.ts`): it sits on
+ * the account's last entry, so a later entry in another file moves it there.
+ * It is matched on the account and its currencies, in whichever file it sits
+ * (w31-routine/127).
+ */
+const MIXED_ACCOUNT =
+  /^(More than one (?:cost )?currency in account '[^']*': )(.*)$/s;
+
+/**
+ * Errors a plugin issues once per thing and places by a rule that reads
+ * entries across files, as stock Beancount places them, so a write in one
+ * file can move one into another without adding one. Each matches in
+ * whichever file it sits, on its message:
+ *
+ * - `onecommodity`'s, on its account and its sorted currencies (w31-routine/127).
+ * - `coherent_cost`'s "Currency 'VTI' is used both with and without cost",
+ *   once per currency, on the first transaction by date that holds it
+ *   without a cost (`coherent-cost.ts`). An earlier one in another file, or
+ *   deleting the first, moved it there (w31-routine/128).
+ * - `unique_prices`' "Disagreeing price entries", once per pair and day, on
+ *   the price that comes first when the day's prices are sorted by line,
+ *   whatever their file (`unique-prices.ts`), so lines written above one
+ *   price moved it to the other's file (w31-routine/128). The message names no pair
+ *   or day; a second disagreeing pair or day still counts by the per-message
+ *   count.
+ * - `noduplicates`' "Duplicate entry: …" for any entry but a transaction or
+ *   a price, on the later copy by date and line, whatever their file
+ *   (`noduplicates.ts`, w31-routine/128, w31-routine/373).
+ * - "Duplicate balance assertion with different amounts", on each later
+ *   balance of the day by line, whatever its file (`duplicate-balances.ts`,
+ *   w31-routine/193). The message names no account or day.
+ * - A second commodity directive for a currency ("Duplicate commodity
+ *   directives for 'X'"), a second open ("Account X is already open (opened
+ *   on …)") or close ("Account X already closed") of an account, and
+ *   `noduplicates`' "Duplicate transaction: …", on the later copy by date and
+ *   line, whatever its file (`stock-syntax-errors.ts`,
+ *   `repeated-opens-closes.ts`, `noduplicates.ts`), and "Unused Pad entry",
+ *   which names no account, on the earlier of one day's two pads of an
+ *   account. Lines written above the earlier copy moved each to the other
+ *   copy's file (w31-routine/374).
+ */
+const PLACED_ACROSS_FILES = [
+  MIXED_ACCOUNT,
+  /^Currency '[^']*' is used both with and without cost$/,
+  /^Disagreeing price entries$/,
+  /^Duplicate entry: /,
+  /^Duplicate balance assertion with different amounts$/,
+  /^Duplicate commodity directives for '[^']*'$/,
+  /^Account \S+ is already open \(opened on \d{4}-\d{2}-\d{2}\)$/,
+  /^Account \S+ already closed$/,
+  /^Duplicate transaction: /,
+  /^Unused Pad entry$/,
+];
+
+/** Whether an error with this matching message matches in any file. */
+const placedAcrossFiles = (message: string) =>
+  PLACED_ACROSS_FILES.some((pattern) => pattern.test(message));
+
+/**
+ * The engine ends an interpolation or lot-match error with the entry's date
+ * and narration, `(2026-08-30, "Groceries")`. Editing either one rewrote the
+ * message, so the error the ledger already had read as a new one and the
+ * entry could no longer be renamed or re-dated, which is when it most needs
+ * editing (w21/367). Matching ignores that tag; the per-error count below
+ * still makes a second broken entry count as introduced.
+ *
+ * A failed balance assertion quotes the figure the account actually reached
+ * and the residual ("expected 40.00 USD, got 49.75 USD (9.75 too much)",
+ * w31-routine/422), which any edit to an amount above it changes, so
+ * correcting an entry while an assertion was off was refused as a new error
+ * unless the edit fixed it exactly. The assertion is the same one: matching
+ * keeps its account and expected amount and ignores everything from "got"
+ * on (w21/618).
+ * The explicit-tolerance wording ("Balance exceeds explicit tolerance for A:
+ * expected 100 USD ~ 0.01, got 0 USD (100 too little)") also quotes the
+ * reached figure and its residual, so it is trimmed the same way (w21/681).
+ * `check_drained`'s zero balance on a close is in Beancount's words
+ * ("Balance failed for 'A': expected 0 USD != accumulated 49.75 USD (49.75
+ * too much)"), so its accumulated figure is trimmed too (w31-routine/156).
+ *
+ * A lot-booking error quotes the account's lots: "Not enough units in A:
+ * requested 10, available 5" and "Ambiguous lot match for HOOL: 2 lots match
+ * in A". A buy dated before the reduction changes that figure, so importing a
+ * sale's missing buys one batch at a time was refused on every partial batch
+ * (w31-routine/115). The reduction is the same one: matching keeps the account and
+ * the requested amount and ignores what is available and how many lots match.
+ * The pad plugin's "Attempt to pad an entry with cost for balance: (5 QAV {10
+ * USD, 2026-02-01})" quotes the padded account's whole inventory, which any
+ * entry above the balance changes (`pad-at-cost.ts`, w31-routine/194): matching
+ * ignores the inventory. It comes once per lot, so a lot bought before the
+ * balance still counts as one more. Stock's words for a posting at cost that
+ * reduces a position held without a cost quote the account's balance or the
+ * lots it matched (`No position matches "1 QAV {10 USD}" against balance
+ * (-2 QAV, 6 QAV {30 USD, 2026-11-02})`, `Not enough lots to reduce "…": …`,
+ * `Ambiguous matches for "…": …`, `uncosted-reductions.ts`, w31-routine/203):
+ * matching keeps the posting and ignores those.
+ *
+ * `check_commodity` reports each undeclared currency once, naming the first
+ * account that uses it (`check-commodity.ts`): "Missing Commodity directive
+ * for 'USD' in 'Assets:Bank'". Opening an account that sorts first names
+ * that account instead, so the error the ledger already had read as new and
+ * the write was refused (w31-routine/127). The currency is the error's identity:
+ * matching drops the account. `onecommodity`'s "More than one currency in
+ * account 'A': USD,EUR" lists the currencies in the order they were first
+ * used, so an earlier entry in the other one reversed the list. Matching
+ * sorts them.
+ */
+function withoutEntryTag(message: string): string {
+  return message
+    .replace(/ \(\d{4}-\d{2}-\d{2}, ".*"\)$/s, "")
+    .replace(
+      /^(Balance (?:failed|exceeds explicit tolerance) for [^:]+:.*?expected [^,]*), got .*$/s,
+      "$1",
+    )
+    .replace(
+      /^(Balance failed for '[^']*': expected \S+ \S+) != accumulated .*$/s,
+      "$1",
+    )
+    .replace(
+      /^((?:Not enough units in|Insufficient units of) .*?: requested [^,]*), available [^;]*/s,
+      "$1",
+    )
+    .replace(/^(Attempt to pad an entry with cost for balance: ).*$/s, "$1")
+    .replace(/^(No position matches ".*") against balance \(.*\)$/s, "$1")
+    .replace(
+      /^((?:Not enough lots to reduce|Ambiguous matches for) ".*"): .*$/s,
+      "$1",
+    )
+    .replace(/^(Ambiguous lot match for [^:]+: )\d+ (lots match in )/, "$1$2")
+    .replace(/^(Ambiguous match: )\d+ (lots match for )/, "$1$2")
+    .replace(/^(Missing Commodity directive for '[^']*') in '.*'$/s, "$1")
+    .replace(
+      MIXED_ACCOUNT,
+      (_, head: string, currencies: string) =>
+        `${head}${currencies.split(",").sort().join(",")}`,
+    );
+}
+
+/**
+ * Lines a write moves to another file: the 0-based lines `[start, end)` of
+ * `file` as it stands, which land in `to`. An entry move writes one per
+ * moved entry (w31-routine/126).
+ */
+export interface MovedLines {
+  file: string;
+  start: number;
+  end: number;
+  to: string;
+}
+
+/**
+ * Errors in `after` that `before` did not have, matched by message and file
+ * but not line: editing or deleting a block shifts every later line, so an
+ * existing error below the edit moves without being new (w21/m1). Each
+ * `before` error excuses one `after` error, in order, so a second copy of a
+ * known message still counts as introduced. A plugin error placed by a rule
+ * that reads across files matches in any file (w31-routine/127, w31-routine/128).
+ *
+ * An error inside lines the write `moved` is matched in the file they move
+ * to: an entry that already had an error carries it to its new file, where
+ * keyed on the old one it read as new and the move was refused (w31-routine/126).
+ *
+ * An error with no file excuses, and is excused by, one with the same message
+ * in any file, once the errors placed alike are matched: an engine error the
+ * ledger cannot place among same-day twins gains or loses its place when a
+ * write adds or removes a twin, without being new (w31-routine/315).
+ *
+ * backend-v2 restates this rule as `diffBeanCheckErrors`, because packages
+ * share no code (`backend-cluster/backend-v2/src/features/ledger/utils/
+ * bean-check-errors.ts`). It checks appended ledger text, file writes,
+ * renames and reverts, and the verdict reported after a commit. A rule added
+ * to one copy belongs in the other in the same change, with its rows in
+ * both packages' `__tests__/matching-messages.ts`, which are kept identical:
+ * the pad, lot and duplicate-balance rules landed here alone, and backend-v2
+ * refused a valid write over an error the ledger already had (w31-routine/208).
+ */
+export function newLedgerErrors(
+  before: readonly BeancountErrorPublic[],
+  after: readonly BeancountErrorPublic[],
+  moved: readonly MovedLines[] = [],
+): BeancountErrorPublic[] {
+  const fileKey = (message: string, file: string | undefined) =>
+    placedAcrossFiles(message) ? "" : (file ?? "");
+  const fileBefore = ({ source }: BeancountErrorPublic) => {
+    if (!source) return undefined;
+    const index = source.lineno - 1;
+    const block = moved.find(
+      ({ file, start, end }) =>
+        file === source.filename && start <= index && index < end,
+    );
+    return block?.to ?? source.filename;
+  };
+  // Each message's `before` errors, counted per file ("" for none).
+  const left = new Map<string, Map<string, number>>();
+  for (const error of before) {
+    const message = withoutEntryTag(error.message);
+    const files = left.get(message) ?? new Map<string, number>();
+    const file = fileKey(message, fileBefore(error));
+    files.set(file, (files.get(file) ?? 0) + 1);
+    left.set(message, files);
+  }
+  const take = (files: Map<string, number> | undefined, file: string) => {
+    const count = files?.get(file) ?? 0;
+    if (count > 0) files!.set(file, count - 1);
+    return count > 0;
+  };
+  // A warning is not an error `bean-check` would refuse (w21/188).
+  const unmatched = after.filter((error) => {
+    if (error.severity === "warning") return false;
+    const message = withoutEntryTag(error.message);
+    return !take(left.get(message), fileKey(message, error.source?.filename));
+  });
+  return unmatched.filter((error) => {
+    const files = left.get(withoutEntryTag(error.message));
+    if (!error.source?.filename) {
+      return ![...(files?.keys() ?? [])].some((file) => take(files, file));
+    }
+    return !take(files, "");
+  });
+}
+
+/**
+ * What a write's projection check found: the ledger's error count before and
+ * after, plus the errors the write would introduce. Computed for every
+ * structured write and returned on the response; `allowInvalid` suppresses
+ * only the refusal, never the detection (w23-routine/161). Counts exclude warnings,
+ * as the diff does.
+ */
+export type ProjectedLedgerErrors = {
+  errorsBefore: number;
+  errorsAfter: number;
+  newErrors: BeancountErrorPublic[];
+};
+
+const isError = (error: BeancountErrorPublic): boolean =>
+  error.severity !== "warning";
+
+/** Errors bean-check fails on: the engine's warnings are not errors (w21/188). */
+const countLedgerErrors = (errors: readonly BeancountErrorPublic[]): number =>
+  errors.filter(isError).length;
+
+/**
+ * Diff a write's projection (`after`) against the ledger it would land on.
+ * `before` is always read: the counts are reported on the response whether
+ * the write is refused, committed, or previewed.
+ */
+export async function projectNewLedgerErrors(
+  after: readonly BeancountErrorPublic[],
+  before: () => Promise<readonly BeancountErrorPublic[]>,
+  moved?: readonly MovedLines[],
+): Promise<ProjectedLedgerErrors> {
+  const beforeErrors = await before();
+  return {
+    errorsBefore: countLedgerErrors(beforeErrors),
+    errorsAfter: countLedgerErrors(after),
+    newErrors: newLedgerErrors(beforeErrors, after, moved),
+  };
+}
+
+/**
+ * Lines one edit of a write replaced in a file: the 0-based lines
+ * `[start, end)` of the text as the edit found it, now `lines` long. A cut
+ * entry is a replacement by nothing; an added include line replaces nothing.
+ */
+export interface LineEdit {
+  start: number;
+  end: number;
+  lines: number;
+}
+
+/** Each file's edits, by path, in the order the write made them. */
+export type SourceLineEdits = ReadonlyMap<string, readonly LineEdit[]>;
+
+/**
+ * The projection with each new error at its line in the file as it stands.
+ * The engine reads the written text, where an edit above an error moves it,
+ * so a refused delete named the line after the cut (w5/1202) and an edit
+ * that made an entry one line longer named the line below the error
+ * (w31-routine/116). A refusal and a preview commit nothing, so both name the
+ * reader's line. An error on a line the write itself wrote has no line in
+ * the file as it stands and keeps its own, the one the preview shows.
+ */
+export function atLinesBeforeEdits(
+  projection: ProjectedLedgerErrors,
+  edits: SourceLineEdits,
+): ProjectedLedgerErrors {
+  return {
+    ...projection,
+    newErrors: projection.newErrors.map((error) => {
+      const source = error.source;
+      const made = source && edits.get(source.filename);
+      if (!source || !made) return error;
+      const index = lineBeforeEdits(source.lineno - 1, made);
+      return index === undefined
+        ? error
+        : { ...error, source: { ...source, lineno: index + 1 } };
+    }),
+  };
+}
+
+/**
+ * The 0-based line `index` of a written file at its index in the file as it
+ * stands, or `undefined` on a line one of `edits` wrote.
+ */
+export function lineBeforeEdits(
+  index: number,
+  edits: readonly LineEdit[],
+): number | undefined {
+  // Undo the edits last to first, each in the text it produced.
+  let at = index;
+  for (const { start, end, lines } of [...edits].reverse()) {
+    if (at < start) continue;
+    if (at < start + lines) return undefined;
+    at += end - start - lines;
+  }
+  return at;
+}
+
+/**
+ * Refuse a write whose projection has errors the ledger did not have. Every
+ * structured write — add, edit, delete — goes through here (w0/m2, w21/m1).
+ */
+export async function refuseNewLedgerErrors(
+  after: readonly BeancountErrorPublic[],
+  before: () => Promise<readonly BeancountErrorPublic[]>,
+  action: LedgerWriteAction,
+): Promise<void> {
+  refuseProjectedErrors(await projectNewLedgerErrors(after, before), action);
+}
+
+/**
+ * The refusal half of the write gate, over an already-computed projection:
+ * callers that report the projection refuse from it instead of diffing twice.
+ */
+export function refuseProjectedErrors(
+  projection: ProjectedLedgerErrors,
+  action: LedgerWriteAction,
+): void {
+  const introduced = projection.newErrors;
+  if (introduced.length === 0) return;
+  const [only] = introduced;
+  if (introduced.length === 1 && only !== undefined) {
+    const text = withoutEntryTag(only.message);
+    const residual = RESIDUAL_SUFFIX.exec(text)?.[1];
+    if (text.startsWith(IMBALANCE_PREFIX) && residual !== undefined) {
+      throw new UnbalancedTransactionError(
+        only.source
+          ? `${only.message} (${only.source.filename}:${only.source.lineno})`
+          : only.message,
+        { residual },
+      );
+    }
+  }
+  throw new NewLedgerErrorsError(introduced, action);
+}
